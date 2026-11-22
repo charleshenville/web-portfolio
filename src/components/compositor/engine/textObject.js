@@ -14,6 +14,7 @@ import { CMU_FONTS, registerCmuFonts } from '../../../lib/cmuFonts';
 import { texLayout, drawTex, loadTex, texFailed } from './latex';
 import { frameAt } from './pictures';
 import { surfaceIndex, wrapPatch } from './surfaceWrap';
+import { drawMeter, meterKey } from './meters';
 
 const SURF_PARTS = 8;
 const posIds = new WeakMap(); // a scan's position array -> a number, for cache keys
@@ -107,10 +108,29 @@ export const fontStack = (p) => (p.fontFamily === 'custom' && p.fontCustom
 /**
  * How the letters meet what is behind them (the footage, mostly). Screen
  * only ever lightens, so the video's texture shows through the letters, as
- * if painted on; multiply darkens through them the same way; add glows.
- * Sources are premultiplied, so opacity and soft edges blend correctly.
+ * if painted on; multiply darkens through them the same way; add glows;
+ * difference inverts what is behind (white letters turn it to its negative,
+ * black leave it be). Sources are premultiplied, so opacity and soft edges
+ * blend correctly.
  */
-export const TEXT_BLENDS = [['normal', 'Normal'], ['screen', 'Screen'], ['multiply', 'Multiply'], ['add', 'Add']];
+export const TEXT_BLENDS = [['normal', 'Normal'], ['screen', 'Screen'], ['multiply', 'Multiply'], ['add', 'Add'], ['difference', 'Difference']];
+
+/**
+ * Difference in the blend unit: a fixed-function blend cannot take |B − A|
+ * (it has no absolute value, and B is gone once written), so it is the
+ * form a blend can do exactly, A + B − 2AB (exclusion). That is the
+ * difference itself wherever each channel is 0 or 1 (white gives 1 − B,
+ * black gives B, pure red inverts the red alone), and a little softer
+ * than it on mid tones.
+ */
+export function setDifference(m) {
+    m.blending = THREE.CustomBlending;
+    m.blendEquation = THREE.AddEquation;
+    m.blendSrc = THREE.OneMinusDstColorFactor;
+    m.blendDst = THREE.OneMinusSrcColorFactor;
+    m.blendSrcAlpha = THREE.OneFactor;
+    m.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+}
 
 function applyBlend(m, mode) {
     if (mode === 'normal' || !mode) {
@@ -128,6 +148,8 @@ function applyBlend(m, mode) {
         } else if (mode === 'multiply') {
             m.blendSrc = THREE.DstColorFactor;
             m.blendDst = THREE.OneMinusSrcAlphaFactor;
+        } else if (mode === 'difference') {
+            setDifference(m);
         } else {
             m.blendSrc = THREE.OneFactor;
             m.blendDst = THREE.OneFactor;
@@ -383,7 +405,8 @@ export default class TextObject {
         }
         // Turned square to the camera in update; otherwise placed by its corners.
         if (!flat && !p.faceCamera) this.unplace2D();
-        this.mesh.renderOrder = flat ? 100000 : 0;
+        // Over the frame, 2D objects stack in their order (frameRank, set by the engine).
+        this.mesh.renderOrder = flat ? 100000 + (this.frameRank || 0) : 0;
         // Not part of the 3D scene, as a glow from the 3D objects alone sees it.
         this.mesh.userData.frame2D = flat;
         [this.lit, this.basic].forEach((m) => { m.opacity = Math.max(0, Math.min(1, p.opacity ?? 1)); });
@@ -463,6 +486,7 @@ export default class TextObject {
         h = Math.min(h, this.maxTex);
         const w = Math.max(16, Math.round(h * aspect));
         if (p.picture !== undefined) { this.drawPicture(p, w, h); return; }
+        if (p.meter !== undefined) { this.drawMeter(p, aspect); return; }
         const family = fontStack(p);
         const latex = p.textMode === 'latex' && !texFailed();
         const key = JSON.stringify([w, h, p.text, family, p.fontSize, p.weight, p.italic, p.color, p.align, p.valign,
@@ -594,12 +618,92 @@ export default class TextObject {
     }
 
     /**
+     * A visualizer (engine/meters.js) on the patch instead of text: drawn
+     * again each frame it plays (and when its settings change), so it is
+     * kept smaller than text may be, its texture going up every frame.
+     */
+    drawMeter(p, aspect) {
+        const max = Math.min(this.maxTex, 2560);
+        let h = Math.max(64, Math.round(Math.min(1440, Math.max(p.resolution || 512, this.autoH || 0))));
+        if (h * aspect > max) h = Math.floor(max / aspect);
+        const w = Math.max(16, Math.round(h * aspect));
+        const m = p.meter || {};
+        const key = `${meterKey(p, w, h, m.music, m.time)}|${this.fontTick || 0}`;
+        if (key === this.drawKey) return;
+        this.drawKey = key;
+        const c = this.canvas;
+        if (c.width !== w || c.height !== h) {
+            c.width = w;
+            c.height = h;
+            this.tex.dispose();
+        }
+        const g = c.getContext('2d');
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.clearRect(0, 0, w, h);
+        const family = fontStack(p);
+        drawMeter(g, w, h, p, m.music || null, m.time || 0, family);
+        this.tex.needsUpdate = true;
+        if (p.labelsOn) {
+            const font = `${p.weight || 500} 16px ${family}`;
+            if (!this.fontsWaited.has(font) && document.fonts?.load) {
+                this.fontsWaited.add(font);
+                document.fonts.load(font, '0123456789k').then(() => { this.fontTick = (this.fontTick || 0) + 1; this.drawKey = null; }).catch(() => {});
+            }
+        }
+    }
+
+    /**
      * Over the frame: stand the patch square to `camera`, just past its near
      * plane, at the frame position `p` asks for (frameX / frameY its middle,
      * 0..1 across and down; frameH a fraction of the frame's height; the
      * patch's own aspect is already the box's). Works for any projection,
      * off-centre ones (a solved camera's) included.
      */
+    /**
+     * Whether nothing at all is drawn (its words empty now, say, from a Text
+     * controller that is blank): worked out once a drawing, on a small copy.
+     */
+    blank() {
+        const c = this.canvas;
+        if (!this.mesh || !c.width || !c.height) return true;
+        if (this.blankKey === this.drawKey) return this.isBlank;
+        this.blankKey = this.drawKey;
+        const s = this.blankCanvas || (this.blankCanvas = document.createElement('canvas'));
+        const W = Math.max(1, Math.min(96, c.width));
+        const H = Math.max(1, Math.min(96, c.height));
+        s.width = W;
+        s.height = H;
+        const g = s.getContext('2d', { willReadFrequently: true });
+        g.clearRect(0, 0, W, H);
+        g.drawImage(c, 0, 0, W, H);
+        const d = g.getImageData(0, 0, W, H).data;
+        let any = false;
+        for (let i = 3; i < d.length && !any; i += 4) any = d[i] > 0;
+        this.isBlank = !any;
+        return this.isBlank;
+    }
+
+    /**
+     * Whether anything is drawn at the patch's (u, v) (v up), or within a
+     * little of it (a hundredth of its size), so a click must land on the
+     * letters (or the box's fill), not anywhere in their box.
+     */
+    drawnAt(uv) {
+        const c = this.canvas;
+        if (!c.width || !c.height) return false;
+        const r = Math.max(2, Math.round(Math.max(c.width, c.height) * 0.01));
+        const x = Math.round(uv.x * c.width);
+        const y = Math.round((1 - uv.y) * c.height);
+        const x0 = Math.max(0, x - r);
+        const y0 = Math.max(0, y - r);
+        const x1 = Math.min(c.width, x + r + 1);
+        const y1 = Math.min(c.height, y + r + 1);
+        if (x1 <= x0 || y1 <= y0) return false;
+        const d = c.getContext('2d').getImageData(x0, y0, x1 - x0, y1 - y0).data;
+        for (let i = 3; i < d.length; i += 4) if (d[i] > 8) return true;
+        return false;
+    }
+
     place2D(camera, p) {
         if (!camera || !this.mesh) return;
         const inv = camera.projectionMatrixInverse;

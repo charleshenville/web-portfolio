@@ -24,6 +24,7 @@ import { TransformControls } from 'three/examples/jsm/controls/TransformControls
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { GammaCorrectionShader } from 'three/examples/jsm/shaders/GammaCorrectionShader.js';
 import DreamHazeShader from '../../../lib/dreamHaze';
 import { PointGlowPass } from '../../../lib/pointGlow';
@@ -37,9 +38,13 @@ import { makeFrame, resolveObject, resolveTrack } from '../model/resolve';
 import { globalsOf } from '../model/globals';
 import { ALL_POINTS } from '../model/spline';
 import { switchAt as switchStateAt, isSwitch } from '../model/controllers';
-import { OBJECT_TYPES, isPatchType } from '../model/schema';
+import {
+    OBJECT_TYPES, isPatchType, matteModeOf, paramDefs,
+} from '../model/schema';
 import { programAt, clipSourceTime } from '../model/timeline';
 import { TakeRig, poseAt, applyIntrinsics } from './takeRig';
+import { DepthRig } from './depthRig';
+import DepthMapLayer from './depthMapLayer';
 import { makeAdapter } from './adapters';
 import { editKeyFor } from '../model/meshEdits';
 import { Emission, makeGlowCatcher } from './emission';
@@ -48,6 +53,7 @@ import { VideoPool } from './media';
 import {
     GradeShader, GRADE_KEYS, MatteSnapPass, MatteTopShader, gradeMaterial, setPictureGrade,
 } from './passes';
+import { isLensFx, makeLensPass, applyLensPass } from './lensFx';
 import QuadTreeFx from '../../quadtree/engine/threeFx';
 import SortFx from './sortFx';
 import BlobFx from './blobFx';
@@ -81,6 +87,85 @@ void main() {
 }`;
 
 const D2R = Math.PI / 180;
+
+/**
+ * Lens distortion's warp (lensFx.js DISTORT_FRAG's warp, its middle
+ * channel), from its uniforms: the point of the drawn picture (u, v, v up)
+ * that shows at the screen's (u, v).
+ */
+function lensWarp(U, u, v) {
+    const a = U.aspect.value;
+    const c = U.centre.value;
+    const k1 = U.k1.value;
+    const k2 = U.k2.value;
+    const dx = (u - c.x) * a;
+    const dy = v - c.y;
+    const n = 0.5 * Math.hypot(a, 1);
+    const r2 = (dx * dx + dy * dy) / (n * n);
+    const f = 1 + k1 * r2 + k2 * r2 * r2;
+    const s = U.zoom.value * (U.fill.value > 0.5 ? Math.max(1 + k1 + k2, 1) : 1);
+    return [c.x + (dx * f) / s / a, c.y + (dy * f) / s];
+}
+
+// The helpers (gizmo, corner markers, guides), drawn on their own, bent by
+// the same lens distortions as the picture under them (lensWarp, each in
+// turn, outermost first) and laid over it, so they sit on what they hold.
+const MAX_BENDS = 4;
+const BEND_FRAG = /* glsl */`
+uniform sampler2D tOverlay;
+uniform int count;
+uniform float k1[${MAX_BENDS}], k2[${MAX_BENDS}], scale[${MAX_BENDS}], edge[${MAX_BENDS}], aspect;
+uniform vec2 centre[${MAX_BENDS}];
+varying vec2 vUv;
+vec3 toSrgb(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+void main() {
+    vec2 uv = vUv;
+    for (int i = 0; i < ${MAX_BENDS}; i++) {
+        if (i >= count) break;
+        vec2 d = (uv - centre[i]) * vec2(aspect, 1.0);
+        vec2 rn = d / (0.5 * length(vec2(aspect, 1.0)));
+        float r2 = dot(rn, rn);
+        float f = 1.0 + k1[i] * r2 + k2[i] * r2 * r2;
+        uv = centre[i] + (d * f / scale[i]) / vec2(aspect, 1.0);
+        if (edge[i] > 1.5) uv = 1.0 - abs(1.0 - mod(uv, 2.0));
+        else if (edge[i] > 0.5) uv = clamp(uv, 0.0, 1.0);
+        else if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) discard;
+    }
+    // Drawn into a linear target, premultiplied: to the screen's sRGB.
+    vec4 c = texture2D(tOverlay, uv);
+    if (c.a <= 0.0) discard;
+    gl_FragColor = vec4(toSrgb(c.rgb / c.a) * c.a, c.a);
+}`;
+
+function makeOverlayBend() {
+    const zeros = () => new Array(MAX_BENDS).fill(0);
+    const mat = new THREE.ShaderMaterial({
+        uniforms: {
+            tOverlay: { value: null },
+            count: { value: 0 },
+            k1: { value: zeros() },
+            k2: { value: zeros() },
+            scale: { value: zeros().map(() => 1) },
+            edge: { value: zeros() },
+            aspect: { value: 1 },
+            centre: { value: Array.from({ length: MAX_BENDS }, () => new THREE.Vector2(0.5, 0.5)) },
+        },
+        vertexShader: 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+        fragmentShader: BEND_FRAG,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+        blending: THREE.CustomBlending,
+        blendSrc: THREE.OneFactor,
+        blendDst: THREE.OneMinusSrcAlphaFactor,
+        blendSrcAlpha: THREE.OneFactor,
+        blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+    });
+    return new FullScreenQuad(mat);
+}
+
 const OVERLAY_ONLY = 1 << LAYER.OVERLAY;
 
 // The sun's shadow is split across several shadow maps, one per thing that
@@ -228,6 +313,7 @@ export default class Engine {
     constructor() {
         this.project = null;
         this.mode = 'preview';
+        this.editView = { through: false, showHidden: false, frustums: true }; // setEditView
         this.selectedId = null;
         this.analysis = { music: null, spectrum: null, spectrumAt: () => null };
         this.library = () => ({ assets: [] });
@@ -371,6 +457,11 @@ export default class Engine {
         this.bgCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
         this.bgQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), gradeMaterial({ transparent: true, depthWrite: false }));
         this.bgScene.add(this.bgQuad);
+        // A depth take's Depth map: its depth, colour-mapped, over the footage.
+        this.depthMap = new DepthMapLayer();
+        this.bgScene.add(this.depthMap.mesh);
+        // Whether float textures (the depth) can be sampled smoothly.
+        this.floatLinear = renderer.extensions.has('OES_texture_float_linear');
         this.layerScene = new THREE.Scene();
         this.layerQuads = [];
 
@@ -382,7 +473,8 @@ export default class Engine {
         const fxTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, stencilBuffer: true });
         this.composer = new EffectComposer(renderer, fxTarget);
         // Each Glow effect gets its own passes before gamma (glow works in
-        // linear light); haze and grade come after it, on display colour.
+        // linear light); haze, grade and the lens effects (lensFx.js) come
+        // after it, on display colour.
         // Within each group they run in the outliner's order.
         this.gamma = new ShaderPass(GammaCorrectionShader);
         this.composer.addPass(this.gamma);
@@ -396,6 +488,8 @@ export default class Engine {
 
         this.windows = new WindowCompositor(renderer);
         this.holdout = new HoldoutPass(renderer);
+        // Where objects hidden behind the mattes on their own are hidden (withHidden).
+        this.hideMask = new HoldoutPass(renderer);
         this.mattes = new MatteSet();
 
         // Editing furniture, on the overlay layer.
@@ -411,6 +505,13 @@ export default class Engine {
         this.helpers.traverse((o) => o.layers.set(LAYER.OVERLAY));
 
         this.gizmo = new TransformControls(this.freeCamera, renderer.domElement);
+        // Its handles are drawn bent with the picture (drawOverlayBent), so
+        // the pointer is followed back through the lens to where they are.
+        const pointer = this.gizmo._getPointer;
+        this.gizmo._getPointer = (event) => {
+            const q = this.unlensEvent(event);
+            return q ? pointer({ button: event.button, clientX: q.x, clientY: q.y }) : { x: 9, y: 9, button: event.button };
+        };
         this.gizmo.setSize(0.7);
         this.gizmo.enabled = false;
         this.gizmo.visible = false;
@@ -421,7 +522,7 @@ export default class Engine {
         this.gizmo.traverse((o) => o.layers.set(LAYER.OVERLAY));
         this.gizmo.getRaycaster().layers.enableAll();
         this.gizmo.addEventListener('dragging-changed', (e) => {
-            this.controls.enabled = !e.value && this.mode !== 'preview';
+            this.controls.enabled = !e.value && !this.programView;
             this.dragging = e.value;
             // What it holds isn't reset from the project mid-drag (a spline's handle).
             if (this.gizmo.object) this.gizmo.object.userData.dragging = e.value;
@@ -546,6 +647,8 @@ export default class Engine {
         this.controls?.dispose();
         this.windows?.dispose();
         this.holdout?.dispose();
+        this.hideMask?.dispose();
+        this.overMatteRT?.dispose();
         this.footRT?.dispose();
         this.scanDepthRT?.dispose();
         this.frontRT?.dispose();
@@ -616,9 +719,25 @@ export default class Engine {
 
     setMode(mode) {
         this.mode = mode;
-        this.controls.enabled = mode !== 'preview';
+        this.controls.enabled = !this.programView;
         if (mode !== 'preview') this.viewActive();
         this.dirty = true;
+    }
+
+    /**
+     * Edit mode's view: `through` the program camera (the clip's, as the
+     * preview has it, footage and all) instead of the free one, `showHidden`
+     * objects (drawn, and picked, as if Visible), and the camera `frustums`.
+     */
+    setEditView(view) {
+        this.editView = { ...this.editView, ...view };
+        this.controls.enabled = !this.programView;
+        this.dirty = true;
+    }
+
+    /** Looking through the program camera: preview, or edit mode looking through it. */
+    get programView() {
+        return this.mode === 'preview' || (this.mode === 'edit' && !!this.editView?.through);
     }
 
     /** The free camera's view now: where it is, what it orbits, its lens and fly speed. */
@@ -699,7 +818,8 @@ export default class Engine {
             root.visible = false;
             this.scene.add(root);
             const s = { id: sc.id, root, adapters: new Map(), take: sc.take, rig: null };
-            if (sc.take) s.rig = new TakeRig(sc.take, root, () => { this.dirty = true; this.emit('change'); });
+            const changed = () => { this.dirty = true; this.emit('change'); };
+            if (sc.take) s.rig = sc.kind === 'depth' ? new DepthRig(sc.take, root, changed) : new TakeRig(sc.take, root, changed);
             this.scenes.set(sc.id, s);
         });
         // Objects: adapters for the placed ones.
@@ -769,7 +889,9 @@ export default class Engine {
         c.addPass(this.matteTop);
         c.addPass(this.gamma);
         this.postPasses = effects.filter((e) => e.type !== 'glow' && !NOT_PASSES.has(e.type)).map((e) => {
-            const pass = new ShaderPass(e.type === 'grade' ? GradeShader : DreamHazeShader);
+            let pass;
+            if (isLensFx(e.type)) pass = makeLensPass(e.type);
+            else pass = new ShaderPass(e.type === 'grade' ? GradeShader : DreamHazeShader);
             c.addPass(pass);
             return { id: e.id, type: e.type, pass };
         });
@@ -811,7 +933,11 @@ export default class Engine {
             pass.enabled = fx && !!p && p.visible !== false;
             if (!pass.enabled) return;
             const u = pass.uniforms;
-            if (type === 'haze') {
+            if (isLensFx(type)) {
+                pass.enabled = applyLensPass(type, pass, p, {
+                    t: frame.t, aspect: size.x / Math.max(1, size.y), drawNo: this.drawNo,
+                });
+            } else if (type === 'haze') {
                 pass.enabled = p.amount > 0;
                 u.intensity.value = p.amount;
                 u.tint.value = Math.min(1, p.amount);
@@ -857,7 +983,7 @@ export default class Engine {
             keepQt.add(`win:${id}`);
             if (sc.id === this.activeSceneId && (this.exporting || op.qt_preview !== false)) winQt = true;
         }));
-        any = any || winQt;
+        any = any || winQt || (fx && !!this.frameWanted);
         this.qtFx.forEach((q, id) => { if (!keepQt.has(id)) { q.dispose(); this.qtFx.delete(id); } });
         this.unwarp?.targets.forEach((rt, id) => { if (!keepQt.has(`win:${id}`)) { rt.dispose(); this.unwarp.targets.delete(id); } });
         const cur = this.composer.renderTarget1;
@@ -880,6 +1006,140 @@ export default class Engine {
         return null;
     }
 
+    // ---- The lens: what the screen shows where --------------------------------------------
+    //
+    // Lens distortion (lensFx.js) bends the finished picture: what shows at a
+    // point of the screen was drawn somewhere else, or nowhere (past the
+    // picture's edge). Picking, the gizmo and the boxes over the frame follow
+    // a point back through it, so they meet things where they are seen. The
+    // gizmo, the corner markers and the other helpers are drawn after the
+    // effects but bent the same way (drawOverlayBent), so the pointer meets
+    // them through it too: what shows and what takes the click never differ.
+
+    /** The distortions bending the picture now, outermost first. */
+    lensWarps() {
+        if (this.mode === 'edit' || this.exporting || !this.postPasses) return [];
+        return this.postPasses.filter((x) => x.type === 'distort' && x.pass.enabled).map((x) => x.pass.uniforms).reverse();
+    }
+
+    /** The helpers' layer drawn on its own and laid over the screen through the lens (BEND_FRAG). */
+    drawOverlayBent(cam, warps) {
+        const r = this.renderer;
+        const size = r.getDrawingBufferSize(new THREE.Vector2());
+        let rt = this.overlayRT;
+        if (!rt || rt.width !== size.x || rt.height !== size.y) {
+            rt?.dispose();
+            rt = new THREE.WebGLRenderTarget(size.x, size.y, { samples: 4, type: THREE.HalfFloatType });
+            this.overlayRT = rt;
+        }
+        const clear = r.getClearColor(new THREE.Color());
+        const alpha = r.getClearAlpha();
+        r.setRenderTarget(rt);
+        r.setClearColor(0x000000, 0);
+        r.clear(true, true, false);
+        r.render(this.scene, cam);
+        r.setRenderTarget(null);
+        r.setClearColor(clear, alpha);
+        const q = this.overlayBend || (this.overlayBend = makeOverlayBend());
+        const u = q.material.uniforms;
+        u.tOverlay.value = rt.texture;
+        u.count.value = Math.min(MAX_BENDS, warps.length);
+        warps.slice(0, MAX_BENDS).forEach((U, i) => {
+            u.k1.value[i] = U.k1.value;
+            u.k2.value[i] = U.k2.value;
+            u.scale.value[i] = U.zoom.value * (U.fill.value > 0.5 ? Math.max(1 + U.k1.value + U.k2.value, 1) : 1);
+            u.edge.value[i] = U.edge.value;
+            u.centre.value[i].copy(U.centre.value);
+        });
+        u.aspect.value = warps[0].aspect.value;
+        q.render(r);
+    }
+
+    /** What changes where things show: for anything kept in step with it. */
+    lensKey() {
+        return this.lensWarps().map((U) => [U.k1.value, U.k2.value, U.zoom.value, U.fill.value, U.edge.value, U.aspect.value, U.centre.value.x, U.centre.value.y].join()).join('|');
+    }
+
+    /**
+     * Where on the drawn frame (u, v 0..1, v up) the screen's point (u, v)
+     * shows, or null where it shows nothing of it (past a black edge).
+     */
+    lensToFrame(u, v) {
+        let x = u;
+        let y = v;
+        for (const U of this.lensWarps()) {
+            [x, y] = lensWarp(U, x, y);
+            const edge = U.edge.value;
+            if (edge > 1.5) { x = 1 - Math.abs(1 - (((x % 2) + 2) % 2)); y = 1 - Math.abs(1 - (((y % 2) + 2) % 2)); }
+            else if (edge > 0.5) { x = Math.min(1, Math.max(0, x)); y = Math.min(1, Math.max(0, y)); }
+            else if (x < 0 || y < 0 || x > 1 || y > 1) return null;
+        }
+        return { x, y };
+    }
+
+    /** Where on the screen (u, v) the drawn frame's point (u, v) shows: lensToFrame undone. */
+    lensToScreen(u, v) {
+        let x = u;
+        let y = v;
+        const warps = this.lensWarps();
+        for (let i = warps.length - 1; i >= 0; i--) {
+            const tx = x;
+            const ty = y;
+            for (let k = 0; k < 40; k++) {
+                const [wx, wy] = lensWarp(warps[i], x, y);
+                const ex = tx - wx;
+                const ey = ty - wy;
+                x += ex;
+                y += ey;
+                if (Math.abs(ex) + Math.abs(ey) < 1e-6) break;
+            }
+        }
+        return { x, y };
+    }
+
+    /** A pointer event's place on the canvas followed back through the lens, in client pixels; null where nothing shows. */
+    unlensEvent(e) {
+        const box = this.renderer.domElement.getBoundingClientRect();
+        if (!this.lensWarps().length) return { x: e.clientX, y: e.clientY };
+        const q = this.lensToFrame((e.clientX - box.left) / box.width, 1 - (e.clientY - box.top) / box.height);
+        return q ? { x: box.left + q.x * box.width, y: box.top + (1 - q.y) * box.height } : null;
+    }
+
+    /**
+     * What a ray meets that is shown, nearest first: not hidden objects (a
+     * model hides by fading out, still there), nor the hidden parts of shown
+     * ones, nor the empty parts of text, pictures and visualizers (only where
+     * they draw something, or within a little of it).
+     */
+    hitsAt(s, ray, only = null) {
+        const targets = [];
+        s.adapters.forEach((a, id) => {
+            if ((!only || id === only) && a.object?.visible !== false && !this.hiddenIds?.has(id)) targets.push(a.object);
+        });
+        const shown = (o) => { for (let x = o; x; x = x.parent) if (!x.visible) return false; return true; };
+        const drawn = (h) => {
+            let o = h.object;
+            while (o && !o.userData.objectId) o = o.parent;
+            const tx = o && s.adapters.get(o.userData.objectId)?.text;
+            if (!tx || h.object !== tx.mesh || !h.uv) return true;
+            return tx.drawnAt(h.uv);
+        };
+        return ray.intersectObjects(targets, true).filter((h) => shown(h.object) && drawn(h));
+    }
+
+    /** Whether object `id` shows something at the screen's point (client pixels), through the lens. */
+    shownAt(id, x, y) {
+        const s = this.scenes.get(this.activeSceneId);
+        if (!s || !this.activeCamera) return false;
+        const at = this.unlensEvent({ clientX: x, clientY: y });
+        if (!at) return false;
+        const box = this.renderer.domElement.getBoundingClientRect();
+        const ray = new THREE.Raycaster();
+        ray.layers.enableAll();
+        ray.setFromCamera(new THREE.Vector2(((at.x - box.left) / box.width) * 2 - 1, -((at.y - box.top) / box.height) * 2 + 1), this.activeCamera);
+        return this.hitsAt(s, ray, id).length > 0;
+    }
+
     pick(e) {
         if (e.button !== 0 || this.gizmo.dragging || this.gizmo.axis || !this.activeCamera) return;
         // Editing a mesh, a click is the mesh editor's.
@@ -887,6 +1147,18 @@ export default class Engine {
         const s = this.scenes.get(this.activeSceneId);
         if (!s) return;
         const box = this.renderer.domElement.getBoundingClientRect();
+        // Where the click lands on what is drawn, through any lens distortion.
+        const at = this.unlensEvent(e);
+        if (!at) {
+            // Past the picture's edge: nothing there to pick.
+            this.pickStart = { x: e.clientX, y: e.clientY };
+            const none = (ev) => {
+                window.removeEventListener('pointerup', none);
+                if (Math.hypot(ev.clientX - this.pickStart.x, ev.clientY - this.pickStart.y) <= 4) this.emit('pick', null);
+            };
+            window.addEventListener('pointerup', none);
+            return;
+        }
         // A corner marker, by distance on screen: they are only a few pixels across.
         if (this.cornerTargetNow && this.cornerHandles.visible) {
             const p = new THREE.Vector3();
@@ -896,19 +1168,18 @@ export default class Engine {
                 if (!h.visible) return;
                 h.getWorldPosition(p).project(this.activeCamera);
                 if (p.z < -1 || p.z > 1) return;
-                const d = Math.hypot(((p.x + 1) / 2) * box.width + box.left - e.clientX, ((1 - p.y) / 2) * box.height + box.top - e.clientY);
+                // Bent with the picture (drawOverlayBent), so met through the lens.
+                const d = Math.hypot(((p.x + 1) / 2) * box.width + box.left - at.x, ((1 - p.y) / 2) * box.height + box.top - at.y);
                 if (d < 18 && (!best || d < best.d)) best = { d, i };
             });
             if (best) { this.emit('cornerPick', best.i); return; }
         }
-        const ndc = new THREE.Vector2(((e.clientX - box.left) / box.width) * 2 - 1, -((e.clientY - box.top) / box.height) * 2 + 1);
+        const ndc = new THREE.Vector2(((at.x - box.left) / box.width) * 2 - 1, -((at.y - box.top) / box.height) * 2 + 1);
         const ray = new THREE.Raycaster();
         ray.params.Points.threshold = 0.02;
         ray.layers.enableAll();
         ray.setFromCamera(ndc, this.activeCamera);
-        const targets = [];
-        s.adapters.forEach((a) => { if (a.object?.visible !== false) targets.push(a.object); });
-        const hits = ray.intersectObjects(targets, true);
+        const hits = this.hitsAt(s, ray);
         this.pickStart = { x: e.clientX, y: e.clientY };
         const up = (ev) => {
             window.removeEventListener('pointerup', up);
@@ -927,6 +1198,8 @@ export default class Engine {
     /** What the gizmo should hold for the selected object, if anything. */
     gizmoTargetFor(obj) {
         if (!obj || obj.gizmo === false || this.exporting) return null;
+        // Hidden, it has no gizmo (see pick).
+        if (this.hiddenIds?.has(obj.id)) return null;
         if (obj.type === 'take') {
             const s = this.scenes.get(obj.sceneId);
             return s ? { node: s.root, kind: 'take' } : null;
@@ -1130,7 +1403,7 @@ export default class Engine {
             };
         }
         // The pulse plane or line of the points or the wireframe, in that one's own frame.
-        const pulseSpace = obj.type === 'scanPoints' ? S.rig?.cloud && S.rig.overlay
+        const pulseSpace = obj.type === 'scanPoints' || obj.type === 'depthPoints' ? S.rig?.cloud && S.rig.overlay
             : obj.type === 'scanWire' ? S.rig?.wire && S.rig.wireOverlay : null;
         if (pulseSpace) {
             const key = obj.params.pulseMode === 'plane' ? 'pulsePlane' : obj.params.pulseMode === 'line' ? 'pulseLine' : null;
@@ -1142,10 +1415,11 @@ export default class Engine {
     }
 
     syncCorners(target, cam) {
-        this.cornerTargetNow = target;
+        // A hidden object's handles aren't shown: it can't be clicked on, as it can't be picked.
+        this.cornerTargetNow = target && !this.hiddenIds?.has(target.obj?.id) ? target : null;
         const H = this.cornerHandles;
         const G = this.cornerGuide;
-        if (!target) { H.visible = false; G.visible = false; return; }
+        if (!this.cornerTargetNow) { H.visible = false; G.visible = false; return; }
         if (H.parent !== target.space) target.space.add(H);
         if (G.parent !== target.space) target.space.add(G);
         target.space.updateMatrixWorld(true);
@@ -1289,7 +1563,7 @@ export default class Engine {
             if (k.repeating && now - k.at > 1000) delete this.keys[code];
         });
         const k = this.keys;
-        if (this.mode === 'preview' || !(k.KeyW || k.KeyS || k.KeyA || k.KeyD || k.KeyQ || k.KeyE)) return;
+        if (this.programView || !(k.KeyW || k.KeyS || k.KeyA || k.KeyD || k.KeyQ || k.KeyE)) return;
         const cam = this.freeCamera;
         const fwd = cam.getWorldDirection(new THREE.Vector3());
         const right = new THREE.Vector3().crossVectors(fwd, cam.up).normalize();
@@ -1381,7 +1655,7 @@ export default class Engine {
         // scene change) never says the drag ended, which would leave the
         // camera controls off for good.
         if (this.dragging && !this.gizmo.dragging) this.dragging = false;
-        this.controls.enabled = this.mode !== 'preview' && !this.dragging && !this.roto?.on;
+        this.controls.enabled = !this.programView && !this.dragging && !this.roto?.on;
         if (this.mode !== 'preview') this.controls.update();
 
         const frame = makeFrame(P, t, this.analysis);
@@ -1424,7 +1698,26 @@ export default class Engine {
         this.scenes.forEach((s, id) => { s.root.visible = id === sceneId; });
         const S = this.scenes.get(sceneId);
         const objects = S ? P.objects.filter((o) => o.sceneId === sceneId) : [];
-        const resolved = new Map(objects.map((o) => [o.id, resolveObject(o, frame)]));
+        // Editing with hidden objects shown: each 3D object (and window) drawn as if Visible.
+        const showHidden = this.mode === 'edit' && !!this.editView?.showHidden && !exporting;
+        const showable = (type) => type === 'window' || paramDefs(type).has('depthLayer');
+        // Editing is of the scene in 3D: what is laid over the frame (2D text,
+        // pictures, visualizers) isn't there, nor picked, hidden ones shown or not.
+        const editing = this.mode === 'edit' && !exporting;
+        const resolved = new Map(objects.map((o) => {
+            const p = resolveObject(o, frame);
+            if (editing && p.space === 'frame' && isPatchType(o.type)) return [o.id, p.visible === false ? p : { ...p, visible: false }];
+            return [o.id, showHidden && p.visible === false && showable(o.type) ? { ...p, visible: true } : p];
+        }));
+        // What can't be picked (nor shows a box, handles or a gizmo): what
+        // isn't drawn this frame. Hidden, or faded right out: either by its
+        // own settings or by a controller (a kick flashing it on, a Switch,
+        // an LFO), as resolved for this moment.
+        const faded = (o, p) => paramDefs(o.type).has('opacity') && Number.isFinite(p.opacity) && p.opacity <= 0.002;
+        this.hiddenIds = new Set(objects.filter((o) => {
+            const p = resolved.get(o.id);
+            return p && (p.visible === false || faded(o, p));
+        }).map((o) => o.id));
         const ofType = (type) => {
             const o = objects.find((x) => x.type === type);
             return o ? resolved.get(o.id) : null;
@@ -1442,7 +1735,8 @@ export default class Engine {
         const drawSize = this.renderer.getDrawingBufferSize(new THREE.Vector2());
         const aspect = drawSize.x / Math.max(1, drawSize.y);
         let cam;
-        if (this.mode !== 'preview') {
+        this.throughId = null; // the camera object looked through, if any ('solve': the take's)
+        if (!this.programView) {
             cam = this.freeCamera;
             cam.aspect = aspect;
             cam.updateProjectionMatrix();
@@ -1457,6 +1751,7 @@ export default class Engine {
                 ? objects.find((o) => o.id === camId && o.type === 'camera')
                 : (base?.media.kind === 'stage' ? objects.find((o) => o.type === 'camera') : null);
             if (camObj) {
+                this.throughId = camObj.id;
                 const pose = cameraPoseAt(camObj, resolveObject(camObj, frame), t);
                 cam = pose.ortho ? this.orthoCamera : this.objectCamera;
                 cam.position.copy(pose.pos);
@@ -1469,10 +1764,14 @@ export default class Engine {
                     cam.updateProjectionMatrix();
                 }
             } else if (rig?.track && !rig.track.unsolved && takeTime != null) {
+                this.throughId = 'solve';
                 cam = this.trackedCamera;
-                const pose = poseAt(takeTime, rig.track);
+                // A depth take's camera holds at each frame's pose, stepping with its footage and depth.
+                const pose = rig.isDepth ? rig.poseAt(takeTime) : poseAt(takeTime, rig.track);
                 if (pose) { cam.position.copy(pose.pos); cam.quaternion.copy(pose.quat); }
-                applyIntrinsics(cam, rig.track.intrinsics, aspect);
+                // A depth take films through the lens its depth is unprojected with (the Take's focal scale).
+                const lens = rig.isDepth ? rig.intrinsics(Math.max(0.05, Number.isFinite(takeP?.focalScale) ? takeP.focalScale : 1)) : null;
+                applyIntrinsics(cam, lens || rig.track.intrinsics, aspect);
             } else {
                 cam = this.freeCamera;
                 cam.aspect = aspect;
@@ -1501,7 +1800,34 @@ export default class Engine {
         setReactSeed(Math.floor(t * (P.output?.fps || 30) + 1e-6));
         const live = !!freq;
         const behind = { points: false, mesh: false, wire: false };
-        if (rig) {
+        // What the take's mattes do to each of its parts ('take', 'hidden' or 'over').
+        const matteOf = (p) => (p && p.depthLayer !== 'behind' ? matteModeOf(p) : 'take');
+        const takeMatte = { points: 'take', mesh: 'take', wire: 'take' };
+
+        // The footage, followed (or, exporting, decoded) when it is shown,
+        // when a matte shows it over hidden footage, or when a depth take's
+        // points and map take their colour from it (in edit mode too).
+        const showFootage = this.programView && base?.media.kind === 'take' && (footageP?.visible !== false || !!this.roto?.on);
+        // With footage hidden, mattes can still put the real object in front:
+        // the footage is then followed but only ever drawn inside a matte.
+        const matteOnly = !showFootage && this.programView && base?.media.kind === 'take'
+            && !!takeP?.mattesOverHidden && takeP?.mattesOn !== false;
+        const depthFootage = !!rig?.isDepth && base?.media.kind === 'take';
+        let footageTex = null;
+        if (showFootage || matteOnly || depthFootage) {
+            footageTex = opts.exportFrame ? opts.exportFrame(base.media.id) : this.pool.follow(base.clip, base.media, t, { playing: !!opts.playing });
+        }
+
+        if (rig?.isDepth) {
+            const pts = ofType('depthPoints');
+            rig.update({ take: takeP, points: pts }, {
+                takeTime, dir: src?.dir ?? 1, footage: footageTex, time: t, freq, live, drawSize, ss: this.ss,
+                // Editing: the whole take as one still cloud, not the frame's cone.
+                world: this.mode === 'edit' && !exporting && !this.programView,
+            });
+            behind.points = pts?.depthLayer === 'behind';
+            takeMatte.points = matteOf(pts);
+        } else if (rig) {
             const pts = ofType('scanPoints');
             const mesh = ofType('scanMesh');
             const wire = ofType('scanWire');
@@ -1525,6 +1851,7 @@ export default class Engine {
             behind.points = pts?.depthLayer === 'behind';
             behind.mesh = mesh?.depthLayer === 'behind';
             behind.wire = wire?.depthLayer === 'behind';
+            Object.assign(takeMatte, { points: matteOf(pts), mesh: matteOf(mesh), wire: matteOf(wire) });
         }
         const f = {
             // What expressions read now: variables and splines.
@@ -1550,9 +1877,16 @@ export default class Engine {
                 if (!owners.has(o.parentId)) owners.set(o.parentId, new Set());
                 owners.get(o.parentId).add(o.pointLabel.index);
             });
+            // 2D objects stack by their Order, then as they were added (later in front).
+            const flatRank = new Map(objects
+                .map((o, i) => ({ o, i, p: resolved.get(o.id) }))
+                .filter(({ o, p }) => p?.space === 'frame' && isPatchType(o.type))
+                .sort((x, y) => (x.p.frameZ || 0) - (y.p.frameZ || 0) || x.i - y.i)
+                .map(({ o }, r) => [o.id, r]));
             order.forEach((o) => {
                 const a = S.adapters.get(o.id);
                 if (!a) return;
+                if (a.text) a.text.frameRank = flatRank.get(o.id) ?? 0;
                 if (o.type === 'spline') a.knotOwners = owners.get(o.id) || null;
                 if (o.type === 'splinePoint') {
                     a.look = resolved.get(o.parentId) || {};
@@ -1564,6 +1898,9 @@ export default class Engine {
                 a.update(dt, f);
             });
         }
+        // Text, pictures and visualizers drawing nothing at all now (empty
+        // words from a blank Text controller, say) are as good as hidden.
+        S?.adapters.forEach((a, id) => { if (a.text?.blank?.()) this.hiddenIds.add(id); });
         this.placeSun(S, sunP);
         this.placeEmission(S, rig, ofType);
         this.syncHelpers(objects, resolved, S, takeTime);
@@ -1572,7 +1909,9 @@ export default class Engine {
         this.meshEditor.frame(meshEditing && S && S.id === this.meshEdit.sceneId ? rig : null, cam, drawSize);
 
         // ---- Layers: behind or in front of the footage
-        let behindCount = rig ? rig.assignLayers(behind) : 0;
+        let behindCount = rig ? rig.assignLayers(behind, takeMatte) : 0;
+        // Anything hidden behind the mattes on its own (they are followed for it).
+        let hiddenCount = Object.values(takeMatte).filter((m) => m === 'hidden').length;
         if (S) {
             S.adapters.forEach((a, id) => {
                 // Windows keep the camera layers their passes draw them on.
@@ -1581,8 +1920,13 @@ export default class Engine {
                 if (a.standIn) { a.assignStandInLayers(); return; }
                 const p = resolved.get(id);
                 const back = p?.depthLayer === 'behind';
+                // What the mattes do to it (a spline's points as to their spline).
+                const matte = matteOf(a.parentId ? resolved.get(a.parentId) || p : p);
+                if (matte === 'hidden' && a.object.visible) hiddenCount++;
+                const matteBit = matte === 'over' ? 1 << LAYER.OVER_MATTE : matte === 'hidden' ? 1 << LAYER.UNDER_MATTE : 0;
                 // And the shadow map it casts into (a spline's points cast into their spline's).
-                const mask = (1 << (back ? LAYER.BEHIND : LAYER.FRONT)) | (this.casterBits.get(id) || this.casterBits.get(a.parentId) || 0);
+                const mask = (1 << (back ? LAYER.BEHIND : LAYER.FRONT)) | matteBit
+                    | (this.casterBits.get(id) || this.casterBits.get(a.parentId) || 0);
                 const walk = (o) => {
                     // A child object's nodes are its own to set.
                     if (o !== a.object && o.userData.objectId && o.userData.objectId !== id) return;
@@ -1596,15 +1940,6 @@ export default class Engine {
         }
 
         // ---- Footage
-        const showFootage = this.mode === 'preview' && base?.media.kind === 'take' && (footageP?.visible !== false || !!this.roto?.on);
-        // With footage hidden, mattes can still put the real object in front:
-        // the footage is then followed but only ever drawn inside a matte.
-        const matteOnly = !showFootage && this.mode === 'preview' && base?.media.kind === 'take'
-            && !!takeP?.mattesOverHidden && takeP?.mattesOn !== false;
-        let footageTex = null;
-        if (showFootage || matteOnly) {
-            footageTex = opts.exportFrame ? opts.exportFrame(base.media.id) : this.pool.follow(base.clip, base.media, t, { playing: !!opts.playing });
-        }
         this.bgQuad.visible = !!footageTex && showFootage;
         if (footageTex) {
             if (this.bgQuad.material.map !== footageTex) { this.bgQuad.material.map = footageTex; this.bgQuad.material.needsUpdate = true; }
@@ -1613,10 +1948,19 @@ export default class Engine {
             setPictureGrade(this.bgQuad.material, footageP);
             this.coverQuad(this.bgQuad, rig?.track?.intrinsics, aspect);
         }
+        // A depth take's Depth map, over the footage, covering the frame as it does.
+        const mapShown = this.programView && base?.media.kind === 'take' && !!rig?.isDepth
+            && this.depthMap.apply(ofType('depthMap'), rig, footageTex, t, this.floatLinear);
+        if (!mapShown) this.depthMap.mesh.visible = false;
+        else {
+            this.coverQuad(this.depthMap.mesh, rig.track?.intrinsics, aspect);
+            // Mattes and windows crop by the footage quad's cover, footage shown or not.
+            this.coverQuad(this.bgQuad, rig.track?.intrinsics, aspect);
+        }
 
         // Plain video layers over the base (preview only).
         const layers = [];
-        if (this.mode === 'preview') {
+        if (this.programView) {
             program.overlays.forEach((ov) => {
                 const tex = opts.exportFrame ? opts.exportFrame(ov.media.id) : this.pool.follow(ov.clip, ov.media, t, { playing: !!opts.playing });
                 if (!tex) return;
@@ -1628,7 +1972,7 @@ export default class Engine {
         }
         if (!exporting) {
             const keep = new Set();
-            if (showFootage || matteOnly) keep.add(base.media.id);
+            if (showFootage || matteOnly || depthFootage) keep.add(base.media.id);
             program.overlays.forEach((o) => keep.add(o.media.id));
             this.pool.park(keep);
         }
@@ -1639,6 +1983,7 @@ export default class Engine {
             r0.setRenderTarget(null);
             r0.setClearColor(0x000000, 1);
             r0.clear();
+            this.depthMap.mesh.visible = false;
             if (footageTex) {
                 this.bgQuad.scale.set(1, 1, 1);
                 this.bgQuad.material.opacity = 1;
@@ -1652,25 +1997,36 @@ export default class Engine {
 
         // Mattes on the take's frame.
         const mattesOn = (showFootage || (matteOnly && !!footageTex)) && takeP?.mattesOn !== false && rig?.track && !rig.track.unsolved;
+        // Objects hidden behind the mattes on their own want every one of
+        // them, whatever the holdouts and the footage are doing.
+        const hiding = hiddenCount > 0 && this.mode === 'preview' && base?.media.kind === 'take' && !!rig?.track && !rig.track.unsolved;
         let holdTex = [];
+        let hideTex = [];
         if (S?.take) {
             this.mattes.set(S.take, mattesFor(S.take));
-            if (mattesOn) {
-                const holdMap = objects.find((o) => o.type === 'take')?.extra?.matteHoldout || {};
+            if (mattesOn || hiding) {
                 const ids = Array.from(this.mattes.tracks.keys());
                 const idx = Math.max(0, Math.min(rig.track.frame_count - 1, Math.floor(takeTime * rig.track.fps + 1e-3)));
-                const winMattes = [];
-                S.adapters.forEach((a) => { if (a.model?.op?.matte) winMattes.push(a.model.op.matte); });
-                this.blobActive.forEach(({ p }) => { if (p.spawnWindows && p.matte) winMattes.push(p.matte); });
-                const all = Array.from(new Set([...ids.filter((id) => holdMap[id] !== false), ...winMattes]));
+                let all = hiding ? [...ids] : [];
+                if (mattesOn) {
+                    const holdMap = objects.find((o) => o.type === 'take')?.extra?.matteHoldout || {};
+                    const winMattes = [];
+                    S.adapters.forEach((a) => { if (a.model?.op?.matte) winMattes.push(a.model.op.matte); });
+                    this.blobActive.forEach(({ p }) => { if (p.spawnWindows && p.matte) winMattes.push(p.matte); });
+                    all = [...all, ...ids.filter((id) => holdMap[id] !== false), ...winMattes];
+                    holdTex = ids.filter((id) => holdMap[id] !== false).map((id) => this.mattes.texture(id)).filter(Boolean);
+                }
+                all = Array.from(new Set(all));
                 if (!opts.exportFrame) this.mattes.follow(all, idx, src?.dir < 0);
                 this.matteFrame = { all, idx, back: src?.dir < 0 };
-                holdTex = ids.filter((id) => holdMap[id] !== false).map((id) => this.mattes.texture(id)).filter(Boolean);
+                if (hiding) hideTex = ids.map((id) => this.mattes.texture(id)).filter(Boolean);
             }
         }
+        // Hiding needs the frame in a target it can read back (applyEffects).
+        this.frameWanted = hideTex.length > 0;
 
         this.compose({
-            cam, behindCount, footage: this.bgQuad.visible, matteFootage: matteOnly && !!footageTex, holdTex, layers, S, frame, sortNow: exporting, objects,
+            cam, behindCount, footage: this.bgQuad.visible || this.depthMap.mesh.visible, matteFootage: matteOnly && !!footageTex, holdTex, hideTex, layers, S, frame, sortNow: exporting, objects,
             baseTrack: base?.track?.id || null,
         });
         this.lastTime = t;
@@ -1710,6 +2066,8 @@ export default class Engine {
         casters.forEach((c) => box.union(c.box));
         const casting = !!sun.shadows && casters.length > 0;
         if (S?.rig?.catcher) {
+            // A depth take's catcher is its depth as a mesh, made for the frame when something casts.
+            if (casting) S.rig.ensureSurface?.();
             S.rig.catcher.visible = casting;
             S.rig.catcher.material.opacity = sun.shadowOpacity;
         }
@@ -1835,14 +2193,15 @@ export default class Engine {
         if (S) {
             S.root.updateMatrixWorld(true);
             const unit = S.root.getWorldScale(new THREE.Vector3()).x;
-            const P = rig?.cloud ? ofType('scanPoints') : null;
+            const P = rig?.cloud ? ofType(rig.pointsType || 'scanPoints') : null;
             if (P?.emitOn && P.visible !== false && rig.cloudReact?.base) {
                 const g = rig.cloud.geometry;
                 const total = g.getAttribute('position').count;
                 sources.push({
                     id: `scan:${S.id}`,
                     pos: rig.cloudReact.base,
-                    col: P.colorMode === 'solid' ? null : (g.getAttribute('color')?.array || null),
+                    // A depth take's points colour on the GPU; it reads them off the footage for this (rig.pointColors).
+                    col: P.colorMode === 'solid' ? null : (rig.pointColors || g.getAttribute('color')?.array || null),
                     count: Math.min(total, g.drawRange.count, rig.cloudReact.base.length / 3),
                     matrixWorld: rig.cloud.matrixWorld,
                     unit,
@@ -1928,7 +2287,9 @@ export default class Engine {
     syncHelpers(objects, resolved, S, takeTime = null) {
         const edit = this.mode === 'edit' && !this.exporting;
         this.helpers.visible = edit;
-        const sphere = S?.rig?.sphere;
+        const frustums = this.editView?.frustums !== false;
+        // A depth take's grid stays put under the whole take (its sphere follows the camera).
+        const sphere = S?.rig?.worldSphere || S?.rig?.sphere;
         const reach = sphere ? Math.max(0.15, sphere.radius * 0.35) : 0.4;
         if (sphere) {
             const c = S.root.localToWorld(sphere.center.clone());
@@ -1956,14 +2317,19 @@ export default class Engine {
                 this.cameraHelpers.set(o.id, h);
             }
             this.placeFrustum(h, pose.pos, pose.quat, pose.fov, reach, pose.height);
+            // Off when asked, and the one looked through.
+            h.visible = frustums && this.throughId !== o.id;
         });
         // The solve: where the real camera was at this moment of the take.
         if (!this.solveHelper) this.solveHelper = this.makeFrustum('#6fd3ff');
         const track = S?.rig?.track;
-        const pose = track && !track.unsolved && takeTime != null ? poseAt(takeTime, track) : null;
-        this.solveHelper.visible = !!pose;
+        const pose = track && !track.unsolved && takeTime != null
+            ? (S.rig.isDepth ? S.rig.poseAt(takeTime) : poseAt(takeTime, track)) : null;
+        this.solveHelper.visible = !!pose && frustums && this.throughId !== 'solve';
         if (pose) {
-            const fov = THREE.MathUtils.radToDeg(2 * Math.atan(track.intrinsics.height / (2 * track.intrinsics.fy)));
+            // A depth take's camera films through its Take's focal scale.
+            const intr = S.rig.isDepth ? S.rig.intrinsics() || track.intrinsics : track.intrinsics;
+            const fov = THREE.MathUtils.radToDeg(2 * Math.atan(intr.height / (2 * intr.fy)));
             this.placeFrustum(this.solveHelper, pose.pos, pose.quat, fov, reach);
         }
     }
@@ -2014,10 +2380,82 @@ export default class Engine {
         const flat = [];
         this.scene.traverseVisible((o) => { if (o.userData.frame2D) flat.push(o); });
         flat.forEach((o) => { o.visible = false; });
-        this.renderLayer(this.composeScene, cam, LAYER.FRONT, r);
-        cam.layers.set(LAYER.FRONT);
+        this.withHidden(r, cam, (layer) => {
+            if (layer === LAYER.FRONT) this.renderLayer(this.composeScene, cam, LAYER.FRONT, r);
+            else { cam.layers.set(layer); r.render(this.scene, cam); }
+        });
         flat.forEach((o) => { o.visible = true; });
         this.holdOutSource();
+    }
+
+    /** What is visible in front of the footage and on layer `bit` too (not the lights, which are on every layer). */
+    nodesOn(bit) {
+        const out = [];
+        this.scene.traverseVisible((o) => {
+            if (!o.isLight && o.layers.isEnabled(bit) && o.layers.isEnabled(LAYER.FRONT)) out.push(o);
+        });
+        return out;
+    }
+
+    /**
+     * Draw the scene in front of the footage with `draw(layer)`, into the
+     * bound target. What is on the `aside` layers is left out (still casting
+     * into the shadow maps, which pick their casters by their own layers).
+     * What is hidden behind the mattes on its own goes last: the frame
+     * without it is kept, it is drawn (against the depth of the rest), and
+     * the frame without it laid back wherever a matte is, so only it is
+     * hidden there and everything else is as it was.
+     */
+    withHidden(r, cam, draw, aside = []) {
+        const target = r.getRenderTarget();
+        const under = this.hideOn && target ? this.nodesOn(LAYER.UNDER_MATTE) : [];
+        const out = [...under, ...aside.flatMap((b) => this.nodesOn(b))];
+        const masks = out.map((o) => o.layers.mask);
+        out.forEach((o) => { o.layers.disable(LAYER.FRONT); o.layers.disable(LAYER.SCAN_FRONT); });
+        draw(LAYER.FRONT);
+        out.forEach((o, i) => { o.layers.mask = masks[i]; });
+        if (under.length) {
+            const snap = this.hideMask.baseRT;
+            r.setRenderTarget(snap);
+            this.windows.blit(target.texture);
+            r.setRenderTarget(target);
+            draw(LAYER.UNDER_MATTE);
+            this.hideMask.apply(snap.texture);
+        }
+        cam.layers.set(LAYER.FRONT);
+    }
+
+    /** The scene in front of the footage (`lift`: less what is drawn over the mattes, which waits for them). */
+    drawFront(S, cam, lift) {
+        const r = this.renderer;
+        this.withHidden(r, cam, (layer) => {
+            if (layer === LAYER.FRONT) this.renderLayer(S, cam, LAYER.FRONT);
+            else { cam.layers.set(layer); r.render(this.scene, cam); }
+        }, lift ? [LAYER.OVER_MATTE] : []);
+    }
+
+    /**
+     * The 3D that is drawn over the take's mattes, once they are laid: on
+     * top of them, against the depth of everything else in front. With a
+     * glow on, the holdout is taken off what it covers too, so it glows,
+     * lights and is left out of the mattes laid back over the glow.
+     */
+    drawOverMattes(cam, out, glowing) {
+        const r = this.renderer;
+        cam.layers.set(LAYER.OVER_MATTE);
+        r.render(this.scene, cam);
+        if (glowing) {
+            const hold = this.holdout.holdRT;
+            if (!this.overMatteRT) this.overMatteRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+            if (this.overMatteRT.width !== hold.width || this.overMatteRT.height !== hold.height) this.overMatteRT.setSize(hold.width, hold.height);
+            r.setRenderTarget(this.overMatteRT);
+            r.setClearColor(0x000000, 0);
+            r.clear();
+            r.render(this.scene, cam);
+            this.holdout.cut(this.overMatteRT.texture);
+            r.setRenderTarget(out);
+        }
+        cam.layers.set(LAYER.FRONT);
     }
 
     /** A held-out (matted) object stands in front of everything drawn: nothing behind it glows through it or lights it. */
@@ -2044,16 +2482,20 @@ export default class Engine {
         solids.forEach((o) => (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => {
             if (m && m.colorWrite) { m.colorWrite = false; mats.push(m); }
         }));
-        points.forEach((o) => { o.visible = false; });
-        lines.forEach((o) => { o.visible = false; });
-        cam.layers.set(LAYER.FRONT);
-        r.render(this.scene, cam);
-        mats.forEach((m) => { m.colorWrite = true; });
-        solids.forEach((o) => { o.visible = false; });
-        points.forEach((o) => { o.visible = true; });
-        r.render(this.scene, cam);
-        solids.forEach((o) => { o.visible = true; });
-        lines.forEach((o) => { o.visible = true; });
+        const draw = (layer) => {
+            mats.forEach((m) => { m.colorWrite = false; });
+            points.forEach((o) => { o.visible = false; });
+            lines.forEach((o) => { o.visible = false; });
+            cam.layers.set(layer);
+            r.render(this.scene, cam);
+            mats.forEach((m) => { m.colorWrite = true; });
+            solids.forEach((o) => { o.visible = false; });
+            points.forEach((o) => { o.visible = true; });
+            r.render(this.scene, cam);
+            solids.forEach((o) => { o.visible = true; });
+            lines.forEach((o) => { o.visible = true; });
+        };
+        this.withHidden(r, cam, draw);
         this.holdOutSource();
     }
 
@@ -2066,7 +2508,11 @@ export default class Engine {
         const rig = S?.rig;
         const standIns = [];
         S?.adapters.forEach((a) => { if (a.standIn) standIns.push(a); });
-        if (!rig?.mesh && !standIns.length) return null;
+        // The scan's mesh (its depth-only copy's version), or a depth take's depth as a mesh.
+        const surface = rig?.mesh
+            ? { geometry: rig.occluder?.geometry || rig.mesh.geometry, matrixWorld: S.root.matrixWorld }
+            : rig?.depthSurface?.() || null;
+        if (!surface && !standIns.length) return null;
         // `key` names the target: 'scanDepthCutRT' keeps a second depth, the
         // scan as windows that cut it leave it (drawn with MESH_CUT on).
         if (!this[key] || this[key].width !== size.x || this[key].height !== size.y) {
@@ -2085,12 +2531,12 @@ export default class Engine {
             this.depthStandIns = [];
         }
         S.root.updateMatrixWorld(true);
-        this.depthMesh.visible = !!rig?.mesh;
-        if (rig?.mesh) {
-            // What hides things behind the scan: its depth-only copy's version.
-            this.depthMesh.geometry = rig.occluder?.geometry || rig.mesh.geometry;
-            this.depthMesh.matrix.copy(S.root.matrixWorld);
-            this.depthMesh.matrixWorld.copy(S.root.matrixWorld);
+        this.depthMesh.visible = !!surface;
+        if (surface) {
+            // What hides things behind the scan.
+            this.depthMesh.geometry = surface.geometry;
+            this.depthMesh.matrix.copy(surface.matrixWorld);
+            this.depthMesh.matrixWorld.copy(surface.matrixWorld);
         }
         while (this.depthStandIns.length < standIns.length) {
             const m = new THREE.Mesh(undefined, this.depthPlain);
@@ -2176,9 +2622,13 @@ export default class Engine {
         r.setRenderTarget(this.footRT);
         r.setClearColor(0x000000, 1);
         r.clear();
+        // The footage alone: not the depth map over it.
+        const mapWas = this.depthMap.mesh.visible;
+        this.depthMap.mesh.visible = false;
         this.bgQuad.visible = true;
         r.render(this.bgScene, this.bgCamera);
         this.bgQuad.visible = false;
+        this.depthMap.mesh.visible = mapWas;
         return this.footRT.texture;
     }
 
@@ -2414,7 +2864,7 @@ export default class Engine {
     }
 
     compose({
-        cam, behindCount, footage, matteFootage, holdTex, layers, S, frame, sortNow, objects, baseTrack,
+        cam, behindCount, footage, matteFootage, holdTex, hideTex = [], layers, S, frame, sortNow, objects, baseTrack,
     }) {
         const r = this.renderer;
         // A take's backdrop, or a stage's. Resolved, so one linked to a controller follows it.
@@ -2488,6 +2938,9 @@ export default class Engine {
         // scene show through the person; firm it up so only the outline is soft.
         if (hold) this.holdout.build(holdTex, size, crop, matteFootage ? [0.25, 0.45] : null);
         this.pointHold = hold;
+        // Objects hidden behind any matte on their own (drawFront).
+        this.hideOn = hideTex.length > 0 && drawScene && !!out;
+        if (this.hideOn) this.hideMask.build(hideTex, size, crop);
         // With a glow on, the matted part of the frame goes back over it afterwards.
         const glowing = this.glowPasses.some((g) => g.point.enabled || g.bloom.enabled);
         this.matteSnap.enabled = hold && !!out && glowing;
@@ -2521,7 +2974,7 @@ export default class Engine {
             if (footage) { r.render(this.bgScene, this.bgCamera); r.clearDepth(); }
             if (!hold && drawScene) {
                 r.shadowMap.needsUpdate = true;
-                this.renderLayer(S, cam, LAYER.FRONT);
+                this.drawFront(S, cam, false);
             }
         } else {
             const comp = this.windows;
@@ -2561,7 +3014,7 @@ export default class Engine {
                 if (needPre) pre = this.copyFrame(target, size);
                 r.clearDepth();
                 r.shadowMap.needsUpdate = true;
-                this.renderLayer(S, cam, LAYER.FRONT);
+                this.drawFront(S, cam, false);
             }
         }
         if (hold) {
@@ -2571,8 +3024,11 @@ export default class Engine {
             clearTo(out);
             this.windows.blit(this.holdout.baseRT.texture);
             r.shadowMap.needsUpdate = true;
-            this.renderLayer(S, cam, LAYER.FRONT);
+            // What is drawn over the mattes waits until they are laid.
+            const lifted = this.nodesOn(LAYER.OVER_MATTE).length;
+            this.drawFront(S, cam, true);
             this.holdout.apply(over);
+            if (lifted) this.drawOverMattes(cam, out, glowing);
         }
 
         // Windows on the finished frame (footage, windows, and the meshes,
@@ -2679,7 +3135,10 @@ export default class Engine {
             // lines: against its own depth, not what the frame left.
             if (this.meshEditor.active) r.clearDepth();
             cam.layers.set(LAYER.OVERLAY);
-            r.render(this.scene, cam);
+            // Bent with the picture, where a lens distortion bends it.
+            const warps = fx ? this.lensWarps() : [];
+            if (warps.length) this.drawOverlayBent(cam, warps);
+            else r.render(this.scene, cam);
         }
         cam.layers.set(LAYER.FRONT);
         // The mask is this frame's: nothing drawn after it (another camera's

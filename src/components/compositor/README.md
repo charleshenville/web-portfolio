@@ -24,6 +24,12 @@ model/      plain data and pure functions, no three.js, no React
 engine/     three.js and media, no React
   Engine.js       renderer, scenes, cameras, modes, gizmo, compositing passes
   takeRig.js      a take's scan (mesh / points / wireframe) and its solve
+  depthRig.js     a depth take's (no scan; backend/vidtrack/depth_take.py): its pixels as points at
+                  their depth, in the world through each frame's solved camera; the depth as a
+                  mesh (hide behind it, shadows on it); the map's texture
+  depthMapLayer.js a depth take's Depth map: its depth through a colour map, over the footage
+  depthPack.js    a depth take's depth.bin, decoded frame by frame in a worker (depthPack.worker.js)
+  depthCodec.js   the pack's format (bit-exact with backend/vidtrack/depth.py); depthPalettes.js its colour maps
   meshEditor.js   mesh edit mode: picking, the overlay and the tools that fill a scan's holes
   adapters.js     placed objects wrapping lib/ (protagonist, sackboy, the headphone cat, props…)
   curveObject.js  Equations and Splines: ribbon lines, instanced or wire points
@@ -32,11 +38,16 @@ engine/     three.js and media, no React
   flowField.js    the curled-wave flow field both of those move through
   textObject.js   text in the scene or over the frame, plain or LaTeX
   pictures.js     Image objects' pictures: PNG/JPEG/WebP, and GIFs decoded frame by frame (played on the timeline)
+  meters.js       Visualizers drawn flat on text's patch: spectrum, spectrogram, waveform, oscilloscope,
+                  levels, loudness, stereo field. Each frame is worked out from the music buffer at the
+                  playhead (release and peak hold from the frames before), never carried over, so an
+                  export draws what the preview does
   shapeObject.js  shapes (cube, sphere…): a real object, or an invisible stand-in that hides what's behind it like the scan
   latex.js        MathJax, loaded on first use (mathjax.js), drawn as paths
   media.js        media links, audio mix + analysis, <video> pool
   transport.js    the clock (the audio hardware's while sound plays)
   exporter.js     offline frame-exact MP4 export (WebCodecs)
+  lensFx.js       grain, lens flare, lens distortion, chromatic aberration, motion blur passes
 ui/         React: Sidebar (outliner) + Inspector, Timeline, Params (link menu),
             Maths (expression fields, spline points, variables), Manifold (its sound and keypoints),
             MeshEdit (the Scan mesh's Edit mesh panel)
@@ -51,6 +62,22 @@ Rules of the road:
   the preview and an export agree frame for frame.
 - At any time the topmost visible 3D clip (take or stage) is the base; plain
   video clips above it are flat layers. Each take has its own scene in its own
-  scan frame.
+  scan frame. A depth take's scene (scene.kind 'depth') has no scan: its Depth
+  points and Depth map come from per-frame depth. Its track is solved from
+  the footage and depth (backend/vidtrack/depth_track.py), so each frame's
+  points go into the world through that frame's camera, and the camera,
+  held at each frame's pose, moves through them.
+- A take's mattes (its roto'd real objects) and each 3D object: its Mattes
+  setting says whether it goes as the take's holdouts do (which stand the
+  matted objects in front of all the 3D), is hidden wherever any matte is
+  on its own, holdouts or not, the rest of the frame left as it is
+  (UNDER_MATTE: drawn last, and the frame without it laid back inside the
+  mattes, Engine.withHidden), or is drawn over them (OVER_MATTE: after the
+  holdout is laid, and taken off it so glows treat it as in front too).
+- Only what is shown can be picked in the viewport (a hidden model fades
+  out but stays in the scene; it still can't be picked). Edit mode's view
+  options (toolbar, kept in the browser; Engine.setEditView): look through
+  the program camera, footage and all; show hidden objects, drawn and
+  pickable as if Visible; camera frustums.
 - Effects are objects with no scene, applied in outliner order (glow before
-  gamma, haze and grade after).
+  gamma; haze, grade and the lens effects after, on display colour).

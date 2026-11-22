@@ -167,6 +167,26 @@ export const WISP_DEFAULTS = {
     wispBlend: 'add',
 };
 
+/** Each ribbon's strand: the middle of the seeds sharing its cell, into `out`. */
+function strandGuides(seed, n, cell, out) {
+    const cells = new Map();
+    const cellOf = new Array(n);
+    for (let i = 0; i < n; i++) {
+        const c = `${Math.floor(seed[i * 3] / cell)},${Math.floor(seed[i * 3 + 1] / cell)},${Math.floor(seed[i * 3 + 2] / cell)}`;
+        cellOf[i] = c;
+        const acc = cells.get(c) || [0, 0, 0, 0];
+        acc[0] += seed[i * 3]; acc[1] += seed[i * 3 + 1]; acc[2] += seed[i * 3 + 2]; acc[3]++;
+        cells.set(c, acc);
+    }
+    for (let i = 0; i < n; i++) {
+        const acc = cells.get(cellOf[i]);
+        out[i * 3] = acc[0] / acc[3];
+        out[i * 3 + 1] = acc[1] / acc[3];
+        out[i * 3 + 2] = acc[2] / acc[3];
+    }
+    return out;
+}
+
 export default class Wisps {
     constructor() {
         this.material = new THREE.ShaderMaterial({
@@ -284,27 +304,41 @@ export default class Wisps {
             else col.fill(1, i * 3, i * 3 + 3);
             rand.set([r(), r(), r(), r()], i * 4);
         }
-        // Each ribbon's strand: the middle of the seeds sharing its cell.
-        const cells = new Map();
-        const cellOf = new Array(n);
-        for (let i = 0; i < n; i++) {
-            const c = `${Math.floor(seed[i * 3] / cell)},${Math.floor(seed[i * 3 + 1] / cell)},${Math.floor(seed[i * 3 + 2] / cell)}`;
-            cellOf[i] = c;
-            const acc = cells.get(c) || [0, 0, 0, 0];
-            acc[0] += seed[i * 3]; acc[1] += seed[i * 3 + 1]; acc[2] += seed[i * 3 + 2]; acc[3]++;
-            cells.set(c, acc);
-        }
-        const guide = new Float32Array(n * 3);
-        for (let i = 0; i < n; i++) {
-            const acc = cells.get(cellOf[i]);
-            guide.set([acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]], i * 3);
-        }
+        const guide = strandGuides(seed, n, cell, new Float32Array(n * 3));
         const g = this.geometry;
         g.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 3));
         g.setAttribute('aGuide', new THREE.InstancedBufferAttribute(guide, 3));
         g.setAttribute('aColor', new THREE.InstancedBufferAttribute(col, 3));
         g.setAttribute('aRand', new THREE.InstancedBufferAttribute(rand, 4));
         g.instanceCount = n;
+        // Which source points the ribbons grow from, for follow().
+        this.picked = pool.slice(0, n);
+        this.cell = cell;
+    }
+
+    /**
+     * For a source whose points move (a depth take's, every frame): read
+     * the seeds' positions, colours and strands again from the source
+     * arrays as they are now, keeping the same seeds. Cheap: a few thousand
+     * ribbons.
+     */
+    follow() {
+        const src = this.source;
+        const g = this.geometry;
+        const seedAttr = g.getAttribute('aSeed');
+        if (!src || !this.picked || !seedAttr || seedAttr.count !== this.picked.length) return;
+        const n = this.picked.length;
+        const seed = seedAttr.array;
+        const col = g.getAttribute('aColor').array;
+        for (let i = 0; i < n; i++) {
+            const s = this.picked[i];
+            seed.set(src.positions.subarray(s * 3, s * 3 + 3), i * 3);
+            if (src.colors) col.set(src.colors.subarray(s * 3, s * 3 + 3), i * 3);
+        }
+        strandGuides(seed, n, this.cell, g.getAttribute('aGuide').array);
+        seedAttr.needsUpdate = true;
+        g.getAttribute('aGuide').needsUpdate = true;
+        g.getAttribute('aColor').needsUpdate = true;
     }
 
     /**

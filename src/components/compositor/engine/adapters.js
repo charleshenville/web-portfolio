@@ -479,6 +479,16 @@ class ImageAdapter extends TextAdapter {
     }
 }
 
+/**
+ * A Visualizer: the music drawn flat (engine/meters.js) on a patch, placed,
+ * lit, blended and roughened exactly as text is.
+ */
+class MeterAdapter extends TextAdapter {
+    sync(obj, p, f) {
+        super.sync(obj, { ...p, text: '', textMode: 'plain', meter: { music: f?.music || null, time: f?.time ?? 0 } }, f);
+    }
+}
+
 // ---- A spline's point -------------------------------------------------------------------
 
 /**
@@ -596,6 +606,7 @@ export function makeAdapter(obj, parent, ctx) {
         case 'window': return new WindowAdapter(obj, parent);
         case 'text': return new TextAdapter(obj, parent);
         case 'image': return new ImageAdapter(obj, parent);
+        case 'meter': return new MeterAdapter(obj, parent);
         case 'splinePoint': return new SplinePointAdapter(obj, parent);
         case 'equation':
         case 'spline':

@@ -38,6 +38,19 @@ export const TAKE_OBJECTS = [
     ['sun', 'Sun'],
 ];
 
+// A depth take's (backend/vidtrack/depth_take.py): footage, its depth as a
+// colour-mapped layer over it, and its pixels as points at their depth.
+export const DEPTH_TAKE_OBJECTS = [
+    ['take', 'Take'],
+    ['footage', 'Footage'],
+    ['depthMap', 'Depth map'],
+    ['depthPoints', 'Points'],
+    ['sun', 'Sun'],
+];
+
+/** The kinds of take the manifest lists: a scan's (the default) or a depth take's. */
+export const takeKind = (t) => (t?.kind === 'depth' ? 'depth' : 'scan');
+
 export function makeObject(type, sceneId, over = {}) {
     return {
         id: newId(type),
@@ -73,12 +86,18 @@ export function createProject(name = 'Untitled') {
     };
 }
 
-/** The scene for a take, with its standing objects; made if it is missing. */
-export function ensureTakeScene(project, takeId, label) {
+/**
+ * The scene for a take, with its standing objects; made if it is missing.
+ * `kind` 'depth' makes a depth take's (its Take marked, so its lens shows).
+ */
+export function ensureTakeScene(project, takeId, label, kind = 'scan') {
     const found = project.scenes.find((s) => s.take === takeId);
     if (found) return { project, scene: found };
-    const scene = { id: newId('scn'), name: label || takeId, take: takeId };
-    const objects = TAKE_OBJECTS.map(([type, name]) => makeObject(type, scene.id, { name }));
+    const depth = kind === 'depth';
+    const scene = { id: newId('scn'), name: label || takeId, take: takeId, ...(depth ? { kind: 'depth' } : {}) };
+    const objects = (depth ? DEPTH_TAKE_OBJECTS : TAKE_OBJECTS).map(([type, name]) => makeObject(type, scene.id, {
+        name, ...(depth && type === 'take' ? { params: { depthTake: true } } : {}),
+    }));
     // A fresh take reads as the plain solve: footage on, scan layers off.
     return {
         project: { ...project, scenes: [...project.scenes, scene], objects: [...project.objects, ...objects] },
@@ -106,10 +125,11 @@ export function addStageScene(project, name = 'Stage') {
     };
 }
 
-export function takeMedia(project, takeId, label, duration) {
+export function takeMedia(project, takeId, label, duration, kind = 'scan') {
     const found = project.media.find((m) => m.kind === 'take' && m.src?.take === takeId);
     if (found) return { project, media: found };
-    const media = { id: newId('med'), kind: 'take', name: label || takeId, src: { type: 'take', take: takeId }, duration };
+    const src = { type: 'take', take: takeId, ...(kind === 'depth' ? { kind: 'depth' } : {}) };
+    const media = { id: newId('med'), kind: 'take', name: label || takeId, src, duration };
     return { project: { ...project, media: [...project.media, media] }, media };
 }
 

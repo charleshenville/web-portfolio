@@ -168,9 +168,22 @@ function ScreenSource({ obj }) {
             <Field label="Video">
                 <select className={styles.select} value={obj.params.video || ''} onChange={(e) => comp.setParam(obj.id, 'video', e.target.value || null, true)}>
                     <option value="">None</option>
-                    {comp.takes.map((t) => <option key={t.id} value={`take:${t.id}`}>Take · {t.label}</option>)}
-                    {PUBLIC_VIDEOS.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
-                    {comp.uploads.filter((u) => !PICTURE_EXT.test(u.name)).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                    {[['scan', 'Takes'], ['depth', 'Depth takes']].map(([kind, title]) => {
+                        const list = comp.takes.filter((t) => t.kind === kind);
+                        return list.length ? (
+                            <optgroup key={kind} label={title}>
+                                {list.map((t) => <option key={t.id} value={`take:${t.id}`}>{t.label}</option>)}
+                            </optgroup>
+                        ) : null;
+                    })}
+                    <optgroup label="Bundled video">
+                        {PUBLIC_VIDEOS.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                    </optgroup>
+                    {comp.uploads.some((u) => !PICTURE_EXT.test(u.name)) && (
+                        <optgroup label="Uploads">
+                            {comp.uploads.filter((u) => !PICTURE_EXT.test(u.name)).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                        </optgroup>
+                    )}
                 </select>
             </Field>
             <div className={styles.wideRow}>
@@ -628,7 +641,51 @@ function RotoSection({ obj }) {
     );
 }
 
+/** A depth take's lens: what the pack says, and what the focal scale makes of it. */
+function DepthLens({ obj }) {
+    const comp = useComp();
+    const rig = comp.rig(obj.sceneId);
+    const intr = rig?.isDepth ? rig.track?.intrinsics : null;
+    if (!intr) return <p className={styles.hint}>{rig?.status && rig.status !== 'ready' ? `Depth: ${rig.status}` : 'Loading the depth\u2026'}</p>;
+    const k = Number.isFinite(obj.params.focalScale) ? obj.params.focalScale : 1;
+    const fov = (f) => (2 * Math.atan(intr.height / (2 * f)) * 180) / Math.PI;
+    const assumed = rig.meta?.intrinsics?.focal_assumed;
+    return (
+        <p className={styles.hint}>
+            {`Published: ${Math.round(intr.fx)} px (${fov(intr.fy).toFixed(1)}\u00b0 high)${assumed ? ', assumed: the lens wasn\u2019t known' : ''}. Now: ${Math.round(intr.fx * k)} px, ${fov(intr.fy * k).toFixed(1)}\u00b0. `}
+            {`${rig.meta.model}, ${rig.W}\u00d7${rig.H} a frame.`}
+        </p>
+    );
+}
+
+/** The depth range the Depth map takes on Auto, and a way to start a manual one from it. */
+function DepthRange({ obj }) {
+    const comp = useComp();
+    const rig = comp.rig(obj.sceneId);
+    if (!rig?.zRange) return null;
+    const [near, far] = rig.zRange;
+    const r = (v) => (v < 10 ? +v.toFixed(2) : +v.toFixed(1));
+    return (
+        <>
+            <p className={styles.hint}>{`The take\u2019s own: ${r(near)} to ${r(far)} m (its typical nearest and farthest).`}</p>
+            {obj.params.rangeAuto === false && (
+                <div className={styles.wideRow}>
+                    <button
+                        type="button"
+                        className={styles.btn}
+                        onClick={() => comp.updateObject(obj.id, (o) => ({ ...o, params: { ...o.params, near: r(near), far: r(far) } }), true)}
+                    >
+                        Use the take&apos;s range
+                    </button>
+                </div>
+            )}
+        </>
+    );
+}
+
 const CUSTOM = {
+    depthLens: DepthLens,
+    depthRange: DepthRange,
     cameraPath: CameraPath,
     pose: PoseEditor,
     screenSource: ScreenSource,

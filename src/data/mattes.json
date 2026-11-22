@@ -1,4 +1,20 @@
 {
+  "antenna": {
+    "objects": [
+      {
+        "color": "#ff5a5a",
+        "file": "antenna_matte_o1_88wto7k.mp4",
+        "fps": 30.0,
+        "frames": 483,
+        "height": 1080,
+        "id": "o1",
+        "name": "Object 1",
+        "rev": "antenna_matte_o1_88wto7k_rev.mp4",
+        "width": 1920,
+        "writtenAt": 1795312037
+      }
+    ]
+  },
   "myhal_1": {
     "objects": [
       {

@@ -7,12 +7,12 @@ import React, {
     useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from 'react';
 import {
-    Eye, EyeOff, Plus, ZoomIn, ZoomOut, Scissors, Magnet, Activity,
+    Eye, EyeOff, Plus, ZoomIn, ZoomOut, Scissors, Magnet, Activity, LocateFixed,
 } from 'lucide-react';
 import { Film, Music } from './icons';
 import { clipEnd, fits, sourceSpan } from '../model/timeline';
 import {
-    CONTROLLER_TYPES, controllerTrace, kickTimes, logicCuts, isCut,
+    CONTROLLER_TYPES, controllerEnvelope, traceHz, kickTimes, logicCuts, isCut,
 } from '../model/controllers';
 import { useComp, useTick } from './context';
 import { projectTempo, withTempo } from '../model/tempo';
@@ -20,6 +20,11 @@ import styles from '../compositor.module.css';
 
 const HEAD_W = 132;
 const stateColor = (i, n) => `hsl(${(i * 360) / Math.max(1, n) + 200}, 55%, ${i === 0 ? 30 : 62}%)`;
+
+// Whether the view follows the playhead: the viewer's own choice, kept in the browser.
+const FOLLOW_KEY = 'compositor.followPlayhead';
+const readFollow = () => { try { return window.localStorage.getItem(FOLLOW_KEY) !== '0'; } catch (e) { return true; } };
+const writeFollow = (on) => { try { window.localStorage.setItem(FOLLOW_KEY, on ? '1' : '0'); } catch (e) { /* not kept */ } };
 
 function niceStep(pps) {
     const steps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
@@ -35,30 +40,42 @@ const fmtT = (s) => {
 // Controller lanes are drawn as SVG in timeline seconds (the viewBox spans
 // the lane's whole length, stretched to its width), so zooming only rescales
 // the vectors: they stay sharp, and nothing is re-sampled per zoom level.
-const TRACE_RATE = 60; // samples a second of an audio controller's signal
+// Each lane's signal is cut into slices about two pixels wide (in steps of
+// a power of two, so zooming only works it out again an octave at a time)
+// and drawn as the lowest and highest it reaches in each: an LFO faster
+// than the slices fills a band rather than aliasing into a slow false wave.
+const TRACE_RATE = 64; // the fewest slices a second
+const TRACE_MAX = 60000; // the most slices across a lane
+const TRACE_PER_CYCLE = 24; // looks a cycle of the fastest LFO gets
+const traceRate = (pps) => Math.max(TRACE_RATE, 2 ** Math.ceil(Math.log2(Math.max(1, pps / 2))));
 
 /** An audio or LFO controller's signal across its lane. */
 function TraceSvg({
-    ctrl, seconds, width, height, analysis, controllers,
+    ctrl, seconds, width, height, analysis, controllers, pps,
 }) {
     // An Expression reads the controllers it combines, so it is redrawn as they change.
     const reads = ctrl.type === 'expr' ? controllers : null;
     // A tempo LFO with no tempo of its own runs at the project's.
     const tempo = projectTempo(useComp().project);
+    const rate = traceRate(pps);
     const { line, area, hits } = useMemo(() => {
         if (!analysis?.music && (ctrl.type === 'kick' || ctrl.type === 'band')) return { line: '', area: '', hits: [] };
-        const n = Math.max(2, Math.min(40000, Math.ceil(seconds * TRACE_RATE)));
         const lookup = (id) => reads?.find((c) => c.id === id);
-        const vals = controllerTrace(ctrl, 0, seconds, n, withTempo(analysis, tempo), lookup);
+        const n = Math.max(2, Math.min(TRACE_MAX, Math.ceil(seconds * rate)));
+        const hz = traceHz(ctrl, lookup, tempo);
+        // Enough looks inside a slice to catch an LFO's peaks and troughs.
+        // (Held to a million looks a lane, for an Expression that also reads the music.)
+        const sub = hz > 0 ? Math.max(1, Math.min(64, Math.ceil((TRACE_PER_CYCLE * hz * seconds) / n), Math.floor(1e6 / n))) : 1;
+        const env = controllerEnvelope(ctrl, 0, seconds, n, sub, withTempo(analysis, tempo), lookup);
         const pts = [];
-        for (let i = 0; i < n; i++) pts.push(`${((i / (n - 1)) * seconds).toFixed(3)},${(1 - vals[i]).toFixed(4)}`);
+        for (let i = 0; i < env.length; i += 2) pts.push(`${env[i].toFixed(4)},${(1 - env[i + 1]).toFixed(4)}`);
         const l = pts.join(' ');
         return {
             line: l,
             area: `0,1 ${l} ${seconds},1`,
             hits: ctrl.type === 'kick' && analysis?.music ? kickTimes(ctrl, analysis.music).filter((t) => t <= seconds) : [],
         };
-    }, [ctrl, seconds, analysis, reads, tempo]);
+    }, [ctrl, seconds, analysis, reads, tempo, rate]);
     return (
         <svg className={styles.trace} width={width} height={height} viewBox={`0 -0.06 ${seconds} 1.1`} preserveAspectRatio="none">
             <polygon points={area} fill={ctrl.color} fillOpacity="0.3" />
@@ -127,6 +144,13 @@ export default function Timeline() {
     const { project } = comp;
     const [pps, setPps] = useState(60); // pixels per second
     const [snap, setSnap] = useState(true);
+    const [follow, setFollowState] = useState(readFollow);
+    const followRef = useRef(follow);
+    followRef.current = follow;
+    const setFollow = (on) => { setFollowState(on); writeFollow(on); };
+    const cueRef = useRef(null);
+    // Scrolled by hand (the wheel, the scrollbar) a moment ago: following waits.
+    const handScroll = useRef(-1e9);
     const [drop, setDrop] = useState(null);
     const scrollRef = useRef(null);
     const playheadRef = useRef(null);
@@ -140,17 +164,43 @@ export default function Timeline() {
 
     useTick((t) => {
         timeRef.current = t;
-        if (playheadRef.current) playheadRef.current.style.transform = `translateX(${HEAD_W + t * pps}px)`;
+        const x = HEAD_W + t * pps;
+        if (playheadRef.current) playheadRef.current.style.transform = `translateX(${x}px)`;
+        if (cueRef.current) {
+            const c = comp.cue ?? 0;
+            cueRef.current.style.transform = `translateX(${HEAD_W + c * pps}px)`;
+            cueRef.current.style.opacity = Math.abs(c - t) * pps > 2 ? 1 : 0;
+        }
         const sc = scrollRef.current;
-        if (sc && comp.playing) {
-            const x = HEAD_W + t * pps;
-            // Either way: playing on past the right edge, or jumping back
-            // (a loop, a ping-pong) behind the left one.
-            if (x > sc.scrollLeft + sc.clientWidth - 40 || x < sc.scrollLeft + HEAD_W) {
-                sc.scrollLeft = Math.max(0, x - HEAD_W - 40);
-            }
+        if (!sc || !comp.playing || !followRef.current || performance.now() - handScroll.current < 1500) return;
+        // Smooth: once the playhead is past the middle of the view, the view
+        // moves with it, so it stays put and the lanes slide under it. When
+        // it jumps out of sight (a loop, a seek) the view glides to it.
+        const view = sc.clientWidth - HEAD_W;
+        const on = x - sc.scrollLeft;
+        const max = sc.scrollWidth - sc.clientWidth;
+        const centred = Math.max(0, Math.min(max, x - HEAD_W - view / 2));
+        if (on >= HEAD_W && on <= sc.clientWidth) {
+            if (centred > sc.scrollLeft) sc.scrollLeft = centred;
+        } else {
+            const d = centred - sc.scrollLeft;
+            sc.scrollLeft += Math.abs(d) < 1 ? d : d * 0.22;
         }
     });
+
+    // A scroll of the user's own pauses following for a moment, so it is not fought.
+    useEffect(() => {
+        const sc = scrollRef.current;
+        if (!sc) return undefined;
+        const mark = () => { handScroll.current = performance.now(); };
+        // Only a sideways one (a trackpad's, or shift + wheel); ctrl + wheel zooms.
+        const onWheel = (e) => { if (!e.ctrlKey && !e.metaKey && (e.deltaX || e.shiftKey)) mark(); };
+        // The scrollbar: a press below or beside the lanes' content.
+        const onDown = (e) => { if (e.offsetX > sc.clientWidth || e.offsetY > sc.clientHeight) mark(); };
+        sc.addEventListener('wheel', onWheel, { passive: true });
+        sc.addEventListener('pointerdown', onDown);
+        return () => { sc.removeEventListener('wheel', onWheel); sc.removeEventListener('pointerdown', onDown); };
+    }, []);
 
     // Zoom about the pointer with ctrl / cmd + wheel.
     useEffect(() => {
@@ -469,7 +519,7 @@ export default function Timeline() {
                 </>
             );
         } else {
-            body = <TraceSvg ctrl={ctrl} seconds={width / pps} width={width} height={40} analysis={comp.analysis} controllers={project.controllers} />;
+            body = <TraceSvg ctrl={ctrl} seconds={width / pps} width={width} height={40} analysis={comp.analysis} controllers={project.controllers} pps={pps} />;
         }
         return (
             <div key={ctrl.id} className={styles.lane}>
@@ -495,7 +545,8 @@ export default function Timeline() {
 
     useLayoutEffect(() => {
         if (playheadRef.current) playheadRef.current.style.transform = `translateX(${HEAD_W + timeRef.current * pps}px)`;
-    }, [pps]);
+        if (cueRef.current) cueRef.current.style.transform = `translateX(${HEAD_W + (comp.cue ?? 0) * pps}px)`;
+    }, [pps, comp.cue]);
 
     return (
         <section className={styles.timeline} style={{ '--head-w': `${HEAD_W}px` }}>
@@ -513,6 +564,7 @@ export default function Timeline() {
                     <Scissors size={12} /> {selectedSwitch ? 'Cut' : 'Split'}
                 </button>
                 <button type="button" className={`${styles.btn} ${snap ? styles.btnOn : ''}`} title="Snap to edges and the playhead" onClick={() => setSnap(!snap)}><Magnet size={12} /></button>
+                <button type="button" className={`${styles.btn} ${follow ? styles.btnOn : ''}`} title={follow ? 'Following the playhead while playing (click to stop)' : 'Follow the playhead while playing'} aria-pressed={follow} onClick={() => setFollow(!follow)}><LocateFixed size={12} /></button>
                 <span className={styles.spacer} />
                 <span className={styles.olTag}>ctrl + wheel to zoom</span>
                 <button type="button" className={styles.btn} title="Zoom out" onClick={() => setPps(Math.max(4, pps / 1.5))}><ZoomOut size={12} /></button>
@@ -529,6 +581,7 @@ export default function Timeline() {
                     {videoTracks.map(trackRow)}
                     {audioTracks.map(trackRow)}
                     {project.controllers.map(controllerRow)}
+                    <div ref={cueRef} className={styles.cue} style={{ left: 0 }} title="Where play starts, and stop goes back to" />
                     <div ref={playheadRef} className={styles.playhead} style={{ left: 0 }}>
                         <span className={styles.playheadKnob} />
                     </div>

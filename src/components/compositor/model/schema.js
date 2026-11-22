@@ -43,6 +43,8 @@ import { GLYPH_FONTS, GLYPH_WEIGHTS } from '../../quadtree/fonts';
 import { SPLINE_DEGREES, SPLINE_ENDS, SPLINE_SPACING } from './spline';
 import { MANIFOLD_FEATURES, MAX_KEYPOINTS } from './acoustics';
 import { MESH_SOURCES, MESH_PART_SOURCES } from './meshEdits';
+import { PALETTE_MENU } from '../engine/depthPalettes';
+import { METER_KINDS, METER_DEFAULTS, METER_PALETTES } from '../engine/meters';
 
 // The colour grade's parameters (the track editor's, which this replaces).
 const GRADE_PARAMS = [
@@ -102,7 +104,14 @@ const SCREEN_GROUP = (hint) => ({
 });
 
 const VISIBLE = bool('visible', 'Visible', true);
-const LAYER = select('depthLayer', 'Layer', [['front', 'In front of footage'], ['behind', 'Behind footage']], 'front');
+const DEPTH_LAYER = select('depthLayer', 'Layer', [['front', 'In front of footage'], ['behind', 'Behind footage']], 'front');
+// What the take's mattes (its real objects, roto'd) do to it: as the take's
+// holdouts say; hidden wherever any of them is, holdouts or not (and
+// nothing else with it); or drawn over them. (Older objects have true/false.)
+export const MATTE_MODES = [['take', 'As the take\u2019s holdouts'], ['hidden', 'Hidden behind them'], ['over', 'Drawn over them']];
+export const matteModeOf = (p) => (p?.matteHold === false || p?.matteHold === 'over' ? 'over' : p?.matteHold === 'hidden' ? 'hidden' : 'take');
+const MATTE_HOLD = select('matteHold', 'Mattes', MATTE_MODES, 'take', { when: (p) => p.depthLayer !== 'behind' });
+const LAYER = [DEPTH_LAYER, MATTE_HOLD];
 
 // Wisps: ribbons streaming off a cloud's points (engine/wisps.js), for scan
 // points and point clouds alike. Distances are in the cloud's own units
@@ -274,7 +283,7 @@ const VIEWS = (pointMax, sizeMax) => ({
         bool('castShadow', 'Casts a shadow', true),
         // Emitted glow on his lit surfaces as the scan's surface catches it, on top of the lights.
         num('glowCatch', 'Catch glow', 0, 4, 0.01, 1, { when: (p) => p.viewTextured }),
-        LAYER,
+        ...LAYER,
     ],
 });
 
@@ -295,6 +304,9 @@ export const POINT_SHAPES = [
     ['square', 'Flat square'], ['disc', 'Flat disc'], ['tetra', 'Tetrahedron'], ['cube', 'Cube'],
     ['octa', 'Octahedron'], ['dodeca', 'Dodecahedron'], ['icosa', 'Icosahedron'], ['sphere', 'Sphere'],
 ];
+// A curve's points can also be characters: little glyphs from a set you type.
+const CURVE_POINT_SHAPES = [...POINT_SHAPES, ['glyphs', 'Characters']];
+const glyphing = (p) => isPointsMode(p) && p.pointShape === 'glyphs';
 // Wireframe draws a shape's own edges (a cube's twelve), not its triangles'.
 export const POINT_STYLES = [['solid', 'Solid'], ['wire', 'Wireframe (edges)']];
 export const isSeries = (p) => p.mode === 'seriesSolid' || p.mode === 'seriesPoints';
@@ -314,6 +326,14 @@ const CURVE_LOOK_DEFAULTS = {
     pointShape: 'tetra',
     pointStyle: 'solid',
     pointWire: 1.5,
+    glyphChars: '0123456789',
+    glyphOrder: 'random',
+    glyphSeed: 0,
+    glyphRate: 0,
+    glyphFont: 'mono',
+    glyphFontCustom: '',
+    glyphWeight: 500,
+    glyphItalic: false,
     dotSize: 0.04,
     spin: 0,
     jitter: 0,
@@ -388,9 +408,18 @@ function curveLookGroups(v) {
                 num('thickness', 'Thickness', 0, 0.5, 0.0005, 0.02, { when: solidMode, swing: 0.02 }),
                 select('thicknessUnits', 'Thickness in', [['world', 'Scene units'], ['pixels', 'Pixels (of 1080)']], 'world', { when: solidMode }),
                 num('dotCount', 'Points', 1, 5000, 1, 240, { rebuilds: true, when: isPointsMode }),
-                select('pointShape', 'Point shape', POINT_SHAPES, 'tetra', { when: isPointsMode }),
-                select('pointStyle', 'Points drawn', POINT_STYLES, 'solid', { when: isPointsMode }),
-                num('pointWire', 'Edge width (px)', 0.25, 12, 0.05, 1.5, { when: (p) => isPointsMode(p) && p.pointStyle === 'wire' }),
+                select('pointShape', 'Point shape', CURVE_POINT_SHAPES, 'tetra', { when: isPointsMode }),
+                // Each point is one of these; spaces are skipped, and one typed twice counts once.
+                string('glyphChars', 'Characters', '0123456789', { when: glyphing }),
+                select('glyphOrder', 'Picked', [['random', 'Evenly at random'], ['order', 'In turn along it']], 'random', { when: glyphing }),
+                num('glyphSeed', 'Shuffle', 0, 999, 1, 0, { when: (p) => glyphing(p) && p.glyphOrder !== 'order' }),
+                num('glyphRate', 'Change (/s)', 0, 30, 0.1, 0, { when: glyphing }),
+                select('glyphFont', 'Font', FONTS.map(([id, label]) => [id, label]), 'mono', { when: glyphing }),
+                string('glyphFontCustom', 'Font name', '', { when: (p) => glyphing(p) && p.glyphFont === 'custom' }),
+                select('glyphWeight', 'Weight', [100, 200, 300, 400, 500, 600, 700, 800, 900].map((w) => [w, String(w)]), 500, { when: glyphing }),
+                bool('glyphItalic', 'Italic', false, { when: glyphing }),
+                select('pointStyle', 'Points drawn', POINT_STYLES, 'solid', { when: (p) => isPointsMode(p) && p.pointShape !== 'glyphs' }),
+                num('pointWire', 'Edge width (px)', 0.25, 12, 0.05, 1.5, { when: (p) => isPointsMode(p) && p.pointStyle === 'wire' && p.pointShape !== 'glyphs' }),
                 num('dotSize', 'Point size', 0.001, 0.5, 0.001, 0.04, { when: isPointsMode }),
                 num('spin', 'Spin (\u00b0/s)', -720, 720, 1, 0, { when: (p) => isPointsMode(p) && p.pointShape !== 'square' && p.pointShape !== 'disc' }),
                 num('jitter', 'Jitter', 0, 1, 0.001, 0, { when: isPointsMode }),
@@ -403,7 +432,7 @@ function curveLookGroups(v) {
                 num('fadeStart', 'Start opacity \u00d7', 0, 1, 0.01, 1),
                 num('fadeEnd', 'End opacity \u00d7', 0, 1, 0.01, 1),
                 bool('castShadow', 'Casts a shadow', false),
-                LAYER,
+                ...LAYER,
             ],
         },
         {
@@ -519,6 +548,8 @@ const PULSE_GROUPS = [
 export const OBJECT_TYPES = {
     // ---- A take's own scene --------------------------------------------------
 
+    // A depth take's Take has `depthTake: true` among its params (set when
+    // the scene is made, never shown): its lens shows, its scan colour doesn't.
     take: {
         label: 'Take',
         category: 'scene',
@@ -526,9 +557,16 @@ export const OBJECT_TYPES = {
         gizmo: 'offset',
         defaults: {
             offsetX: 0, offsetY: 0, offsetZ: 0, rotX: 0, rotY: 0, rotZ: 0, scale: 1,
-            bgColor: '#000000', mattesOn: true, mattesOverHidden: false, occlude: false,
+            bgColor: '#000000', mattesOn: true, mattesOverHidden: false, occlude: false, focalScale: 1,
         },
         groups: [
+            {
+                title: 'Lens',
+                when: (p) => !!p.depthTake,
+                custom: 'depthLens',
+                hint: 'The depth is unprojected through this lens, and the take\u2019s camera films through it, so the points stay on the footage whatever it is. A wider lens (lower) spreads the scene out sideways; a longer one (higher) narrows it.',
+                params: [num('focalScale', 'Focal length \u00d7', 0.25, 4, 0.001, 1)],
+            },
             {
                 title: 'Alignment nudge',
                 hint: 'Nudges the scan against its footage.',
@@ -546,7 +584,8 @@ export const OBJECT_TYPES = {
                 title: 'Scene',
                 params: [
                     color('bgColor', 'Backdrop', '#000000'),
-                    bool('occlude', 'Hide behind scan', false),
+                    bool('occlude', 'Hide behind scan', false, { when: (p) => !p.depthTake }),
+                    bool('occlude', 'Hide behind the depth', false, { when: (p) => !!p.depthTake }),
                     bool('mattesOn', 'Use mattes (holdouts & windows)', true),
                     bool('mattesOverHidden', 'Mattes show over hidden footage', false, { when: (p) => p.mattesOn !== false }),
                 ],
@@ -554,6 +593,7 @@ export const OBJECT_TYPES = {
             {
                 title: 'Scan colour',
                 custom: 'scanLook',
+                when: (p) => !p.depthTake,
                 collapsed: true,
                 hint: 'Saved with the take, not the project.',
             },
@@ -609,7 +649,7 @@ export const OBJECT_TYPES = {
                     num('density', 'Density', 0.01, 8, 0.01, 0.6),
                     OPACITY,
                     bool('attenuate', 'Perspective size', true),
-                    LAYER,
+                    ...LAYER,
                 ],
             },
             ...PULSE_GROUPS,
@@ -636,7 +676,7 @@ export const OBJECT_TYPES = {
                 select('shading', 'Shading', [['textured', 'Scan'], ['matte', 'Matte'], ['shaded', 'Shaded'], ['normal', 'Normal']], 'matte'),
                 color('color', 'Colour', '#2b4bdf', { when: (p) => p.shading === 'matte' || p.shading === 'shaded' }),
                 OPACITY,
-                LAYER,
+                ...LAYER,
             ],
         }, {
             title: 'Versions',
@@ -671,7 +711,7 @@ export const OBJECT_TYPES = {
                 color('color', 'Colour', '#e8c56a'),
                 num('thickness', 'Thickness', 0.0002, 0.012, 0.0002, 0.0015),
                 num('opacity', 'Opacity', 0, 1, 0.01, 0.5),
-                LAYER,
+                ...LAYER,
             ],
         }, {
             title: 'Glow',
@@ -682,6 +722,141 @@ export const OBJECT_TYPES = {
         },
         ...PULSE_GROUPS,
         OVERLAY_GROUP],
+    },
+
+    // ---- A depth take's own scene (backend/vidtrack/depth_take.py) ---------------
+    //
+    // Footage with depth for every frame, in place of a scan: its points
+    // and its depth through a colour map (engine/depthRig.js, depthMapLayer.js).
+
+    depthPoints: {
+        label: 'Depth points',
+        category: 'scene',
+        unique: true,
+        gizmo: 'pulse',
+        defaults: {
+            visible: false, depthLayer: 'front', colorMode: 'footage', color: '#f2f0e6', palette: 'turbo',
+            paletteNear: '#ffe9b0', paletteMid: '#d04a8a', paletteFar: '#0a0a2a',
+            size: 1.6, opacity: 1, density: 0.5, attenuate: true,
+            depthAmount: 1, edgeCutOn: false, edgeTolerance: 0.06, nearCut: 0, farCut: 0, react: 0,
+            ...PULSE_DEFAULTS,
+            ...OVERLAY_DEFAULTS,
+            ...SIM_DEFAULTS,
+            ...WISP_DEFAULTS,
+        },
+        groups: [
+            {
+                title: 'Points',
+                hint: 'A point for each pixel of the depth, density 1 being every one. From the take\u2019s camera they are the picture; from anywhere else, the scene in 3D.',
+                params: [
+                    VISIBLE,
+                    select('colorMode', 'Colour', [['footage', 'Footage'], ['depth', 'Colour map by depth'], ['solid', 'Solid']], 'footage'),
+                    color('color', 'Solid', '#f2f0e6', { when: (p) => p.colorMode === 'solid' }),
+                    select('palette', 'Colour map', PALETTE_MENU, 'turbo', { when: (p) => p.colorMode === 'depth' }),
+                    color('paletteNear', 'Near', '#ffe9b0', { when: (p) => p.colorMode === 'depth' && p.palette === 'custom' }),
+                    color('paletteMid', 'Middle', '#d04a8a', { when: (p) => p.colorMode === 'depth' && p.palette === 'custom' }),
+                    color('paletteFar', 'Far', '#0a0a2a', { when: (p) => p.colorMode === 'depth' && p.palette === 'custom' }),
+                    num('size', 'Size', 0.1, 8, 0.1, 1.6),
+                    num('density', 'Density', 0.01, 1, 0.01, 0.5),
+                    OPACITY,
+                    bool('attenuate', 'Perspective size', true),
+                    ...LAYER,
+                ],
+            },
+            {
+                title: 'Depth',
+                hint: 'Depth amount moves every point along its own line of sight, so from the take\u2019s camera nothing shifts: 0 flattens the scene onto a card at its typical distance, above 1 deepens it. Edge smears are points caught between a near thing and what\u2019s behind it; tolerance is how big a jump (as a fraction of the distance) counts. Cuts are in metres, 0 for none.',
+                params: [
+                    num('depthAmount', 'Depth amount', 0, 3, 0.01, 1),
+                    bool('edgeCutOn', 'Drop edge smears', false),
+                    num('edgeTolerance', 'Tolerance', 0.005, 0.5, 0.005, 0.06, { when: (p) => p.edgeCutOn }),
+                    num('nearCut', 'Drop nearer than (m)', 0, 50, 0.01, 0),
+                    num('farCut', 'Drop farther than (m)', 0, 1000, 0.1, 0),
+                ],
+            },
+            ...PULSE_GROUPS,
+            { ...OVERLAY_GROUP, hint: 'Against the footage: swell grows the points about the camera, the offsets slide them.' },
+            EMIT_GROUP,
+            ...SIM_GROUPS,
+            ...WISP_GROUPS,
+        ],
+    },
+
+    depthMap: {
+        label: 'Depth map',
+        category: 'scene',
+        unique: true,
+        defaults: {
+            visible: false, opacity: 1, blend: 'normal', palette: 'turbo',
+            paletteNear: '#ffe9b0', paletteMid: '#d04a8a', paletteFar: '#0a0a2a', detail: 0,
+            rangeAuto: true, near: 1, far: 50, scale: 'inverse', curve: 1, invert: false, clearFar: false,
+            repeat: 1, offset: 0, cycle: 0, mirror: false, steps: 0,
+            bandOn: false, bandKind: 'glow', bandPos: 0, bandSpeed: 0.25, bandWidth: 0.04, bandGain: 1.5, bandCount: 1, bandColor: '#ffffff',
+            edgeGlow: 0, edgeColor: '#ffffff',
+        },
+        groups: [
+            {
+                title: 'Depth map',
+                hint: 'The depth through a colour map, laid over the footage (under the 3D in front of it). Any of it can follow a controller.',
+                params: [
+                    VISIBLE,
+                    OPACITY,
+                    select('blend', 'Blend', [['normal', 'Normal'], ['add', 'Add'], ['screen', 'Screen'], ['multiply', 'Multiply'], ['difference', 'Difference']], 'normal'),
+                    select('palette', 'Colour map', PALETTE_MENU, 'turbo'),
+                    color('paletteNear', 'Near', '#ffe9b0', { when: (p) => p.palette === 'custom' }),
+                    color('paletteMid', 'Middle', '#d04a8a', { when: (p) => p.palette === 'custom' }),
+                    color('paletteFar', 'Far', '#0a0a2a', { when: (p) => p.palette === 'custom' }),
+                    num('detail', 'Footage detail', 0, 1, 0.01, 0),
+                ],
+            },
+            {
+                title: 'Range',
+                custom: 'depthRange',
+                hint: 'Where the colour map starts and ends, in metres. Inverse spaces it as disparity does: most of the colours up close, the far distance squeezed.',
+                params: [
+                    bool('rangeAuto', 'Auto (the take\u2019s own)', true),
+                    num('near', 'Near (m)', 0.01, 100, 0.01, 1, { when: (p) => p.rangeAuto === false }),
+                    num('far', 'Far (m)', 0.1, 2000, 0.1, 50, { when: (p) => p.rangeAuto === false }),
+                    select('scale', 'Scale', [['inverse', 'Inverse (as disparity)'], ['linear', 'Linear'], ['log', 'Log']], 'inverse'),
+                    num('curve', 'Curve', 0.1, 5, 0.01, 1),
+                    bool('invert', 'Invert', false),
+                    bool('clearFar', 'Clear beyond far', false),
+                ],
+            },
+            {
+                title: 'Bands',
+                hint: 'Repeat runs the colour map through the depth again and again, as contours; cycle moves them along on their own (repeats a second). Steps posterises.',
+                params: [
+                    num('repeat', 'Repeat', 1, 40, 0.01, 1),
+                    num('offset', 'Offset', -1, 1, 0.001, 0),
+                    num('cycle', 'Cycle (/s)', -4, 4, 0.01, 0),
+                    bool('mirror', 'Mirror repeats', false),
+                    num('steps', 'Steps', 0, 64, 1, 0),
+                ],
+            },
+            {
+                title: 'Pulse',
+                hint: 'A band through the depth, at a position from 0 (near) to 1 (far). With a speed it travels out on its own, looping; at speed 0 it sits at its position, so link Position to a controller (a kick, an LFO) to drive it.',
+                params: [
+                    bool('bandOn', 'On', false),
+                    select('bandKind', 'Kind', [['glow', 'Light it'], ['reveal', 'Show only it'], ['shadow', 'Darken it']], 'glow', { when: (p) => p.bandOn }),
+                    num('bandPos', 'Position', 0, 1, 0.001, 0, { when: (p) => p.bandOn }),
+                    num('bandSpeed', 'Speed (/s)', -4, 4, 0.01, 0.25, { when: (p) => p.bandOn }),
+                    num('bandWidth', 'Width', 0.002, 0.5, 0.001, 0.04, { when: (p) => p.bandOn }),
+                    num('bandGain', 'Strength', 0, 8, 0.01, 1.5, { when: (p) => p.bandOn }),
+                    num('bandCount', 'Waves at once', 1, 12, 1, 1, { when: (p) => p.bandOn }),
+                    color('bandColor', 'Colour', '#ffffff', { when: (p) => p.bandOn && p.bandKind === 'glow' }),
+                ],
+            },
+            {
+                title: 'Edges',
+                collapsed: true,
+                params: [
+                    num('edgeGlow', 'Edge light', 0, 4, 0.01, 0),
+                    color('edgeColor', 'Colour', '#ffffff', { when: (p) => p.edgeGlow > 0 }),
+                ],
+            },
+        ],
     },
 
     sun: {
@@ -752,7 +927,7 @@ export const OBJECT_TYPES = {
                     select('assetId', 'Asset', ASSETS.filter((a) => a.type !== 'glb').map((a) => [a.id, a.name]), 'sphere'),
                     VISIBLE,
                     OPACITY,
-                    LAYER,
+                    ...LAYER,
                 ],
             },
             {
@@ -808,7 +983,7 @@ export const OBJECT_TYPES = {
                     select('funcId', 'Shape', CURVES.map((c) => [c.id, c.name]), CURVES[0].id),
                     VISIBLE,
                     OPACITY,
-                    LAYER,
+                    ...LAYER,
                     num('curveScale', 'Size', 0.05, 24, 0.01, 8),
                     num('dotCount', 'Dots', 10, 3000, 10, 240, { rebuilds: true }),
                     num('dotSize', 'Dot size', 0.002, 0.2, 0.001, 0.045, { rebuilds: true }),
@@ -1047,7 +1222,7 @@ export const OBJECT_TYPES = {
             { title: 'Asset', custom: 'library' },
             {
                 ...transform(10, 0.005),
-                params: [...transform(10, 0.005).params, VISIBLE, OPACITY, bool('castShadow', 'Casts a shadow', true), LAYER],
+                params: [...transform(10, 0.005).params, VISIBLE, OPACITY, bool('castShadow', 'Casts a shadow', true), ...LAYER],
             },
             {
                 title: 'Screen',
@@ -1126,7 +1301,7 @@ export const OBJECT_TYPES = {
                     OPACITY,
                     bool('castShadow', 'Casts a shadow', true),
                     bool('receiveShadow', 'Takes shadows', true, { when: (p) => p.shading === 'lit' }),
-                    LAYER,
+                    ...LAYER,
                 ],
             },
             {
@@ -1262,6 +1437,7 @@ export const OBJECT_TYPES = {
             frameW: 0.5,
             frameH: 0.12,
             frameRot: 0,
+            frameZ: 0,
             ...PATCH_MOVE,
             textMode: 'plain',
             text: 'Text',
@@ -1307,6 +1483,8 @@ export const OBJECT_TYPES = {
                     num('frameW', 'Width', 0.01, 2, 0.001, 0.5, { when: (p) => p.space === 'frame' }),
                     num('frameH', 'Height', 0.01, 2, 0.001, 0.12, { when: (p) => p.space === 'frame' }),
                     num('frameRot', 'Rotate', -180, 180, 0.5, 0, { when: (p) => p.space === 'frame' }),
+                    // Which 2D objects are in front: higher over lower (] and [ step it, shift: all the way).
+                    num('frameZ', 'Order', -1000, 1000, 1, 0, { when: (p) => p.space === 'frame' }),
                     bool('faceCamera', 'Face the camera', false, { rebuilds: true, when: (p) => p.space !== 'frame' }),
                 ],
             },
@@ -1376,7 +1554,7 @@ export const OBJECT_TYPES = {
                     bool('lit', 'Lit by the sun', false, { when: (p) => p.space !== 'frame' }),
                     bool('castShadow', 'Casts a shadow', false, { when: (p) => p.space !== 'frame' }),
                     bool('hideBehindScan', 'Hide behind the scan', false, { when: (p) => p.space !== 'frame' }),
-                    LAYER,
+                    ...LAYER,
                 ],
             },
             TEXT_EMIT_GROUP,
@@ -1716,6 +1894,173 @@ export const OBJECT_TYPES = {
             ],
         }],
     },
+
+    // Lens and film effects (engine/lensFx.js). Every parameter is plain, so
+    // each can be linked to a controller: grain pumping on a kick, a flare
+    // following an LFO, a zoom blur punching in on the beat.
+
+    grain: {
+        label: 'Grain',
+        category: 'effect',
+        defaults: { visible: true, amount: 0.25, grainSize: 1.5, chroma: 0.2, response: 0.5, grainRate: 24 },
+        groups: [{
+            title: 'Grain',
+            hint: 'Size is pixels at 1280 wide. Rate is how many times a second the grain changes; 0 holds it still.',
+            params: [
+                VISIBLE,
+                num('amount', 'Amount', 0, 1, 0.01, 0.25),
+                num('grainSize', 'Size', 0.5, 8, 0.05, 1.5),
+                num('chroma', 'Colour', 0, 1, 0.01, 0.2),
+                num('response', 'Midtones only', 0, 1, 0.01, 0.5),
+                num('grainRate', 'Rate (/s)', 0, 60, 1, 24),
+            ],
+        }],
+    },
+
+    flare: {
+        label: 'Lens Flare',
+        category: 'effect',
+        defaults: {
+            visible: true,
+            flareSource: 'bright',
+            intensity: 1,
+            threshold: 0.8,
+            flareX: 0.7,
+            flareY: 0.75,
+            flareSize: 0.03,
+            flareColor: '#fff1d6',
+            glow: 0.3,
+            rays: 0.6,
+            rayCount: 6,
+            rayAngle: 15,
+            ghosts: 5,
+            spacing: 0.35,
+            chroma: 0.4,
+            halo: 0.4,
+            haloRadius: 0.45,
+            streak: 0,
+            streakLength: 0.6,
+            streakColor: '#9cc2ff',
+            tint: '#ffffff',
+        },
+        groups: [
+            {
+                title: 'Lens flare',
+                hint: 'From what is bright in the picture, or a light of its own at a point (across and up, 0 to 1 of the frame).',
+                params: [
+                    VISIBLE,
+                    select('flareSource', 'Source', [['bright', 'Bright parts of the picture'], ['point', 'A light at a point']], 'bright'),
+                    num('intensity', 'Intensity', 0, 4, 0.01, 1),
+                    num('threshold', 'Floor', 0, 1, 0.01, 0.8, { when: (p) => p.flareSource !== 'point' }),
+                    num('flareX', 'Across', -0.5, 1.5, 0.001, 0.7, { when: (p) => p.flareSource === 'point' }),
+                    num('flareY', 'Up', -0.5, 1.5, 0.001, 0.75, { when: (p) => p.flareSource === 'point' }),
+                    num('flareSize', 'Light size', 0.002, 0.3, 0.001, 0.03, { when: (p) => p.flareSource === 'point' }),
+                    color('flareColor', 'Light colour', '#fff1d6', { when: (p) => p.flareSource === 'point' }),
+                    num('glow', 'Glow', 0, 3, 0.01, 0.3),
+                    color('tint', 'Tint', '#ffffff'),
+                ],
+            },
+            {
+                title: 'Rays',
+                when: (p) => p.flareSource === 'point',
+                params: [
+                    num('rays', 'Rays', 0, 3, 0.01, 0.6),
+                    num('rayCount', 'Count', 2, 24, 1, 6),
+                    num('rayAngle', 'Turn (°)', -180, 180, 0.5, 15),
+                ],
+            },
+            {
+                title: 'Ghosts & halo',
+                params: [
+                    num('ghosts', 'Ghosts', 0, 12, 1, 5),
+                    num('spacing', 'Spacing', 0, 1, 0.01, 0.35, { when: (p) => p.ghosts > 0 }),
+                    num('chroma', 'Colour fringe', 0, 1, 0.01, 0.4),
+                    num('halo', 'Halo', 0, 2, 0.01, 0.4),
+                    num('haloRadius', 'Halo radius', 0, 1, 0.01, 0.45, { when: (p) => p.halo > 0 }),
+                ],
+            },
+            {
+                title: 'Streak',
+                params: [
+                    num('streak', 'Streak', 0, 2, 0.01, 0),
+                    num('streakLength', 'Length', 0, 2, 0.01, 0.6, { when: (p) => p.streak > 0 }),
+                    color('streakColor', 'Colour', '#9cc2ff', { when: (p) => p.streak > 0 }),
+                ],
+            },
+        ],
+    },
+
+    distort: {
+        label: 'Lens Distortion',
+        category: 'effect',
+        defaults: {
+            visible: true, distortion: 0.25, cubic: 0, zoom: 1, fill: true, fringe: 0, edge: 'black', centreX: 0.5, centreY: 0.5,
+        },
+        groups: [{
+            title: 'Lens distortion',
+            hint: 'Positive bends lines out (barrel), negative in (pincushion). Fill scales a barrel in until its corners meet the frame’s.',
+            params: [
+                VISIBLE,
+                num('distortion', 'Distortion', -1, 1, 0.005, 0.25),
+                num('cubic', 'Cubic', -1, 1, 0.005, 0),
+                num('zoom', 'Zoom', 0.25, 4, 0.01, 1),
+                bool('fill', 'Fill the frame', true),
+                num('fringe', 'Fringe', 0, 1, 0.01, 0),
+                select('edge', 'Past the edge', [['black', 'Black'], ['stretch', 'Edge stretched'], ['mirror', 'Mirrored']], 'black'),
+                num('centreX', 'Centre across', 0, 1, 0.001, 0.5),
+                num('centreY', 'Centre up', 0, 1, 0.001, 0.5),
+            ],
+        }],
+    },
+
+    chromatic: {
+        label: 'Chromatic Aberration',
+        category: 'effect',
+        defaults: {
+            visible: true, caMode: 'radial', spread: 6, falloff: 1.5, angle: 0, samples: 8, centreX: 0.5, centreY: 0.5,
+        },
+        groups: [{
+            title: 'Chromatic aberration',
+            hint: 'Spread is pixels at 1280 wide between red and blue (at the corners, when radial). Three samples is a plain RGB split; more spread a spectrum.',
+            params: [
+                VISIBLE,
+                select('caMode', 'Shape', [['radial', 'Radial (out from the centre)'], ['linear', 'Linear (one way)']], 'radial'),
+                num('spread', 'Spread', -80, 80, 0.1, 6),
+                num('falloff', 'Falloff', 0.25, 4, 0.01, 1.5, { when: (p) => p.caMode !== 'linear' }),
+                num('angle', 'Angle (°)', -180, 180, 0.5, 0, { when: (p) => p.caMode === 'linear' }),
+                num('samples', 'Samples', 3, 32, 1, 8),
+                num('centreX', 'Centre across', 0, 1, 0.001, 0.5, { when: (p) => p.caMode !== 'linear' }),
+                num('centreY', 'Centre up', 0, 1, 0.001, 0.5, { when: (p) => p.caMode !== 'linear' }),
+            ],
+        }],
+    },
+
+    motionblur: {
+        label: 'Motion Blur',
+        category: 'effect',
+        defaults: {
+            visible: true, mbMode: 'frames', amount: 1, trail: 0.08, length: 40, angle: 0, zoom: 0.1, spin: 5, samples: 16, centreX: 0.5, centreY: 0.5,
+        },
+        groups: [{
+            title: 'Motion blur',
+            hint: 'Frames blends each frame into the last ones, so whatever moves smears behind it: while playing and in exports, not on a paused frame. Length is pixels at 1280 wide.',
+            params: [
+                VISIBLE,
+                select('mbMode', 'Kind', [
+                    ['frames', 'Frames (trails)'], ['directional', 'Directional'], ['zoom', 'Zoom'], ['spin', 'Spin'],
+                ], 'frames'),
+                num('amount', 'Mix', 0, 1, 0.01, 1),
+                num('trail', 'Trail (s)', 0.005, 1, 0.005, 0.08, { when: (p) => p.mbMode === 'frames' }),
+                num('length', 'Length', 0, 400, 0.5, 40, { when: (p) => p.mbMode === 'directional' }),
+                num('angle', 'Angle (°)', -180, 180, 0.5, 0, { when: (p) => p.mbMode === 'directional' }),
+                num('zoom', 'Zoom', -1, 1, 0.005, 0.1, { when: (p) => p.mbMode === 'zoom' }),
+                num('spin', 'Spin (°)', -90, 90, 0.1, 5, { when: (p) => p.mbMode === 'spin' }),
+                num('samples', 'Samples', 2, 64, 1, 16, { when: (p) => p.mbMode !== 'frames' }),
+                num('centreX', 'Centre across', 0, 1, 0.001, 0.5, { when: (p) => p.mbMode === 'zoom' || p.mbMode === 'spin' }),
+                num('centreY', 'Centre up', 0, 1, 0.001, 0.5, { when: (p) => p.mbMode === 'zoom' || p.mbMode === 'spin' }),
+            ],
+        }],
+    },
 };
 
 // ---- The Blob Tracker effect ----------------------------------------------------
@@ -1887,8 +2232,158 @@ OBJECT_TYPES.blobs = {
     };
 }
 
-/** Objects drawn on a patch by their corners (or in the frame): text and images. */
-export const isPatchType = (type) => type === 'text' || type === 'image';
+// A Visualizer: the music drawn flat, minimal meters (a spectrum, a
+// spectrogram, a waveform, an oscilloscope, levels, a loudness history, a
+// stereo field) on text's patch, so it is placed in the scene or over the
+// frame, moved, lit, blended and roughened as text is (engine/meters.js).
+{
+    const T = OBJECT_TYPES.text;
+    const TEXT_ONLY = new Set(['textMode', 'text', 'fontSize', 'color', 'outline', 'outlineColor', 'align', 'valign', 'letterSpacing', 'lineHeight']);
+    const defaults = Object.fromEntries(Object.entries(T.defaults).filter(([k]) => !TEXT_ONLY.has(k)));
+    const is = (...kinds) => (p) => kinds.includes(p.kind || 'spectrum');
+    const scrolls = is('waveform', 'loudness', 'spectrogram');
+    const lined = (p) => (is('scope', 'loudness')(p) || (is('spectrum')(p) && p.specStyle !== 'bars') || (is('stereo')(p) && p.stereoStyle === 'lines'));
+    const COLOR_MODES = [['solid', 'One colour'], ['across', 'Across, first to second'], ['up', 'Up, first to second']];
+    OBJECT_TYPES.meter = {
+        label: 'Visualizer',
+        category: 'placed',
+        gizmo: 'corners',
+        defaults: {
+            ...defaults,
+            ...METER_DEFAULTS,
+            corners: [[-0.8, 0.3, 0], [0.8, 0.3, 0], [0.8, -0.3, 0], [-0.8, -0.3, 0]],
+            frameX: 0.5,
+            frameY: 0.82,
+            frameW: 0.36,
+            frameH: 0.18,
+            fontFamily: 'mono',
+            weight: 500,
+            resolution: 512,
+        },
+        groups: [
+            ...T.groups.filter((g) => ['Placement', 'Corners', 'Move'].includes(g.title)),
+            {
+                title: 'Visualizer',
+                hint: 'Drawn from the music (the audio tracks) at the playhead, so an export draws exactly what the preview does.',
+                params: [
+                    select('kind', 'Shows', METER_KINDS, 'spectrum'),
+                    OPACITY,
+                    select('blend', 'Blend', TEXT_BLENDS, 'normal'),
+                    VISIBLE,
+                ],
+            },
+            {
+                title: 'Frequency',
+                when: is('spectrum', 'spectrogram'),
+                hint: 'Tilt lifts the highs by so many dB an octave about 1 kHz, so music reads flat (4.5 is pink noise level).',
+                params: [
+                    select('fftSize', 'Detail (FFT)', [1024, 2048, 4096, 8192, 16384].map((n) => [n, String(n)]), 4096, { when: is('spectrum') }),
+                    select('sgSize', 'Detail (FFT)', [512, 1024, 2048, 4096, 8192].map((n) => [n, String(n)]), 2048, { when: is('spectrogram') }),
+                    num('fMin', 'Lowest (Hz)', 10, 2000, 1, 20),
+                    num('fMax', 'Highest (Hz)', 500, 24000, 10, 20000),
+                    num('slope', 'Tilt (dB/oct)', -6, 12, 0.1, 4.5),
+                ],
+            },
+            {
+                title: 'Level',
+                when: is('spectrum', 'spectrogram', 'levels', 'loudness'),
+                params: [
+                    num('dbMin', 'Floor (dB)', -150, -6, 1, -84),
+                    num('dbMax', 'Ceiling (dB)', -60, 24, 1, 0),
+                    num('fall', 'Release (dB/s)', 0, 600, 1, 60, { when: is('spectrum', 'levels') }),
+                    num('levelWindow', 'RMS over (s)', 0.005, 3, 0.005, 0.3, { when: is('levels', 'loudness') }),
+                    num('peakHold', 'Peak hold (s)', 0, 10, 0.05, 1.5, { when: is('levels') }),
+                ],
+            },
+            {
+                title: 'Time',
+                when: is('waveform', 'loudness', 'spectrogram', 'scope', 'stereo'),
+                params: [
+                    num('span', 'Shows (s)', 0.05, 60, 0.05, 4, { when: scrolls }),
+                    select('scroll', 'Playhead', [['right', 'At the right (scrolls in)'], ['centre', 'In the middle (shows what’s coming)']], 'right', { when: scrolls }),
+                    num('scopeMs', 'Shows (ms)', 0.5, 500, 0.5, 20, { when: is('scope') }),
+                    bool('trigger', 'Trigger (holds a tone still)', true, { when: is('scope') }),
+                    select('channels', 'Channels', [['mono', 'Mono (both mixed)'], ['stereo', 'Left and right (second colour)']], 'mono', { when: is('scope') }),
+                    num('stereoMs', 'Shows (ms)', 1, 500, 1, 40, { when: is('stereo') }),
+                    num('gain', 'Gain', 0, 20, 0.01, 1, { when: is('waveform', 'scope', 'stereo') }),
+                ],
+            },
+            {
+                title: 'Look',
+                hint: 'Widths and sizes are pixels of the box drawn 1024 tall.',
+                params: [
+                    select('specStyle', 'Drawn as', [['line', 'A line'], ['bars', 'Bars']], 'line', { when: is('spectrum') }),
+                    num('barCount', 'Bars', 2, 256, 1, 48, { when: (p) => is('spectrum')(p) && p.specStyle === 'bars' }),
+                    num('barGap', 'Gap', 0, 0.95, 0.01, 0.25, { when: (p) => is('spectrum')(p) && p.specStyle === 'bars' }),
+                    select('waveShape', 'Shape', [['signed', 'As it swings'], ['mirror', 'Mirrored']], 'signed', { when: is('waveform') }),
+                    select('histMode', 'Follows', [['loudness', 'Loudness'], ['bands', 'Lows, mids and highs']], 'loudness', { when: is('loudness') }),
+                    select('orient', 'Bars', [['vertical', 'Upright'], ['horizontal', 'Across']], 'vertical', { when: is('levels') }),
+                    num('levelGap', 'Gap', 0, 2, 0.01, 0.2, { when: is('levels') }),
+                    select('stereoStyle', 'Drawn as', [['dots', 'Dots'], ['lines', 'A line']], 'dots', { when: is('stereo') }),
+                    num('dotSize', 'Dot size', 0.5, 20, 0.1, 2, { when: (p) => is('stereo')(p) && p.stereoStyle !== 'lines' }),
+                    bool('correlation', 'Correlation bar', true, { when: is('stereo') }),
+                    num('lineWidth', 'Line width', 0, 40, 0.1, 3, { when: (p) => lined(p) || is('levels')(p) }),
+                    num('fillOpacity', 'Fill under', 0, 1, 0.01, 0.18, { when: (p) => (is('spectrum')(p) && p.specStyle !== 'bars') || is('loudness')(p) }),
+                    num('outline', 'Outline', 0, 20, 0.1, 0, { when: (p) => lined(p) || (is('spectrum')(p) && p.specStyle === 'bars') }),
+                    color('outlineColor', 'Outline colour', '#000000', { when: (p) => p.outline > 0 }),
+                ],
+            },
+            {
+                title: 'Colour',
+                params: [
+                    select('palette', 'Colours', METER_PALETTES, 'duo', { when: is('spectrogram') }),
+                    select('colorMode', 'Colour', [...COLOR_MODES, ['bands', 'By lows, mids and highs']], 'solid', { when: is('waveform') }),
+                    select('colorMode', 'Colour', COLOR_MODES, 'solid', { when: (p) => !is('waveform', 'spectrogram')(p) && !(is('loudness')(p) && p.histMode === 'bands') }),
+                    color('color', 'Colour', '#ffffff', { when: (p) => !(is('spectrogram')(p) && p.palette !== 'duo') && !(is('waveform')(p) && p.colorMode === 'bands') && !(is('loudness')(p) && p.histMode === 'bands') }),
+                    color('color2', 'Second colour', '#7cc4ff', {
+                        when: (p) => (is('spectrogram')(p) ? p.palette === 'duo'
+                            : p.colorMode === 'across' || p.colorMode === 'up' || is('levels', 'stereo')(p) || (is('scope')(p) && p.channels === 'stereo')),
+                    }),
+                    color('lowColor', 'Lows', '#ff5a4d', { when: (p) => (is('waveform')(p) && p.colorMode === 'bands') || (is('loudness')(p) && p.histMode === 'bands') }),
+                    color('midColor', 'Mids', '#5dff8a', { when: (p) => (is('waveform')(p) && p.colorMode === 'bands') || (is('loudness')(p) && p.histMode === 'bands') }),
+                    color('highColor', 'Highs', '#4db2ff', { when: (p) => (is('waveform')(p) && p.colorMode === 'bands') || (is('loudness')(p) && p.histMode === 'bands') }),
+                ],
+            },
+            {
+                title: 'Scale',
+                collapsed: true,
+                params: [
+                    bool('gridOn', 'Grid', true),
+                    color('gridColor', 'Grid colour', '#ffffff', { when: (p) => p.gridOn }),
+                    num('gridOpacity', 'Grid opacity', 0, 1, 0.01, 0.12, { when: (p) => p.gridOn }),
+                    bool('labelsOn', 'Labels', false, { when: is('spectrum', 'spectrogram', 'levels', 'loudness', 'stereo') }),
+                    num('labelSize', 'Label size', 0.01, 0.3, 0.005, 0.06, { when: (p) => p.labelsOn }),
+                    color('labelColor', 'Label colour', '#ffffff', { when: (p) => p.labelsOn }),
+                    num('labelOpacity', 'Label opacity', 0, 1, 0.01, 0.55, { when: (p) => p.labelsOn }),
+                    select('fontFamily', 'Font', FONTS.map(([id, label]) => [id, label]), 'mono', { when: (p) => p.labelsOn }),
+                    string('fontCustom', 'Font name', '', { when: (p) => p.labelsOn && p.fontFamily === 'custom' }),
+                    select('weight', 'Weight', [100, 200, 300, 400, 500, 600, 700, 800, 900].map((w) => [w, String(w)]), 500, { when: (p) => p.labelsOn }),
+                    bool('italic', 'Italic', false, { when: (p) => p.labelsOn }),
+                ],
+            },
+            {
+                title: 'Background',
+                hint: 'Radius and padding are fractions of the box’s height; the border is pixels of it drawn 1024 tall.',
+                params: [
+                    color('bgColor', 'Fill', '#0b0b10'),
+                    num('bgOpacity', 'Fill opacity', 0, 1, 0.01, 0),
+                    num('bgRadius', 'Corner radius', 0, 0.5, 0.005, 0.04, { when: (p) => p.bgOpacity > 0 || p.borderWidth > 0 }),
+                    num('borderWidth', 'Border', 0, 40, 0.1, 0),
+                    color('borderColor', 'Border colour', '#ffffff', { when: (p) => p.borderWidth > 0 }),
+                    num('borderOpacity', 'Border opacity', 0, 1, 0.01, 0.18, { when: (p) => p.borderWidth > 0 }),
+                    num('padding', 'Padding', 0, 0.4, 0.005, 0.06),
+                    num('resolution', 'Min sharpness (px)', 128, 1440, 32, 512, { rebuilds: true }),
+                ],
+            },
+            ...T.groups.filter((g) => ['Surface', 'Light & shadow'].includes(g.title)),
+            { ...TEXT_EMIT_GROUP, hint: 'What it draws lights meshes, props, models and shapes near it, in its own colours, as if it glowed.' },
+            ON_SCAN_GROUP,
+        ],
+    };
+}
+
+/** Objects drawn on a patch by their corners (or in the frame): text, images and visualizers. */
+export const isPatchType = (type) => type === 'text' || type === 'image' || type === 'meter';
 
 // A spline's defining point, as the spline's child (made and removed with
 // its points, see model/splineLabels.js): a marker where the point is and a
@@ -1950,9 +2445,9 @@ export const isPatchType = (type) => type === 'text' || type === 'image';
 
 /** What the Add menu offers, by section. */
 export const ADDABLE = {
-    placed: ['cloud', 'curve', 'equation', 'spline', 'manifold', 'protagonist', 'sackboy', 'cat', 'prop', 'shape', 'window', 'text', 'image'],
+    placed: ['cloud', 'curve', 'equation', 'spline', 'manifold', 'protagonist', 'sackboy', 'cat', 'prop', 'shape', 'window', 'text', 'image', 'meter'],
     camera: ['camera'],
-    effect: ['glow', 'haze', 'grade', 'quadtree', 'pixelsort', 'blobs'],
+    effect: ['glow', 'haze', 'grade', 'grain', 'flare', 'distort', 'chromatic', 'motionblur', 'quadtree', 'pixelsort', 'blobs'],
 };
 
 // Parameters of the timeline's tracks, linkable like any object's: cutting

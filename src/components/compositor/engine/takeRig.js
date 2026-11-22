@@ -678,13 +678,20 @@ export class TakeRig {
         return [this.mesh, this.cloud, this.wisps?.object, this.wire, this.wireHalo, this.occluder, this.catcher, this.glowCatcher].filter(Boolean);
     }
 
-    /** Put the scan's layers in front of the footage or behind it. Returns how many are behind. */
-    assignLayers(behind) {
+    /**
+     * Put the scan's layers in front of the footage or behind it, and mark
+     * what the take's mattes do to each (`matte`: 'over', 'hidden' or 'take').
+     * Returns how many are behind.
+     */
+    assignLayers(behind, matte = {}) {
         let n = 0;
-        [[this.mesh, behind.mesh], [this.cloud, behind.points], [this.wisps?.object, behind.points], [this.wire, behind.wire], [this.wireHalo, behind.wire]].forEach(([o, back]) => {
+        [['mesh', this.mesh], ['points', this.cloud], ['points', this.wisps?.object], ['wire', this.wire], ['wire', this.wireHalo]].forEach(([part, o]) => {
             if (!o) return;
+            const back = behind[part];
             o.layers.set(back ? LAYER.BEHIND : LAYER.FRONT);
             o.layers.enable(back ? LAYER.SCAN_BEHIND : LAYER.SCAN_FRONT);
+            if (matte[part] === 'over') o.layers.enable(LAYER.OVER_MATTE);
+            if (matte[part] === 'hidden') o.layers.enable(LAYER.UNDER_MATTE);
             if (back && o.visible) n++;
         });
         if (this.occluder) {

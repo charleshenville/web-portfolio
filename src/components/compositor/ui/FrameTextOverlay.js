@@ -9,7 +9,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useComp } from './context';
+import { useComp, useTick } from './context';
 import styles from '../compositor.module.css';
 
 const D2R = Math.PI / 180;
@@ -19,10 +19,24 @@ const r5 = (v) => Math.round(v * 1e5) / 1e5;
 const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]];
 const CURSORS = ['ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize'];
 
-export default function FrameTextOverlay({ obj, mount }) {
+export default function FrameTextOverlay({ obj, mount, engine }) {
     const comp = useComp();
     const [size, setSize] = useState({ w: 0, h: 0 });
     const drag = useRef(null);
+    // Not over the frame while it's hidden (its Visible off now, a controller's
+    // included): nothing to click on there, as the engine won't pick it.
+    const hiddenNow = () => !!engine?.hiddenIds?.has(obj.id);
+    const [hidden, setHidden] = useState(hiddenNow);
+    // Lens distortion moves where the text shows (in Preview and Orbit):
+    // the box goes with it, redrawn as the distortion changes.
+    const lensNow = () => engine?.lensKey?.() || '';
+    const [lens, setLens] = useState(lensNow);
+    useTick(() => {
+        const h = hiddenNow();
+        setHidden((was) => (was === h ? was : h));
+        const k = lensNow();
+        setLens((was) => (was === k ? was : k));
+    });
 
     useEffect(() => {
         if (!mount) return undefined;
@@ -33,7 +47,7 @@ export default function FrameTextOverlay({ obj, mount }) {
         return () => ro.disconnect();
     }, [mount]);
 
-    if (!mount || !size.w || !size.h) return null;
+    if (!mount || !size.w || !size.h || hidden) return null;
     const p = obj.params;
     const { w: W, h: H } = size;
     const box = {
@@ -43,6 +57,27 @@ export default function FrameTextOverlay({ obj, mount }) {
         bh: (p.frameH ?? 0.12) * H,
         rot: p.frameRot || 0,
     };
+    // Where it shows through the lens: its middle carried across, its size
+    // by how much the lens stretches there (sx, sy screen pixels a frame pixel).
+    let shown = { ...box };
+    let sx = 1;
+    let sy = 1;
+    if (lens && engine) {
+        const at = (x, y) => {
+            const q = engine.lensToScreen(x / W, 1 - y / H);
+            return [q.x * W, (1 - q.y) * H];
+        };
+        const [cx, cy] = at(box.cx, box.cy);
+        const e = 2;
+        sx = Math.max(0.05, (at(box.cx + e, box.cy)[0] - at(box.cx - e, box.cy)[0]) / (2 * e));
+        sy = Math.max(0.05, (at(box.cx, box.cy + e)[1] - at(box.cx, box.cy - e)[1]) / (2 * e));
+        shown = {
+            ...box, cx, cy, bw: box.bw * sx, bh: box.bh * sy,
+        };
+    }
+    // Bent right out of the picture: nothing of it shows, so no box to catch clicks.
+    const r = Math.hypot(shown.bw, shown.bh) / 2;
+    if (shown.cx + r < 0 || shown.cy + r < 0 || shown.cx - r > W || shown.cy - r > H) return null;
 
     const write = (b) => comp.updateObject(obj.id, (o) => ({
         ...o,
@@ -64,19 +99,20 @@ export default function FrameTextOverlay({ obj, mount }) {
         if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
         const rect = mount.getBoundingClientRect();
         drag.current = {
-            kind, side, from: { ...box }, x: e.clientX, y: e.clientY, rect,
+            kind, side, from: { ...box }, x: e.clientX, y: e.clientY, rect, sx, sy, mid: { x: shown.cx, y: shown.cy },
         };
         const move = (ev) => {
             const d = drag.current;
             if (!d) return;
-            const dx = ev.clientX - d.x;
-            const dy = ev.clientY - d.y;
+            // The pointer's move on screen, as a move on the frame (through the lens).
+            const dx = (ev.clientX - d.x) / d.sx;
+            const dy = (ev.clientY - d.y) / d.sy;
             const f = d.from;
             if (d.kind === 'move') {
                 write({ ...f, cx: f.cx + dx, cy: f.cy + dy });
             } else if (d.kind === 'turn') {
-                const ax = ev.clientX - (d.rect.left + f.cx);
-                const ay = ev.clientY - (d.rect.top + f.cy);
+                const ax = ev.clientX - (d.rect.left + d.mid.x);
+                const ay = ev.clientY - (d.rect.top + d.mid.y);
                 let rot = Math.atan2(ay, ax) / D2R + 90;
                 if (ev.shiftKey) rot = Math.round(rot / 15) * 15;
                 rot = ((rot + 540) % 360) - 180;
@@ -131,14 +167,19 @@ export default function FrameTextOverlay({ obj, mount }) {
             <div
                 className={styles.ftBox}
                 style={{
-                    left: box.cx - box.bw / 2,
-                    top: box.cy - box.bh / 2,
-                    width: box.bw,
-                    height: box.bh,
+                    left: shown.cx - shown.bw / 2,
+                    top: shown.cy - shown.bh / 2,
+                    width: shown.bw,
+                    height: shown.bh,
                     transform: `rotate(${box.rot}deg)`,
                 }}
                 title={`${obj.name}: drag to move`}
-                onPointerDown={(e) => start('move', e)}
+                onPointerDown={(e) => {
+                    // Only its letters (or its fill) take hold of it: a click in
+                    // the empty rest of its box goes through to what is there.
+                    if (engine?.shownAt && !engine.shownAt(obj.id, e.clientX, e.clientY)) { engine.pick(e.nativeEvent); return; }
+                    start('move', e);
+                }}
             >
                 {HANDLES.map((side) => (
                     <span

@@ -194,11 +194,22 @@ def stage_publish(name: str, label: str) -> None:
             wrote = place_public(src, out / fname)
             print(f"  {out / fname}{'' if wrote else ' (unchanged)'}")
 
+    register_take(name, label)
+
+
+def register_take(name: str, label: str, kind: str | None = None) -> None:
+    """
+    List a take in public/mv/manifest.json, the compositor's take list.
+
+    A scan take's entry is {id, label}; other kinds say what they are
+    (`"kind": "depth"` for depth_take.py's), so the compositor can tell what
+    to load for each.
+    """
     manifest_path = PUBLIC / "manifest.json"
     manifest = []
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
-    entry = {"id": name, "label": label}
+    entry = {"id": name, "label": label, **({"kind": kind} if kind else {})}
     if entry in manifest:
         print(f"  '{name}' already registered in {manifest_path}")
         return

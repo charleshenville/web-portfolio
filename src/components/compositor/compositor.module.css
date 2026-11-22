@@ -781,6 +781,19 @@ button.tempoTag:hover {
     color: var(--on-accent);
 }
 
+/* A menu item that opens a menu of its own (Add media > Take > ...). */
+.menuItemOpen {
+    background: var(--hover);
+}
+
+.menuArrow {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    color: var(--faint);
+    font-size: 10px;
+}
+
 .menuSep {
     height: 1px;
     background: var(--line);
@@ -1031,6 +1044,27 @@ button.tempoTag:hover {
     background: #ff4d4d;
     z-index: 5;
     pointer-events: none;
+}
+
+/* The cue: where play starts and stop goes back to. A faint marker on the ruler. */
+.cue {
+    position: absolute;
+    top: 0;
+    width: 0;
+    height: 10px;
+    z-index: 5;
+    pointer-events: none;
+}
+
+.cue::before {
+    content: '';
+    position: absolute;
+    left: -5px;
+    top: 0;
+    width: 11px;
+    height: 10px;
+    background: rgba(255, 77, 77, 0.4);
+    clip-path: polygon(0 0, 100% 0, 50% 100%);
 }
 
 .playheadKnob {

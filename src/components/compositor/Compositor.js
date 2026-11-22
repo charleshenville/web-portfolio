@@ -15,6 +15,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
     Play, Pause, SkipBack, Eye, Orbit, Pencil, PanelRight, Undo2, Redo2, Save, FolderOpen,
     Download, Upload, FilePlus, Move3d, Rotate3d, Scale3d, Volume2, VolumeX, Repeat, Copy, Trash2,
+    Video, Ghost, Pyramid, Square,
 } from 'lucide-react';
 import { Film } from './ui/icons';
 import Engine, { cameraPoseAt } from './engine/Engine';
@@ -24,7 +25,7 @@ import {
     mixProject, analyse, importFile, probe, mediaUrl, decodeUrl,
 } from './engine/media';
 import {
-    createProject, ensureTakeScene, addStageScene, takeMedia, makeObject, newId, pruneScenes, removeScenes as dropScenes, migrateSuns, migrateProjectOverlays,
+    createProject, ensureTakeScene, addStageScene, takeMedia, takeKind, makeObject, newId, pruneScenes, removeScenes as dropScenes, migrateSuns, migrateProjectOverlays,
 } from './model/project';
 import { makeController, isCut } from './model/controllers';
 import { makeVariable, splineSymbol, isSplineObject } from './model/globals';
@@ -39,6 +40,8 @@ import {
     projectDuration, firstFit, clipEnd, is3D, clipSourceTime,
 } from './model/timeline';
 import { OBJECT_TYPES, SHAPE_KINDS, defaultParams, isPatchType } from './model/schema';
+import { METER_KINDS } from './engine/meters';
+
 import {
     listProjects, openProject, saveProject, downloadProject, readProjectFile, copyProject, deleteProject,
 } from './model/storage';
@@ -61,6 +64,16 @@ import FrameTextOverlay from './ui/FrameTextOverlay';
 import ExportDialog from './ui/ExportDialog';
 import styles from './compositor.module.css';
 
+// How each kind of Visualizer starts, beyond the type's defaults: its shape over the frame, and a look that suits it.
+const METER_PRESETS = {
+    waveform: { colorMode: 'bands' },
+    spectrogram: { palette: 'magma' },
+    stereo: { frameW: 0.17, frameH: 0.3, color: '#9fe3ff', color2: '#ff7a9a' },
+    levels: { frameW: 0.05, frameH: 0.3, color2: '#ff7a9a', dbMin: -60 },
+    scope: { color2: '#ff7a9a' },
+    loudness: { histMode: 'loudness' },
+};
+
 const MANIFEST_URL = `${process.env.PUBLIC_URL}/mv/manifest.json`;
 
 const HISTORY = 120;
@@ -68,6 +81,22 @@ const MODES = [
     ['preview', 'Preview', Eye, 'As rendered: the program camera, with effects'],
     ['orbit', 'Orbit', Orbit, 'Free camera with effects: drag to orbit, WASD to fly'],
     ['edit', 'Edit', Pencil, 'Free camera, no post: place and edit objects'],
+];
+
+// Edit mode's view options (Engine.setEditView), kept in this browser.
+const EDIT_VIEW_KEY = 'compositor.editView';
+const EDIT_VIEW_DEFAULT = { through: false, showHidden: false, frustums: true };
+const loadEditView = () => {
+    try {
+        return { ...EDIT_VIEW_DEFAULT, ...(JSON.parse(localStorage.getItem(EDIT_VIEW_KEY)) || {}) };
+    } catch (e) {
+        return EDIT_VIEW_DEFAULT;
+    }
+};
+const EDIT_VIEW_BUTTONS = [
+    ['through', Video, 'Look through the program camera (as the preview does, with the footage)'],
+    ['showHidden', Ghost, 'Show hidden objects (and let them be picked)'],
+    ['frustums', Pyramid, 'Camera frustums'],
 ];
 
 const fmtTime = (t, fps) => {
@@ -91,6 +120,8 @@ export default function Compositor() {
     const [status, setStatus] = useState('');
     const [playing, setPlaying] = useState(false);
     const [loop, setLoop] = useState(false);
+    // Where the playhead was last put: play starts there, and stop goes back to it.
+    const cueRef = useRef(0);
     const [muted, setMuted] = useState(false);
     const [analysis, setAnalysis] = useState(null);
     // The prop library (sizes, screen corners) is the assets themselves, saved
@@ -117,6 +148,7 @@ export default function Compositor() {
     const [uploads, setUploads] = useState([]);
     const [recordingId, setRecordingId] = useState(null);
     const [gizmoMode, setGizmoMode] = useState('translate');
+    const [editView, setEditView] = useState(loadEditView);
     const [tlHeight, setTlHeight] = useState(280);
     const [dialog, setDialog] = useState(null); // 'open' | 'export'
     const [repoProjects, setRepoProjects] = useState(null);
@@ -219,6 +251,7 @@ export default function Compositor() {
         openGroups.current = new Set(p.ui?.openGroups || []);
         outline.current = new Map(Object.entries(p.ui?.outline || {}));
         transportRef.current.seek(0);
+        cueRef.current = 0;
         setSelection(null);
         setRev((r) => r + 1);
     }, []);
@@ -312,6 +345,10 @@ export default function Compositor() {
 
     useEffect(() => { engineRef.current?.setProject(projRef.current); }, [rev]);
     useEffect(() => { engineRef.current?.setMode(mode); }, [mode]);
+    useEffect(() => {
+        engineRef.current?.setEditView(editView);
+        try { localStorage.setItem(EDIT_VIEW_KEY, JSON.stringify(editView)); } catch (e) { /* kept for this visit only */ }
+    }, [editView]);
     useEffect(() => { engineRef.current?.setSelection(selection?.kind === 'object' ? selection.id : null); }, [selection]);
     useEffect(() => { engineRef.current?.setGizmoMode(gizmoMode); }, [gizmoMode]);
 
@@ -480,7 +517,11 @@ export default function Compositor() {
     // ---- Takes, library, uploads ------------------------------------------------------
 
     useEffect(() => {
-        fetch(MANIFEST_URL).then((r) => (r.ok ? r.json() : [])).then(setTakes).catch(() => setTakes([]));
+        // Scan takes and depth takes (backend/vidtrack/depth_take.py), each
+        // with its kind (model/project takeKind).
+        fetch(MANIFEST_URL).then((r) => (r.ok ? r.json() : []))
+            .then((list) => setTakes(list.map((t) => ({ ...t, kind: takeKind(t) }))))
+            .catch(() => setTakes([]));
         listUploads().then(setUploads);
         listProjects().then(setRepoProjects);
     }, []);
@@ -489,15 +530,40 @@ export default function Compositor() {
 
     const select = useCallback((s) => setSelection(s), []);
     const now = useCallback(() => transportRef.current.now(), []);
-    const seek = useCallback((t) => { transportRef.current.seek(Math.max(0, t)); engineRef.current && (engineRef.current.dirty = true); }, []);
+    // A seek of the user's own (a click on the ruler, Home, the arrows) also
+    // moves the cue, as a click on FL Studio's does.
+    const seek = useCallback((t) => {
+        const at = Math.max(0, t);
+        transportRef.current.seek(at);
+        cueRef.current = at;
+        if (engineRef.current) engineRef.current.dirty = true;
+    }, []);
 
+    /** Play from where the playhead is, or pause where it is. At the end, play starts again from the cue. */
     const togglePlay = useCallback(() => {
         const tr = transportRef.current;
         if (tr.playing) { tr.pause(); setPlaying(false); return; }
-        if (tr.now() >= durationRef.current - 1e-3) tr.seek(0);
+        if (tr.now() >= durationRef.current - 1e-3) tr.seek(cueRef.current < durationRef.current - 1e-3 ? cueRef.current : 0);
         tr.play();
         setPlaying(true);
     }, []);
+
+    /** Stop, back to the cue; stopped there already, back to the start. */
+    const stop = useCallback(() => {
+        const tr = transportRef.current;
+        const atCue = !tr.playing && Math.abs(tr.now() - cueRef.current) < 1e-4;
+        tr.pause();
+        setPlaying(false);
+        if (atCue) cueRef.current = 0;
+        tr.seek(cueRef.current);
+        if (engineRef.current) engineRef.current.dirty = true;
+    }, []);
+
+    /** Shift + space (FL Studio's space): play from the cue, or stop and go back to it. */
+    const playStop = useCallback(() => {
+        if (transportRef.current.playing) stop();
+        else togglePlay();
+    }, [stop, togglePlay]);
 
     const updateObject = useCallback((id, fn, done = false, coalesce = null) => apply((p) => ({
         ...p, objects: p.objects.map((o) => (o.id === id ? fn(o) : o)),
@@ -627,7 +693,9 @@ export default function Compositor() {
         const r = (v) => Math.round(v * 1000) / 1000;
         if (!c) return { posX: 0, posY: 0, posZ: 0 };
         let y = c.y;
-        if (floor && rig.cloud) {
+        // A depth take knows its ground from its current frame.
+        if (floor && rig.floorY != null) y = rig.floorY;
+        else if (floor && rig.cloud) {
             const g = rig.cloud.geometry;
             if (!g.boundingBox) g.computeBoundingBox();
             y = g.boundingBox.min.y;
@@ -636,9 +704,12 @@ export default function Compositor() {
     };
     const scanRadius = (sceneId) => engineRef.current?.rig(sceneId)?.sphere?.radius || 1;
 
-    const addObject = useCallback((what, sceneId) => {
+    const addObject = useCallback(function addObject(what, sceneId, meterAs = null) {
         // 'shape:sphere' is a Shape that starts as a sphere.
         const [type, shapeKind] = what.startsWith('shape:') ? ['shape', what.slice(6)] : [what, null];
+        // 'meter:scope' is a Visualizer that starts as an oscilloscope, shaped for it.
+        const [, meterKind] = type.startsWith('meter:') ? type.split(':') : [null, null];
+        if (meterKind) return addObject('meter', sceneId, meterKind);
         let params = {};
         let extra;
         if (sceneId) {
@@ -688,7 +759,16 @@ export default function Compositor() {
             }
             if (type === 'window' || isPatchType(type)) {
                 let corners = engineRef.current?.windowCorners(sceneId);
-                if (corners && type === 'text') {
+                if (corners && type === 'meter') {
+                    // Wide for most, square for the stereo field, tall for levels.
+                    const [tl, tr, br, bl] = corners;
+                    const mid = [0, 1, 2].map((k) => (tl[k] + tr[k] + br[k] + bl[k]) / 4);
+                    const h = [0, 1, 2].map((k) => (tr[k] - tl[k]) / 2);
+                    const v = [0, 1, 2].map((k) => (tl[k] - bl[k]) / 2);
+                    const at = (a, b) => [0, 1, 2].map((k) => Math.round((mid[k] + h[k] * a + v[k] * b) * 1e4) / 1e4);
+                    const [ax, ay] = { stereo: [0.6, 0.6], levels: [0.2, 0.6] }[meterAs] || [1.5, 0.6];
+                    corners = [at(-ax, ay), at(ax, ay), at(ax, -ay), at(-ax, -ay)];
+                } else if (corners && type === 'text') {
                     // A line of text: half again as wide, half as tall.
                     const [tl, tr, br, bl] = corners;
                     const mid = [0, 1, 2].map((k) => (tl[k] + tr[k] + br[k] + bl[k]) / 4);
@@ -706,15 +786,57 @@ export default function Compositor() {
             const free = type === 'manifold' && !used.has('M') ? ['M'] : SPLINE_LETTERS.find(([c]) => !used.has(c));
             if (free) params = { ...params, symbol: free[0] };
         }
+        if (type === 'meter' && meterAs) {
+            params = { ...params, kind: meterAs, ...METER_PRESETS[meterAs] };
+            // Square over the frame, whatever the output's shape.
+            const out = projRef.current.output;
+            if (meterAs === 'stereo' && out?.width && out?.height) params.frameW = Math.round(params.frameH * (out.height / out.width) * 1000) / 1000;
+        }
         const obj = makeObject(type, sceneId, { params, extra });
+        if (type === 'meter') obj.name = METER_KINDS.find(([v]) => v === obj.params.kind)?.[1] || obj.name;
         // A shape is named for what it starts as (Cube, Sphere 2…).
         const kind = type === 'shape' ? obj.params.shape : null;
         if (kind) obj.name = SHAPE_KINDS.find(([v]) => v === kind)?.[1] || obj.name;
-        const same = projRef.current.objects.filter((o) => o.type === type && o.sceneId === sceneId && (!kind || o.params.shape === kind)).length;
+        const same = projRef.current.objects.filter((o) => o.type === type && o.sceneId === sceneId && (!kind || o.params.shape === kind)
+            && (type !== 'meter' || o.params.kind === obj.params.kind)).length;
         if (same) obj.name = `${obj.name} ${same + 1}`;
         apply((p) => ({ ...p, objects: [...p.objects, obj] }), true);
         setSelection({ kind: 'object', id: obj.id });
         return obj;
+    }, [apply]);
+
+    /**
+     * A 2D object moved in the stack of its scene's 2D objects: 'forward' or
+     * 'backward' one, or to the 'front' or 'back'. They are numbered 0.. in
+     * their new order (their Order). False when it isn't a 2D object.
+     */
+    const restack2D = useCallback((id, how) => {
+        const p = projRef.current;
+        const obj = p.objects.find((o) => o.id === id);
+        if (!obj || !isPatchType(obj.type) || obj.params.space !== 'frame') return false;
+        const stack = p.objects
+            .map((o, i) => ({ o, i }))
+            .filter(({ o }) => o.sceneId === obj.sceneId && isPatchType(o.type) && o.params.space === 'frame')
+            .sort((a, b) => (a.o.params.frameZ || 0) - (b.o.params.frameZ || 0) || a.i - b.i)
+            .map(({ o }) => o.id);
+        const at = stack.indexOf(id);
+        const to = {
+            forward: Math.min(stack.length - 1, at + 1), backward: Math.max(0, at - 1), front: stack.length - 1, back: 0,
+        }[how];
+        if (to === undefined) return false;
+        if (to !== at) {
+            stack.splice(at, 1);
+            stack.splice(to, 0, id);
+        }
+        const rank = new Map(stack.map((x, r) => [x, r]));
+        if (stack.every((x) => (p.objects.find((o) => o.id === x).params.frameZ || 0) === rank.get(x))) return true;
+        apply((q) => ({
+            ...q,
+            objects: q.objects.map((o) => (rank.has(o.id) ? { ...o, params: { ...o.params, frameZ: rank.get(o.id) } } : o)),
+        }), true);
+        const names = { forward: 'forward', backward: 'back one', front: 'to the front', back: 'to the back' };
+        setStatus(`${obj.name}: ${names[how]} (${stack.length - to} of ${stack.length} from the front)`);
+        return true;
     }, [apply]);
 
     const removeObject = useCallback((id) => {
@@ -1094,8 +1216,9 @@ export default function Compositor() {
         const info = await probe(url, 'video');
         let created;
         apply((p) => {
-            const a = ensureTakeScene(p, takeId, take?.label);
-            const b = takeMedia(a.project, takeId, take?.label, info?.duration || 0);
+            const kind = takeKind(take);
+            const a = ensureTakeScene(p, takeId, take?.label, kind);
+            const b = takeMedia(a.project, takeId, take?.label, info?.duration || 0, kind);
             b.media.width = info?.width;
             b.media.height = info?.height;
             created = b.media;
@@ -1232,8 +1355,8 @@ export default function Compositor() {
         const t = clip.start + (src - (clip.in || 0)) / (clip.rate || 1);
         transportRef.current.pause();
         setPlaying(false);
-        transportRef.current.seek(Math.max(clip.start, Math.min(clipEnd(clip) - 1e-3, t)));
-    }, []);
+        seek(Math.max(clip.start, Math.min(clipEnd(clip) - 1e-3, t)));
+    }, [seek]);
 
     // ---- Cameras ------------------------------------------------------------------------
 
@@ -1429,8 +1552,16 @@ export default function Compositor() {
                 setTimeout(() => { if (!pasted.current && clipboard.current) pasteObjects(clipboard.current); }, 60);
                 return;
             }
+            // [ and ]: a 2D object back or forward one (as in Figma: ⌘ too);
+            // shift, or ⌥⌘: all the way to the back or front.
+            if ((e.code === 'BracketLeft' || e.code === 'BracketRight') && sel?.kind === 'object') {
+                const up = e.code === 'BracketRight';
+                const all = e.shiftKey || (mod && e.altKey);
+                if (restack2D(sel.id, all ? (up ? 'front' : 'back') : (up ? 'forward' : 'backward'))) e.preventDefault();
+                return;
+            }
             if (mod) return;
-            if (e.code === 'Space') { e.preventDefault(); togglePlay(); return; }
+            if (e.code === 'Space') { e.preventDefault(); if (e.shiftKey) playStop(); else togglePlay(); return; }
             if (e.key === 'Tab') {
                 e.preventDefault();
                 setMode((m) => MODES[(MODES.findIndex(([id]) => id === m) + (e.shiftKey ? 2 : 1)) % 3][0]);
@@ -1477,7 +1608,7 @@ export default function Compositor() {
         // Capture phase, ahead of the engine's fly keys.
         window.addEventListener('keydown', onKey, true);
         return () => window.removeEventListener('keydown', onKey, true);
-    }, [undo, redo, save, togglePlay, seek, removeClip, removeObject, removeVariable, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, pasteObjects]);
+    }, [undo, redo, save, togglePlay, playStop, restack2D, seek, removeClip, removeObject, removeVariable, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, pasteObjects]);
 
     // ---- Timeline splitter ----------------------------------------------------------------------
 
@@ -1539,6 +1670,7 @@ export default function Compositor() {
         missingMedia,
         recordingId,
         get playing() { return transportRef.current.playing; },
+        get cue() { return cueRef.current; },
         ticker,
         now,
         seek,
@@ -1631,7 +1763,8 @@ export default function Compositor() {
                     <span className={styles.barSep} />
                     <div className={styles.barGroup}>
                         <button type="button" className={styles.btn} title="To start (Home)" onClick={() => seek(0)}><SkipBack size={14} /></button>
-                        <button type="button" className={styles.btn} title="Play / pause (space)" onClick={togglePlay}>{playing ? <Pause size={14} /> : <Play size={14} />}</button>
+                        <button type="button" className={styles.btn} title="Play / pause (space). Shift + space plays from where you put the playhead, and stops back there." onClick={togglePlay}>{playing ? <Pause size={14} /> : <Play size={14} />}</button>
+                        <button type="button" className={styles.btn} title="Stop, back to where you put the playhead; again, back to the start" onClick={stop}><Square size={12} fill="currentColor" /></button>
                         <button type="button" className={`${styles.btn} ${loop ? styles.btnOn : ''}`} title="Loop the timeline" onClick={() => setLoop(!loop)}><Repeat size={14} /></button>
                         <button type="button" className={styles.btn} title={muted ? 'Unmute' : 'Mute'} onClick={() => setMuted(!muted)}>{muted ? <VolumeX size={14} /> : <Volume2 size={14} />}</button>
                         <span ref={timeReadout} className={styles.time}>00:00:00</span>
@@ -1645,6 +1778,22 @@ export default function Compositor() {
                             </button>
                         ))}
                     </div>
+                    {mode === 'edit' && (
+                        <div className={styles.seg} role="group" aria-label="Edit view">
+                            {EDIT_VIEW_BUTTONS.map(([key, Icon, tip]) => (
+                                <button
+                                    key={key}
+                                    type="button"
+                                    title={tip}
+                                    aria-pressed={!!editView[key]}
+                                    className={`${styles.btn} ${editView[key] ? styles.btnOn : ''}`}
+                                    onClick={() => setEditView((v) => ({ ...v, [key]: !v[key] }))}
+                                >
+                                    <Icon size={13} />
+                                </button>
+                            ))}
+                        </div>
+                    )}
                     <div className={styles.seg} role="group" aria-label="Gizmo">
                         {[['translate', Move3d, 'Move (G)'], ['rotate', Rotate3d, 'Rotate (R)'], ['scale', Scale3d, 'Scale (Y)']].map(([id, Icon, tip]) => (
                             <button key={id} type="button" title={tip} className={`${styles.btn} ${gizmoMode === id ? styles.btnOn : ''}`} onClick={() => setGizmoMode(id)}>
@@ -1671,7 +1820,7 @@ export default function Compositor() {
                     {recordingId && <span className={styles.recBadge}>● REC PATH</span>}
                     {isPatchType(selectedObj?.type) && selectedObj.params.space === 'frame' && selectedObj.gizmo !== false && !roto.on
                         && engineRef.current?.activeSceneId === selectedObj.sceneId && (
-                        <FrameTextOverlay obj={selectedObj} mount={engineRef.current?.stage} />
+                        <FrameTextOverlay obj={selectedObj} mount={engineRef.current?.stage} engine={engineRef.current} />
                     )}
                     {!hasBase && <span className={styles.viewHint}>Add a take or a 3D stage from Media to start.</span>}
                     {hasBase && meshEdit.on && <span className={styles.viewHint}>Mesh edit · 1 Connect · 2 Hole · 3 Move · 4 Erase · Enter fills (⇧ round a centre point) · Esc clears · Alt-drag orbits</span>}

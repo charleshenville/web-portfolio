@@ -9,13 +9,16 @@ import {
     ChevronDown, ChevronRight, Spline, PersonStanding, Square, Monitor, AlertTriangle, Clapperboard,
     Circle, Layers, ArrowUp, ArrowDown, Shapes, Frame, Type, LayoutGrid, ArrowDownWideNarrow, ScanSearch,
     SquareFunction, Waypoints, Variable, CircleDot, Orbit, Cuboid, Ghost, Cat,
+    SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain,
     Image as ImageIcon,
+    AudioLines,
 } from 'lucide-react';
 import { Film, Music } from './icons';
 import {
     OBJECT_TYPES, ADDABLE, SHAPE_KINDS, SHAPE_MENU, paramDefs,
 } from '../model/schema';
 import { CONTROLLER_TYPES } from '../model/controllers';
+import { METER_KINDS } from '../engine/meters';
 import { useComp, useTick } from './context';
 import {
     globalsOf, scopeOf, variableKey, variableLabel, VARIABLE_KINDS,
@@ -30,6 +33,8 @@ const ICONS = {
     take: Layers,
     footage: Film,
     scanPoints: Circle,
+    depthPoints: Circle,
+    depthMap: Mountain,
     scanMesh: Box,
     scanWire: Frame,
     sun: Sun,
@@ -49,10 +54,16 @@ const ICONS = {
     shape: Cuboid,
     window: Square,
     text: Type,
+    meter: AudioLines,
     image: ImageIcon,
     glow: Sparkles,
     haze: Sparkles,
     grade: Sparkles,
+    grain: SprayCan,
+    flare: Sunrise,
+    distort: Aperture,
+    chromatic: Rainbow,
+    motionblur: Wind,
     quadtree: LayoutGrid,
     pixelsort: ArrowDownWideNarrow,
     blobs: ScanSearch,
@@ -96,8 +107,24 @@ function Section({
 }
 
 /** A small pop-up list of choices, anchored to the button that opened it. */
+/**
+ * A + button and its menu. An item with `children` opens them in a menu of
+ * their own beside this one (on hover, or a click), so a long family of
+ * things (every take) sits under one entry.
+ */
 function AddButton({ label, items, onPick }) {
     const [at, setAt] = useState(null);
+    const [sub, setSub] = useState(null); // { id, top, left | right }
+    const close = () => { setAt(null); setSub(null); };
+    const openSub = (it, el) => {
+        if (!it.children?.length) { setSub(null); return; }
+        const r = el.getBoundingClientRect();
+        // To the side with room: the menu opens leftwards from the sidebar's button.
+        const side = r.left > 240 ? { right: window.innerWidth - r.left + 2 } : { left: r.right + 2 };
+        // Its first item level with this one (under its title).
+        setSub({ id: it.id, top: Math.max(8, r.top - 29), ...side });
+    };
+    const open = sub && items.find((it) => it.id === sub.id);
     return (
         <span>
             <button
@@ -107,6 +134,7 @@ function AddButton({ label, items, onPick }) {
                 aria-label={label}
                 onClick={(e) => {
                     const r = e.currentTarget.getBoundingClientRect();
+                    setSub(null);
                     setAt(at ? null : { right: window.innerWidth - r.right, top: r.bottom + 2 });
                 }}
             >
@@ -114,15 +142,47 @@ function AddButton({ label, items, onPick }) {
             </button>
             {at && createPortal(
                 <>
-                    <span style={{ position: 'fixed', inset: 0, zIndex: 199 }} onClick={() => setAt(null)} aria-hidden="true" />
+                    <span style={{ position: 'fixed', inset: 0, zIndex: 199 }} onClick={close} aria-hidden="true" />
                     <div className={styles.menu} style={{ right: at.right, top: at.top, maxHeight: `calc(100vh - ${at.top + 12}px)`, overflowY: 'auto' }}>
                         <div className={styles.menuTitle}>{label}</div>
-                        {items.map((it) => (
-                            <button key={it.id} type="button" className={styles.menuItem} disabled={it.disabled} onClick={() => { setAt(null); onPick(it.id); }}>
+                        {items.map((it) => (it.children ? (
+                            <button
+                                key={it.id}
+                                type="button"
+                                className={`${styles.menuItem} ${sub?.id === it.id ? styles.menuItemOpen : ''}`}
+                                disabled={it.disabled || !it.children.length}
+                                title={it.children.length ? undefined : it.empty}
+                                aria-haspopup="menu"
+                                aria-expanded={sub?.id === it.id}
+                                onMouseEnter={(e) => openSub(it, e.currentTarget)}
+                                onClick={(e) => (sub?.id === it.id ? setSub(null) : openSub(it, e.currentTarget))}
+                            >
+                                <span>{it.label}</span>
+                                <span className={styles.menuArrow}>{it.children.length ? <ChevronRight size={12} /> : it.empty}</span>
+                            </button>
+                        ) : (
+                            <button key={it.id} type="button" className={styles.menuItem} disabled={it.disabled} onMouseEnter={() => setSub(null)} onClick={() => { close(); onPick(it.id); }}>
                                 {it.label}
                             </button>
-                        ))}
+                        )))}
                     </div>
+                    {open && (
+                        <div
+                            className={styles.menu}
+                            role="menu"
+                            style={{
+                                top: sub.top, left: sub.left, right: sub.right, maxHeight: `calc(100vh - ${sub.top + 12}px)`, overflowY: 'auto',
+                            }}
+                        >
+                            <div className={styles.menuTitle}>{open.label}</div>
+                            {open.children.map((c) => (
+                                <button key={c.id} type="button" className={styles.menuItem} disabled={c.disabled} title={c.title} onClick={() => { close(); onPick(c.id); }}>
+                                    <span>{c.label}</span>
+                                    {c.tag && <span className={styles.menuArrow}>{c.tag}</span>}
+                                </button>
+                            ))}
+                        </div>
+                    )}
                 </>,
                 document.body,
             )}
@@ -137,7 +197,7 @@ function ObjectRow({ obj, depth = 1, kids = 0, folded = false, onFold = null }) 
     const on = comp.selection?.kind === 'object' && comp.selection.id === obj.id;
     const visible = obj.params.visible !== false;
     const visLinked = !!obj.links?.visible;
-    const hasGizmo = !!OBJECT_TYPES[obj.type]?.gizmo && obj.type !== 'scanPoints' && obj.type !== 'sun' && obj.type !== 'window';
+    const hasGizmo = !!OBJECT_TYPES[obj.type]?.gizmo && obj.type !== 'scanPoints' && obj.type !== 'depthPoints' && obj.type !== 'sun' && obj.type !== 'window';
     const hasVisible = paramDefs(obj.type).has('visible');
     return (
         <div
@@ -222,11 +282,33 @@ function Outliner() {
     const unused = unusedScenes(project);
     const unusedIds = new Set(unused.map((sc) => sc.id));
 
+    // Takes by kind, each kind a submenu: scans, and depth takes (footage with depth, no scan).
+    const mediaItems = useMemo(() => {
+        const inProject = new Set(project.media.filter((m) => m.kind === 'take').map((m) => m.src?.take));
+        const takesOf = (kind) => comp.takes.filter((t) => t.kind === kind).map((t) => ({
+            id: `take:${t.id}`,
+            label: t.label,
+            tag: inProject.has(t.id) ? 'added' : null,
+            title: inProject.has(t.id) ? 'Already in the project: places another clip of it' : undefined,
+        }));
+        return [
+            { id: 'file', label: 'Import video or audio…' },
+            { id: 'stage', label: 'Empty 3D stage' },
+            { id: 'takes', label: 'Take', children: takesOf('scan'), empty: 'none' },
+            { id: 'depthTakes', label: 'Depth take', children: takesOf('depth'), empty: 'none' },
+            { id: 'bundled', label: 'Bundled music…' },
+            { id: 'bundledVideo', label: 'Bundled video…' },
+        ];
+    }, [comp.takes, project.media]);
+
     const addItems = useMemo(() => [
         // Shapes by kind: each item adds a Shape that starts as that one.
-        ...ADDABLE.placed.flatMap((t) => (t === 'shape'
-            ? SHAPE_MENU.map((k) => ({ id: `shape:${k}`, label: `Shape: ${SHAPE_KINDS.find(([v]) => v === k)[1]}` }))
-            : [{ id: t, label: OBJECT_TYPES[t].label }])),
+        ...ADDABLE.placed.flatMap((t) => {
+            if (t === 'shape') return SHAPE_MENU.map((k) => ({ id: `shape:${k}`, label: `Shape: ${SHAPE_KINDS.find(([v]) => v === k)[1]}` }));
+            // Visualizers by kind, a submenu.
+            if (t === 'meter') return [{ id: 'meters', label: 'Visualizer', children: METER_KINDS.map(([k, label]) => ({ id: `meter:${k}`, label })) }];
+            return [{ id: t, label: OBJECT_TYPES[t].label }];
+        }),
         { id: 'camera', label: 'Camera' },
     ], []);
 
@@ -248,20 +330,14 @@ function Outliner() {
                 actions={(
                     <AddButton
                         label="Add media"
-                        items={[
-                            { id: 'file', label: 'Import video or audio…' },
-                            { id: 'stage', label: 'Empty 3D stage' },
-                            ...comp.takes.map((t) => ({ id: `take:${t.id}`, label: `Take · ${t.label}` })),
-                            { id: 'bundled', label: 'Bundled music…' },
-                            { id: 'bundledVideo', label: 'Bundled video…' },
-                        ]}
+                        items={mediaItems}
                         onPick={comp.addMedia}
                     />
                 )}
             >
                 {project.media.length === 0 && <div className={styles.empty}>Nothing imported yet.</div>}
                 {project.media.map((m) => {
-                    const Icon = MEDIA_ICONS[m.kind] || Film;
+                    const Icon = m.src?.kind === 'depth' ? Mountain : MEDIA_ICONS[m.kind] || Film;
                     const on = comp.selection?.kind === 'media' && comp.selection.id === m.id;
                     return (
                         <div
@@ -307,7 +383,7 @@ function Outliner() {
                                 {isClosed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                             </button>
                             <span className={styles.olName}>{sc.name}</span>
-                            <span className={styles.olTag}>{isUnused ? `${sc.take ? 'take' : 'stage'} · unused` : sc.take ? 'take' : 'stage'}</span>
+                            <span className={styles.olTag}>{`${sc.kind === 'depth' ? 'depth take' : sc.take ? 'take' : 'stage'}${isUnused ? ' · unused' : ''}`}</span>
                             {isUnused && (
                                 <button
                                     type="button"
@@ -350,7 +426,7 @@ function Outliner() {
                     />
                 )}
             >
-                {effects.length === 0 && <div className={styles.empty}>Glow, haze, grade and quad trees go here, applied in order.</div>}
+                {effects.length === 0 && <div className={styles.empty}>Glow, haze, grade, lens effects, grain and quad trees go here, applied in order.</div>}
                 {effects.map((o) => <ObjectRow key={o.id} obj={o} />)}
             </Section>
 

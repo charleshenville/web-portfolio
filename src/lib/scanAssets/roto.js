@@ -336,6 +336,24 @@ export class HoldoutPass {
             depthWrite: false,
             transparent: true,
         });
+        // The holdout taken off wherever `tCover` drew something (the 3D drawn over the mattes).
+        this.cutMat = new THREE.ShaderMaterial({
+            uniforms: { tCover: { value: null } },
+            vertexShader: QUAD_VERT,
+            fragmentShader: /* glsl */`
+                uniform sampler2D tCover;
+                varying vec2 vUv;
+                void main() {
+                    vec4 c = texture2D(tCover, vUv);
+                    gl_FragColor = vec4(vec3(clamp(max(max(c.r, c.g), max(c.b, c.a)), 0.0, 1.0)), 1.0);
+                }`,
+            depthTest: false,
+            depthWrite: false,
+            blending: THREE.CustomBlending,
+            blendEquation: THREE.AddEquation,
+            blendSrc: THREE.ZeroFactor,
+            blendDst: THREE.OneMinusSrcColorFactor,
+        });
         this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.maxMat);
         this.quad.frustumCulled = false;
         this.scene.add(this.quad);
@@ -380,11 +398,23 @@ export class HoldoutPass {
         this.renderer.render(this.scene, this.cam);
     }
 
+    /** Take the holdout off wherever `coverTexture` (a frame-sized draw over clear black) has anything. */
+    cut(coverTexture) {
+        const r = this.renderer;
+        const prev = r.getRenderTarget();
+        r.setRenderTarget(this.holdRT);
+        this.quad.material = this.cutMat;
+        this.cutMat.uniforms.tCover.value = coverTexture;
+        r.render(this.scene, this.cam);
+        r.setRenderTarget(prev);
+    }
+
     dispose() {
         this.holdRT.dispose();
         this.baseRT.dispose();
         this.maxMat.dispose();
         this.overMat.dispose();
+        this.cutMat.dispose();
         this.quad.geometry.dispose();
     }
 }

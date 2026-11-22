@@ -33,9 +33,12 @@ import { gradeUniforms, GRADE_PICTURE_DECL } from '../pictureGrade';
  * Camera layers. 1 is the models' reflection capture. SCAN_FRONT and
  * SCAN_BEHIND mark, as well, the scan's own parts on FRONT and BEHIND, so
  * they can be drawn before the shapes that stand in for it (Engine.renderLayer).
+ * OVER_MATTE marks, on top of FRONT, what is drawn over the take's mattes
+ * rather than hidden by them, and UNDER_MATTE what is hidden wherever any
+ * of them is, the rest of the frame left as it is (Engine.compose).
  */
 export const LAYER = {
-    FRONT: 0, BEHIND: 2, OVERLAY: 3, WIN_CUT: 4, WIN_FX: 5, WIN_SCREEN: 6, SCAN_FRONT: 7, SCAN_BEHIND: 8,
+    FRONT: 0, BEHIND: 2, OVERLAY: 3, WIN_CUT: 4, WIN_FX: 5, WIN_SCREEN: 6, SCAN_FRONT: 7, SCAN_BEHIND: 8, OVER_MATTE: 9, UNDER_MATTE: 10,
 };
 
 /** A window's transform at rest: exactly as its corners were drawn. */

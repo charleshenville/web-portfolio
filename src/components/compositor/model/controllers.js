@@ -84,9 +84,10 @@ export const CONTROLLER_TYPES = {
                 key: 'sync', label: 'Clock', type: 'select', def: 'hz',
                 options: [['hz', 'Free (Hz)'], ['bpm', 'Tempo']],
             },
-            num('rate', 'Rate (Hz)', 0.01, 20, 0.01, 0.5, { when: (p) => p.sync !== 'bpm' }),
+            num('rate', 'Rate (Hz)', 0.01, 60, 0.01, 0.5, { when: (p) => p.sync !== 'bpm' }),
             num('bpm', 'BPM', 30, 240, 0.001, null, { tempo: true, when: (p) => p.sync === 'bpm' }),
-            num('beats', 'Beats / cycle', 0.25, 32, 0.25, 1, { when: (p) => p.sync === 'bpm' }),
+            // Down to 1/16: sixteen cycles a beat.
+            num('beats', 'Beats / cycle', 0.0625, 32, 0.0625, 1, { when: (p) => p.sync === 'bpm' }),
             num('phase', 'Phase', 0, 1, 0.01, 0),
             num('duty', 'Duty', 0.01, 0.99, 0.01, 0.5, { when: (p) => p.shape === 'square' }),
             // The wave runs in the first `width` of each cycle, then rests at
@@ -238,8 +239,13 @@ const hash = (n) => {
     return (x >>> 0) / 4294967296;
 };
 
+/** An LFO's cycles a second. */
+export function lfoHz(p, tempo) {
+    return p.sync === 'bpm' ? (bpmOr(p.bpm, tempo) / 60) / Math.max(0.0625, p.beats || 1) : Math.max(0, p.rate || 0);
+}
+
 function lfoAt(p, t, tempo) {
-    const hz = p.sync === 'bpm' ? (bpmOr(p.bpm, tempo) / 60) / Math.max(0.0625, p.beats) : p.rate;
+    const hz = lfoHz(p, tempo);
     const x = t * hz + (p.phase || 0);
     let f = x - Math.floor(x);
     if (p.shape === 'sine' || p.shape === 'saw' || p.shape === 'triangle' || !p.shape) {
@@ -442,11 +448,44 @@ export function kickTimes(ctrl, music) {
     return n > 1 ? hits.filter((_, i) => i % n === 0) : hits;
 }
 
-/** A level trace of an audio controller (or an LFO, or an Expression) across [t0, t1], for its lane. */
-export function controllerTrace(ctrl, t0, t1, samples, ctx, lookup = null) {
-    const out = new Float32Array(samples);
+/** The fastest LFO a controller is (or an Expression reads, however deep), in Hz; 0 for none. */
+export function traceHz(ctrl, lookup, tempo, seen = new Set()) {
+    if (!ctrl || seen.has(ctrl.id)) return 0;
+    seen.add(ctrl.id);
+    if (ctrl.type === 'lfo') return lfoHz(ctrl.params || {}, tempo);
+    if (ctrl.type !== 'expr' || !lookup) return 0;
+    return Math.max(0, ...(ctrl.inputs || []).map((inp) => (inp?.controller ? traceHz(lookup(inp.controller), lookup, tempo, seen) : 0)));
+}
+
+/**
+ * A controller's signal across [t0, t1] in `buckets` slices, as the lowest
+ * and highest it reaches in each (and at what times, in order), so a wave
+ * faster than the slices are wide shows as the band it fills instead of
+ * aliasing into a slow false one. Each slice is looked at `sub` times.
+ * Returns [t, v, t, v, …]: one point a slice where the signal is flat
+ * across it, two (in time order) where it is not.
+ */
+export function controllerEnvelope(ctrl, t0, t1, buckets, sub, ctx, lookup = null) {
+    const out = [];
     const span = Math.max(1e-6, t1 - t0);
-    for (let i = 0; i < samples; i++) out[i] = controllerValue(ctrl, t0 + (span * i) / Math.max(1, samples - 1), ctx, lookup);
+    const m = Math.max(1, Math.round(sub));
+    for (let i = 0; i < buckets; i++) {
+        const a = t0 + (span * i) / buckets;
+        const w = span / buckets;
+        let lo = Infinity;
+        let hi = -Infinity;
+        let tLo = a;
+        let tHi = a;
+        for (let j = 0; j <= m; j++) {
+            const t = a + (w * j) / m;
+            const v = controllerValue(ctrl, t, ctx, lookup);
+            if (v < lo) { lo = v; tLo = t; }
+            if (v > hi) { hi = v; tHi = t; }
+        }
+        if (hi - lo < 1e-3) out.push(a, lo);
+        else if (tLo <= tHi) out.push(tLo, lo, tHi, hi);
+        else out.push(tHi, hi, tLo, lo);
+    }
     return out;
 }
 

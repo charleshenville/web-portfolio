@@ -33,7 +33,6 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 sys.path.insert(0, str(Path(__file__).parent))
-from align import quat_xyzw_to_matrix  # noqa: E402
 
 # COLMAP (OpenCV) camera axes -> renderer (OpenGL) camera axes.
 CV_TO_GL = np.diag([1.0, -1.0, -1.0])
@@ -50,6 +49,11 @@ def build_track(work_dir: Path, fps: float) -> dict:
     Returns:
         A dict with intrinsics, per-frame poses and solve coverage
     """
+    # Imported here, not at the top: align pulls in pycolmap, whose bundled
+    # libomp aborts any process that also loads torch's (depth_take.py
+    # imports this module for write_reverse).
+    from align import quat_xyzw_to_matrix
+
     sfm = json.loads((work_dir / "sfm.json").read_text())
     ali = json.loads((work_dir / "alignment.json").read_text())
 

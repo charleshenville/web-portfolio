@@ -32,7 +32,13 @@ yarn-error.log*
 # source videos are tens of MB each; regenerate them with
 #   backend/vidtrack/pipeline.py --name <take> --only export
 /public/mv/**/*.mp4
+# A depth take's depth pack, likewise: regenerate it with
+#   backend/vidtrack/depth_take.py --name <take> --only export
+# (a pack can pass GitHub's 100 MB file limit)
+/public/mv/**/depth.bin
 /backend/vidtrack/__pycache__
+# Video Depth Anything's code, for depth.py: kept locally, not in the repo
+/backend/vidtrack/vda/
 
 # SAM 2 weights for the roto stage (fetched by roto_server.py / pipeline.py)
 /backend/vidtrack/checkpoints

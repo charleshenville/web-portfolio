@@ -22,6 +22,7 @@ import { isSeries, isPointsMode } from '../model/schema';
 import { splineAt } from '../model/spline';
 import { solveLoose, isSplineObject } from '../model/globals';
 import { spinAt } from '../model/spin';
+import GlyphAtlas from './glyphAtlas';
 
 const D2R = Math.PI / 180;
 
@@ -254,6 +255,17 @@ export const SHAPES = {
     sphere: () => new THREE.SphereGeometry(1, 16, 12),
 };
 export const FLAT_SHAPES = new Set(['square', 'disc']);
+// Characters: flat squares facing the camera, each showing a glyph of a
+// character set (glyphAtlas.js).
+const GLYPHS = 'glyphs';
+const isFlat = (shape) => shape === GLYPHS || FLAT_SHAPES.has(shape);
+const geometryOf = (shape) => (shape === GLYPHS ? SHAPES.square() : (SHAPES[shape] || SHAPES.tetra)());
+
+// Each glyph's cell of the atlas, from its uv and the instance's glyph index.
+const GLYPH_UV = /* glsl */`
+    float gCell = instanceGlyph;
+    vec2 gAt = vec2(mod(gCell, glyphCols), floor(gCell / glyphCols));
+    vec2 gUv = vec2((gAt.x + uv.x) / glyphCols, 1.0 - (gAt.y + 1.0 - uv.y) / glyphCols);`;
 
 // A shape's own edges, as segment end points: where its faces meet at an
 // angle, so the diagonals splitting a cube's faces aren't among them.
@@ -287,6 +299,9 @@ export class Dots {
         this.wire = null;
         // The least radius a dot casts its shadow at, in the scene (see shadowDepth).
         this.shadowMin = { value: 0 };
+        // Characters: the atlas the glyphs are read from, and its grid's width in cells.
+        this.glyphMap = { value: null };
+        this.glyphCols = { value: 1 };
     }
 
     /**
@@ -296,13 +311,24 @@ export class Dots {
      * pales. Flat dots face the camera, so the sun would see them edge on
      * and they would cast slivers; in the shadow they face the sun instead.
      */
-    shadowDepth(flat) {
+    shadowDepth(flat, glyph = false) {
+        const defines = flat ? { FLAT: '' } : {};
+        if (glyph) defines.GLYPH = '';
         return new THREE.ShaderMaterial({
-            uniforms: { uMinR: this.shadowMin },
-            defines: flat ? { FLAT: '' } : {},
+            uniforms: { uMinR: this.shadowMin, glyphMap: this.glyphMap, glyphCols: this.glyphCols },
+            defines,
             vertexShader: /* glsl */`
 uniform float uMinR;
+#ifdef GLYPH
+attribute float instanceGlyph;
+uniform float glyphCols;
+varying vec2 vGlyphUv;
+#endif
 void main() {
+#ifdef GLYPH
+${GLYPH_UV}
+    vGlyphUv = gUv;
+#endif
 #ifdef USE_INSTANCING
     mat4 m = modelMatrix * instanceMatrix;
 #else
@@ -322,7 +348,17 @@ void main() {
 }`,
             fragmentShader: /* glsl */`
 #include <packing>
-void main() { gl_FragColor = packDepthToRGBA(gl_FragCoord.z); }`,
+#ifdef GLYPH
+uniform sampler2D glyphMap;
+varying vec2 vGlyphUv;
+#endif
+void main() {
+#ifdef GLYPH
+    // The glyph's own shape casts, not its square.
+    if (texture2D(glyphMap, vGlyphUv).a < 0.5) discard;
+#endif
+    gl_FragColor = packDepthToRGBA(gl_FragCoord.z);
+}`,
             side: THREE.DoubleSide,
         });
     }
@@ -340,18 +376,26 @@ void main() { gl_FragColor = packDepthToRGBA(gl_FragCoord.z); }`,
         return line;
     }
 
-    material(lit, flat) {
+    material(lit, flat, glyph = false) {
         const opts = { color: 0xffffff, transparent: true, side: flat ? THREE.DoubleSide : THREE.FrontSide };
-        const m = lit ? new THREE.MeshLambertMaterial({ ...opts, flatShading: true }) : new THREE.MeshBasicMaterial(opts);
+        // Characters read their glyph's cell of the atlas (its colour white, so the dot's colour shows).
+        if (glyph) Object.assign(opts, { map: this.glyphMap.value, alphaTest: 0.02 });
+        const m = lit ? new THREE.MeshLambertMaterial({ ...opts, flatShading: !glyph }) : new THREE.MeshBasicMaterial(opts);
         m.onBeforeCompile = (shader) => {
             shader.vertexShader = shader.vertexShader
                 .replace('#include <common>', '#include <common>\nattribute float instanceAlpha;\nvarying float vInstAlpha;')
                 .replace('#include <begin_vertex>', '#include <begin_vertex>\nvInstAlpha = instanceAlpha;');
+            if (glyph) {
+                shader.uniforms.glyphCols = this.glyphCols;
+                shader.vertexShader = shader.vertexShader
+                    .replace('#include <common>', '#include <common>\nattribute float instanceGlyph;\nuniform float glyphCols;')
+                    .replace('#include <uv_vertex>', `#include <uv_vertex>\n${GLYPH_UV}\n    vMapUv = gUv;`);
+            }
             shader.fragmentShader = shader.fragmentShader
                 .replace('#include <common>', '#include <common>\nvarying float vInstAlpha;')
                 .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.a *= vInstAlpha;\nif (diffuseColor.a <= 0.002) discard;');
         };
-        m.customProgramCacheKey = () => `curve-dots-${lit ? 'lit' : 'flat'}`;
+        m.customProgramCacheKey = () => `curve-dots-${lit ? 'lit' : 'flat'}${glyph ? '-glyph' : ''}`;
         return m;
     }
 
@@ -362,14 +406,17 @@ void main() { gl_FragColor = packDepthToRGBA(gl_FragCoord.z); }`,
         this.dispose(true);
         this.key = key;
         this.capacity = cap;
-        const geo = (SHAPES[shape] || SHAPES.tetra)();
-        this.mesh = new THREE.InstancedMesh(geo, this.material(lit, FLAT_SHAPES.has(shape)), cap);
+        const glyph = shape === GLYPHS;
+        const geo = geometryOf(shape);
+        this.mesh = new THREE.InstancedMesh(geo, this.material(lit, isFlat(shape), glyph), cap);
         this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
         this.mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3).setUsage(THREE.DynamicDrawUsage);
         this.alpha = new THREE.InstancedBufferAttribute(new Float32Array(cap), 1).setUsage(THREE.DynamicDrawUsage);
         geo.setAttribute('instanceAlpha', this.alpha);
+        this.glyph = glyph ? new THREE.InstancedBufferAttribute(new Float32Array(cap), 1).setUsage(THREE.DynamicDrawUsage) : null;
+        if (glyph) geo.setAttribute('instanceGlyph', this.glyph);
         this.mesh.frustumCulled = false;
-        this.mesh.customDepthMaterial = this.shadowDepth(FLAT_SHAPES.has(shape));
+        this.mesh.customDepthMaterial = this.shadowDepth(isFlat(shape), glyph);
         this.mesh.count = 0;
         this.object.add(this.mesh);
     }
@@ -377,19 +424,28 @@ void main() { gl_FragColor = packDepthToRGBA(gl_FragCoord.z); }`,
     /**
      * Place `n` dots: positions xyz (n*3), sizes, rgba (n*4), optional
      * per-dot spin (radians, n), facing `face` (a quaternion, for flat shapes).
+     * Characters (shape 'glyphs') also take `atlas` (a GlyphAtlas) and
+     * `glyphs`, each dot's cell of it (n).
      */
     write(n, xyz, size, rgba, opts) {
-        if (opts.wire) { this.writeWire(n, xyz, size, rgba, opts); return; }
+        if (opts.wire && opts.shape !== GLYPHS) { this.writeWire(n, xyz, size, rgba, opts); return; }
         if (this.wire) this.wire.visible = false;
         const { shape, lit, face, spin, opacity } = opts;
         this.spinAxis = opts.spinAxis || 'random';
         this.seed = opts.seed || 0;
+        if (shape === GLYPHS) {
+            this.glyphMap.value = opts.atlas?.texture || null;
+            this.glyphCols.value = opts.atlas?.cols || 1;
+        }
         this.ensure(shape, lit, n);
         const mesh = this.mesh;
+        if (this.glyph && mesh.material.map !== this.glyphMap.value) mesh.material.map = this.glyphMap.value;
         mesh.castShadow = !!opts.castShadow;
-        const flat = FLAT_SHAPES.has(shape);
+        const flat = isFlat(shape);
         const col = mesh.instanceColor.array;
         const al = this.alpha.array;
+        const gl = this.glyph ? this.glyph.array : null;
+        const glyphs = opts.glyphs || null;
         let j = 0;
         for (let i = 0; i < n; i++) {
             const s = size[i];
@@ -403,12 +459,14 @@ void main() { gl_FragColor = packDepthToRGBA(gl_FragCoord.z); }`,
             col[j * 3 + 1] = rgba[i * 4 + 1];
             col[j * 3 + 2] = rgba[i * 4 + 2];
             al[j] = rgba[i * 4 + 3];
+            if (gl) gl[j] = glyphs ? glyphs[i] : 0;
             j++;
         }
         mesh.count = j;
         mesh.instanceMatrix.needsUpdate = true;
         mesh.instanceColor.needsUpdate = true;
         this.alpha.needsUpdate = true;
+        if (this.glyph) this.glyph.needsUpdate = true;
         mesh.material.opacity = Math.max(0, Math.min(1, opacity));
         mesh.visible = j > 0;
     }
@@ -946,11 +1004,19 @@ export default class CurveAdapter {
         const total = C * N;
         if (!this.dotBuf || this.dotBuf.cap < total) {
             this.dotBuf = {
-                cap: total, xyz: new Float32Array(total * 3), size: new Float32Array(total), rgba: new Float32Array(total * 4), spin: new Float32Array(total),
+                cap: total, xyz: new Float32Array(total * 3), size: new Float32Array(total), rgba: new Float32Array(total * 4), spin: new Float32Array(total), glyph: new Float32Array(total),
             };
         }
         const B = this.dotBuf;
         const time = f.time || 0;
+        // Characters: each point a glyph of the set, picked evenly at random
+        // (each as likely, seeded by the point) or in turn along the curve,
+        // and changed to another `glyphRate` times a second if asked.
+        const glyphs = p.pointShape === 'glyphs';
+        if (glyphs) (this.atlas || (this.atlas = new GlyphAtlas())).update(p);
+        const G = glyphs ? this.atlas.glyphs.length : 1;
+        const inOrder = p.glyphOrder === 'order';
+        const glyphRate = Math.max(0, p.glyphRate || 0);
         const bass = f.live && f.freq ? bassLevel(f.freq) : 0;
         const jitter = (p.jitter || 0) * (1 + 4 * (p.reactivity || 0) * bass);
         const flow = p.flowSpeed || 0;
@@ -982,6 +1048,13 @@ export default class CurveAdapter {
                 B.size[j] = Math.max(0, (p.dotSize ?? 0.04) * (ws + (we - ws) * u));
                 this.grow(B.xyz, o, B.size[j]);
                 B.spin[j] = spinRate * time + hash3(i, k, 3) * Math.PI * 2;
+                if (glyphs) {
+                    // Each point changes at its own moments, so they don't all flip at once.
+                    const step = glyphRate ? Math.floor(glyphRate * time + hash3(i, k, 6)) : 0;
+                    B.glyph[j] = inOrder
+                        ? (i + k * N + step) % G
+                        : Math.min(G - 1, Math.floor(hash3(i + step * 7919, k, 5 + (p.glyphSeed || 0)) * G));
+                }
                 this.shade(p, u, solid, B.rgba, j * 4);
                 j++;
             }
@@ -993,6 +1066,8 @@ export default class CurveAdapter {
             this.emitCount = j;
         }
         this.dots.write(j, B.xyz, B.size, B.rgba, {
+            glyphs: glyphs ? B.glyph : null,
+            atlas: glyphs ? this.atlas : null,
             shape: p.pointShape || 'tetra',
             lit: !!p.lit,
             face: this.facing(f),
@@ -1088,6 +1163,7 @@ export default class CurveAdapter {
     dispose() {
         this.ribbon.dispose();
         this.dots.dispose();
+        this.atlas?.dispose();
         this.knots.dispose();
         this.head.dispose();
         this.spinNode.removeFromParent();

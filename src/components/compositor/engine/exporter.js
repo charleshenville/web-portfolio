@@ -234,11 +234,16 @@ export async function exportProject({
                 const scene = project.scenes.find((s) => s.take === base.media.src.take);
                 const rig = engine.rig(scene?.id);
                 const takeObj = project.objects.find((o) => o.sceneId === scene?.id && o.type === 'take');
-                if (rig?.track && !rig.track.unsolved && takeObj?.params.mattesOn !== false) {
+                // Objects hidden behind the mattes want them all, holdouts or not.
+                const hiding = project.objects.some((o) => o.sceneId === scene?.id && o.params?.matteHold === 'hidden');
+                const holding = takeObj?.params.mattesOn !== false;
+                if (rig?.track && !rig.track.unsolved && (holding || hiding)) {
                     const st = clipSourceTime(base.clip, base.media, t);
-                    const hold = takeObj.extra?.matteHoldout || {};
-                    const ids = mattesFor(scene.take).map((m) => m.id).filter((id) => hold[id] !== false);
-                    project.objects.forEach((o) => { if (o.sceneId === scene.id && o.type === 'window' && o.params.matte) ids.push(o.params.matte); });
+                    const hold = takeObj?.extra?.matteHoldout || {};
+                    const all = mattesFor(scene.take).map((m) => m.id);
+                    const ids = holding ? all.filter((id) => hold[id] !== false) : [];
+                    if (holding) project.objects.forEach((o) => { if (o.sceneId === scene.id && o.type === 'window' && o.params.matte) ids.push(o.params.matte); });
+                    if (hiding) ids.push(...all);
                     if (ids.length && st) {
                         engine.mattes.set(scene.take, mattesFor(scene.take));
                         const idx = Math.max(0, Math.min(rig.track.frame_count - 1, Math.floor(st.time * rig.track.fps + 1e-3)));
@@ -246,6 +251,14 @@ export async function exportProject({
                         await engine.mattes.exact(Array.from(new Set(ids)), idx, st.dir < 0);
                     }
                 }
+            }
+            // A depth take's depth on its exact frame.
+            if (base?.media.kind === 'take') {
+                const scene = project.scenes.find((s) => s.take === base.media.src.take);
+                const rig = engine.rig(scene?.id);
+                const st = clipSourceTime(base.clip, base.media, t);
+                // eslint-disable-next-line no-await-in-loop
+                if (rig?.isDepth && st) await rig.ready(st.time);
             }
             // eslint-disable-next-line no-await-in-loop
             await Promise.all(adapters.map((a) => a.exportFrame(t)));

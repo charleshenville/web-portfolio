@@ -319,6 +319,121 @@ preview as in an export. Holdouts are on per matte by default and listed
 under Roto in the Scene panel; a window's panel has *Hold to a matte*, inside
 or outside.
 
+## Depth takes (no scan)
+
+Sometimes a scan is not feasible: the subject moves, it is gone by the time
+you could scan it, or it is a person. `depth_take.py` makes a take from the
+video alone, with depth for every frame in place of a scan:
+
+```
+../venv/bin/python depth_take.py --video ~/Downloads/thing.MOV [--focal 1536]
+../venv/bin/python depth_take.py --name thing --only export,track,publish --focal 1500
+```
+
+| Stage | What it does |
+| --- | --- |
+| `frames` | ffmpeg splits the video into JPEGs, as for a scan take |
+| `depth` | Video Depth Anything over every frame -> `work/<take>/depth/raw.npy` |
+| `export` | the footage and its reverse (as a scan take's) and the depth pack |
+| `track` | the camera, solved from the footage and the depth (`depth_track.py`) -> `track.json`; `--still` keeps it at the origin |
+| `verify` | `work/<take>/depth/preview.mp4` (footage beside colour-mapped depth), one frame as `points_<n>.ply`, and six frames' points where the track puts them as `points_world.ply` (one scene if the solve holds) |
+| `publish` | into `public/mv/<take>/`, listed in the manifest with `"kind": "depth"` |
+
+**Why this model.** Per-frame monocular depth (Depth Anything V2, MiDaS)
+flickers: every frame guesses its own scale, and a still wall breathes.
+[Video Depth Anything](https://github.com/DepthAnything/Video-Depth-Anything)
+adds temporal attention to Depth Anything V2's decoder, so the model looks at
+32 frames at once. It runs over the take in overlapping windows, and every
+window also sees the take's first frame and some of the previous window's
+frames, so depth agrees across the whole take, not just within a window. The
+repo pins torch 2.1, xFormers and decord, so `vda/` holds a slim copy that
+runs here (MPS, fp16) and matches upstream's output to 2e-6. See
+`vda/README.md`. The default is the **metric Small** model
+(Apache-2.0, like the code): depth in metres, which is what turning pixels
+into points needs. `--relative` gives the relative model's disparity, which
+is finer but has no scale. `--encoder vitb|vitl` have 4x and 13x the
+parameters and score better in upstream's benchmarks; they are slower
+(not measured here), and their weights are CC-BY-NC-4.0.
+
+**How good it is.** Checked on Kickass, whose scan and solve give true depth
+for every pixel: the metric depth is within 2.5% of the true scale over the
+take, and the shape is within 2% after scale wherever the scan covers the
+frame. The scale wanders slowly, +/-4% over a few hundred frames, but
+smoothly (0.4% a frame). Fitting each window's scale to the frames it shares
+with the last (as the relative model's scale and shift are fitted) was tried:
+it halves the typical wander, but pulls the scale off where the view has
+moved far from the first frame and puts a visible step at each seam, so
+upstream's no-fit stands. The output is depth along the optical axis, not
+range (the error does not grow towards the frame's edges). The Small model
+runs at 3.7 frames a second on an M1 Pro.
+
+**The camera.** It moves as the real one did, and the points stay where they
+are in the world. `depth_track.py` is RGB-D visual odometry: corners are
+tracked through the footage with optical flow (forward-backward checked),
+each placed in the world by the depth where it is first seen, and every
+frame is solved by PnP against them and held to its own depth as well
+(reprojection alone barely pins how far the camera moves along its view
+when the scene is tens of metres off). New corners come as old ones are
+lost, and a bundle adjustment over the take then moves every pose and point
+together against every observation, image position and depth both, which
+takes out the chain's drift. On Antenna (483 frames, a 12 m walk past a
+satellite dish): all frames solve, reprojection 0.29 px rms, and the
+points the camera has tracked longest sit within 2-2.5% of where each
+frame's depth puts them (6-7% before the adjustment, with a bias). About
+three minutes, most of it the adjustment (`--no-bundle` skips it in the
+CLI). The model's metric scale held to 1-3% over the take, so no
+per-frame scale is applied: correcting it frame by frame did not help, and
+feeding the correction into new points compounded to 1.5x. The world is
+the first frame's camera, levelled (up is the direction most nearly square
+to every camera's right-hand side), with its centre at the origin; the
+track is in the scan takes' format, so the compositor's camera code reads
+it as it is. Relative depth has no scale to solve in and stands still, as
+does `--still`. The model does not know the lens: `--focal` gives it in
+footage pixels, otherwise 0.8x the long side (a phone main camera) is
+assumed and flagged in `depth.json`. The solve uses the lens, so a new
+`--focal` needs `export,track` again. The compositor's focal scale changes
+the camera and the unprojection together; it doesn't re-solve, so a large
+change bends the camera path a little.
+
+**The pack.** `depth.bin` holds every frame at the network's resolution (686x518
+for 4:3, 924x518 for 16:9), and `depth.json` describes it: frame offsets,
+quantisation, intrinsics, per-frame min/median/max and the take's range. Depth
+is 16-bit log depth over the take's own full range, so no value is clipped
+and a step is 0.1% of the distance everywhere. That is about the model's own
+resolution (it computes in fp16) and half the spacing of neighbouring points,
+so it never shows as terracing. A finer step stores fp16's noise: 1e-4 made
+Kickass's pack 1.6x the size. Each frame is coded on its own (JPEG-LS's
+median predictor, zigzag residuals in two byte planes, deflate), so any frame
+decodes alone: `fflate`'s `unzlibSync` (three.js ships it) then one pass,
+about 10 ms for a 924x518 frame in JS, bit-exact with `depth.py`'s decoder.
+Size depends on how much edge the scene has: 89 kB a frame on Kickass (a
+sign and a wall, 49 MB for 551 frames), 310 kB on Rosedale (bare branches
+against the sky, 121 MB for 390). Halving the resolution would cut that to a
+third, but it would lose exactly those branches. Like the footage, the pack
+is gitignored (a pack can pass GitHub's 100 MB file limit); `--only export`
+rebuilds it from `work/<take>/depth/raw.npy`, or `--only frames,depth,export`
+rebuilds it from the video.
+
+**In the compositor.** Add media > Depth take lists them (scan takes are
+under Add media > Take). A depth take's scene has a Take, the Footage, a
+**Depth map** (the depth through a colour map, over the footage: range,
+scale, repeats, a pulse band travelling through the depth, edge light; all
+linkable to controllers) and **Points** (every pixel of the depth grid at its
+depth, coloured from the footage, or by depth; with everything scan points
+have: the spectrum pulse, flow, wisps, emission). Each frame's points are
+unprojected through that frame's solved camera into the world, so the scene
+stays put and the camera moves through it (the camera holds each frame's
+pose, stepping with the footage, so the points always sit on it). The
+Take's lens (focal scale) changes the camera and the unprojection together; "Hide behind the depth" hides placed objects behind the real
+scene, and the sun's shadows land on it, both through the depth as a mesh.
+Depth is decoded in a worker, a few frames ahead of playback, and an export
+waits for each frame's.
+
+Unprojecting, as the compositor does: grid pixel (x, y) of W x H has its
+centre at u = (x + 0.5) / W * width, v = (y + 0.5) / H * height in footage
+pixels, and at depth z lies at ((u - cx) / fx * z, -(v - cy) / fy * z, -z)
+in three.js axes.
+
 ## The SfM path
 
 `sfm.py` and `align.py` implement the COLMAP route and its registration step.
@@ -342,9 +457,12 @@ roto.py          object mattes: SAM 2 driving, masks, matte encoding (--only rot
 roto_server.py   the compositor's Roto mode back end (started by npm start)
 roto/<name>.json a take's roto session: objects, clicks, brush strokes
 pipeline.py      orchestrator
+depth_take.py    orchestrator for a take with no scan: per-frame depth instead
+depth.py         Video Depth Anything over a take -> raw.npy, the depth pack, a preview
+vda/             Video Depth Anything, vendored and trimmed (see vda/README.md)
 sfm.py/align.py  the unused SfM route; see above
 work/<name>/     frames and intermediates, roto masks (gitignored)
-checkpoints/     SAM 2 weights (gitignored, fetched on first use)
+checkpoints/     SAM 2 and Video Depth Anything weights (gitignored, fetched on first use)
 assets/          working copies of the GLBs, clouds and wireframe meshes
 ```
 
