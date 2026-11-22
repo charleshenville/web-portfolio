@@ -36,9 +36,7 @@ yarn-error.log*
 #   backend/vidtrack/depth_take.py --name <take> --only export
 # (a pack can pass GitHub's 100 MB file limit)
 /public/mv/**/depth.bin
-/backend/vidtrack/__pycache__
-# Video Depth Anything's code, for depth.py: kept locally, not in the repo
-/backend/vidtrack/vda/
+__pycache__/
 
 # SAM 2 weights for the roto stage (fetched by roto_server.py / pipeline.py)
 /backend/vidtrack/checkpoints
