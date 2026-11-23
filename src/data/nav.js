@@ -31,6 +31,11 @@ export const VFX_TOOLS = [
         label: 'Quad Trees',
         blurb: 'Images, video, procedural art and 3D scenes subdivided where they vary, as squares, circles or ascii.',
     },
+    {
+        slug: 'manifolds',
+        label: 'Manifolds',
+        blurb: 'Confluences of swept splines in chrome, glass or flat colour, outlined by edge detection.',
+    },
 ];
 
 export const NAV = [

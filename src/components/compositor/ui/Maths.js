@@ -573,7 +573,7 @@ export function TextDynamic({ obj }) {
                         </optgroup>
                         {scope.splineList.length > 0 && (
                             <optgroup label="Spline points">
-                                {/* A Manifold's keypoints are too many to list. */}
+                                {/* A Sound spline's keypoints are too many to list. */}
                                 {scope.splineList.filter((o) => o.type === 'spline').flatMap((o) => (o.params.points || []).map((_, i) => {
                                     const s = splineSymbol(o);
                                     // eslint-disable-next-line react/no-array-index-key

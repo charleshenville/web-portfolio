@@ -49,3 +49,6 @@ __pycache__/
 
 # Quad Trees presets (written by the dev server from the Quad Trees tool)
 /quadtree-presets
+
+# Manifolds presets (written by the dev server from the Manifolds tool)
+/manifolds-presets

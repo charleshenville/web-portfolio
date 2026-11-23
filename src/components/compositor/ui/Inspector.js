@@ -37,7 +37,8 @@ import { ParamRow, NumberBox } from './Params';
 import {
     EquationEditor, SplineEditor, TextDynamic, CurveConvert, UsedVariables, VariableInspector, SplinePointList, PointOf,
 } from './Maths';
-import ManifoldEditor from './Manifold';
+import SoundSplineEditor from './SoundSpline';
+import ManifoldPanel from './ManifoldPanel';
 import { variableLabel } from '../model/globals';
 import { useComp, useTick } from './context';
 import { ICONS } from './Sidebar';
@@ -706,7 +707,8 @@ const CUSTOM = {
     textDynamic: TextDynamic,
     curveConvert: CurveConvert,
     usedVariables: UsedVariables,
-    manifold: ManifoldEditor,
+    soundSpline: SoundSplineEditor,
+    manifoldPanel: ManifoldPanel,
 };
 
 // ---- Objects ---------------------------------------------------------------------

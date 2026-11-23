@@ -636,7 +636,7 @@ export function knotU(sol) {
 }
 
 /**
- * The u span a Manifold coming in with the music draws at timeline `time`:
+ * The u span a Sound spline coming in with the music draws at timeline `time`:
  * up to where the sound is now, from where it was `trail` seconds ago (or
  * the start). `{ lo, hi, started }`, started once the sound has reached its
  * first keypoint; null for a static one, all of which is drawn.
@@ -683,6 +683,8 @@ export default class CurveAdapter {
         // spin turns about the points' centre, which the drag moves with it).
         this.handle = new THREE.Object3D();
         this.gizmoTarget = this.handle;
+        this.moveQ = new THREE.Quaternion();
+        this.moveE = new THREE.Euler();
         this.spinQ = new THREE.Quaternion();
         this.spinC = new THREE.Vector3();
         this.ribbon = new Ribbon();
@@ -691,7 +693,7 @@ export default class CurveAdapter {
         this.group.add(this.dots.object);
         this.knots = new Dots();
         this.group.add(this.knots.object);
-        // A Manifold's marker at where the music is.
+        // A Sound spline's marker at where the music is.
         this.head = new Dots();
         this.group.add(this.head.object);
         this.span = null;
@@ -738,15 +740,22 @@ export default class CurveAdapter {
         this.model.op = p;
         this.object.userData.objectId = obj.id;
         const g = this.group;
-        g.position.set(p.posX || 0, p.posY || 0, p.posZ || 0);
-        g.rotation.set((p.rotX || 0) * D2R, (p.rotY || 0) * D2R, (p.rotZ || 0) * D2R);
-        g.scale.setScalar(p.scale ?? 1);
-        if (this.spinNode.parent && this.handle.parent !== this.spinNode.parent) this.spinNode.parent.add(this.handle);
-        if (!this.handle.userData.dragging) {
-            this.handle.position.copy(g.position);
-            this.handle.rotation.copy(g.rotation);
-            this.handle.scale.copy(g.scale);
+        // Where its Transform puts it (what the gizmo holds), then its Move on
+        // top (what a controller animates): moved along the scene's axes,
+        // turned about its origin in its own axes, scaled.
+        const h = this.handle;
+        if (this.spinNode.parent && h.parent !== this.spinNode.parent) this.spinNode.parent.add(h);
+        if (!h.userData.dragging) {
+            h.position.set(p.posX || 0, p.posY || 0, p.posZ || 0);
+            h.rotation.set((p.rotX || 0) * D2R, (p.rotY || 0) * D2R, (p.rotZ || 0) * D2R);
+            h.scale.setScalar(p.scale ?? 1);
         }
+        const mv = (k, d) => (Number.isFinite(p[k]) ? p[k] : d);
+        g.position.set((p.posX || 0) + mv('xfMoveX', 0), (p.posY || 0) + mv('xfMoveY', 0), (p.posZ || 0) + mv('xfMoveZ', 0));
+        g.rotation.set((p.rotX || 0) * D2R, (p.rotY || 0) * D2R, (p.rotZ || 0) * D2R);
+        const turn = mv('xfTilt', 0) || mv('xfTurn', 0) || mv('xfSpin', 0);
+        if (turn) g.quaternion.multiply(this.moveQ.setFromEuler(this.moveE.set(mv('xfTilt', 0) * D2R, mv('xfTurn', 0) * D2R, mv('xfSpin', 0) * D2R, 'YXZ')));
+        g.scale.setScalar((p.scale ?? 1) * Math.max(1e-3, mv('xfScale', 1)));
         this.bounds.makeEmpty();
         this.emitCount = 0; // what it drew this frame, for Emission (emitPoints)
         this.ribbon.mesh.castShadow = !!p.castShadow;
@@ -764,7 +773,7 @@ export default class CurveAdapter {
             const q = f.frame ? spinAt(obj, f.time, f.frame.project, f.frame.analysis) : null;
             this.applySpin(q, q && !isSplineObject(obj) ? this.curveMiddle(p, fn) : null);
         }
-        this.span = obj.type === 'manifold' ? musicSpan(p, this.splineState?.sol, f.time) : null;
+        this.span = obj.type === 'soundSpline' ? musicSpan(p, this.splineState?.sol, f.time) : null;
         this.object.updateMatrixWorld(true);
         if (isPointsMode(p)) {
             this.ribbon.mesh.visible = false;
@@ -1086,9 +1095,9 @@ export default class CurveAdapter {
         if (!st || !p.showKnots || !st.points.length) { this.knots.hide(); return; }
         // Points that are objects of their own (the spline's children) draw their own markers.
         let idx = st.points.map((pt, i) => i).filter((i) => !this.knotOwners?.has(i));
-        // A Manifold's keypoints: once the music (or the drawn u) has reached them.
+        // A Sound spline's keypoints: once the music (or the drawn u) has reached them.
         const grow = new Map();
-        if (obj.type === 'manifold' && (this.span || p.pointsByU)) {
+        if (obj.type === 'soundSpline' && (this.span || p.pointsByU)) {
             const span = drawnSpan(p, f.time);
             const cut = span && withinMusic(span[0], span[1], this.span);
             const us = knotU(st.sol);
@@ -1134,7 +1143,7 @@ export default class CurveAdapter {
         });
     }
 
-    /** A Manifold coming in with the music: a marker where the sound is now. */
+    /** A Sound spline coming in with the music: a marker where the sound is now. */
     drawHead(obj, p, f) {
         const ms = this.span;
         const sol = this.splineState?.sol;

@@ -206,17 +206,16 @@ function projectsRoute(req, res) {
     });
 }
 
-// ---- Quad Trees presets -------------------------------------------------------
+// ---- Tool presets ---------------------------------------------------------------
 //
-// Looks saved from the Quad Trees tool, into quadtree-presets/ (gitignored,
-// like compositor-projects/). The compositor's Quad Tree effect and windows
-// load them from here too. Only settings are saved, never a seed's file.
+// Looks saved from the Quad Trees and Manifolds tools, each into its own
+// folder at the repo root (gitignored, like compositor-projects/). The
+// compositor's Quad Tree effect and windows load quad tree presets from here
+// too. Only settings are saved, never a seed's or backdrop's file.
 
-const PRESETS = path.join(__dirname, '..', 'quadtree-presets');
-const PRESETS_ROUTE = '/__quadtree/presets';
-const PRESET_MAX = 256 * 1024;
+const PRESET_MAX = 2 * 1024 * 1024;
 
-function presetsRoute(req, res) {
+const presetsRoute = (PRESETS, format) => (req, res) => {
     if (!isLocal(req)) { res.status(403).end(); return; }
     res.set('Cache-Control', 'no-store');
     const name = slug(decodeURIComponent((req.path || '/').slice(1)));
@@ -255,14 +254,14 @@ function presetsRoute(req, res) {
         const text = Buffer.concat(chunks).toString('utf8');
         let data;
         try { data = JSON.parse(text); } catch (e) { res.status(400).json({ error: 'not JSON' }); return; }
-        if (!data || data.format !== 'quadtree-preset') { res.status(400).json({ error: 'not a quad tree preset' }); return; }
+        if (!data || data.format !== format) { res.status(400).json({ error: `not a ${format}` }); return; }
         fs.mkdirSync(PRESETS, { recursive: true });
         const tmp = `${file}.tmp`;
         fs.writeFileSync(tmp, text.endsWith('\n') ? text : `${text}\n`);
         fs.renameSync(tmp, file);
         res.json({ ok: true, name, path: path.relative(path.join(__dirname, '..'), file) });
     });
-}
+};
 
 // ---- Scan colour corrections ----------------------------------------------------
 //
@@ -340,7 +339,8 @@ module.exports = function compositorDevServer(app) {
     app.use(MESH_EDITS_ROUTE, meshEditsRoute);
     app.use(ROTO_ROUTE, rotoProxy);
     app.use(PROJECTS_ROUTE, projectsRoute);
-    app.use(PRESETS_ROUTE, presetsRoute);
+    app.use('/__quadtree/presets', presetsRoute(path.join(__dirname, '..', 'quadtree-presets'), 'quadtree-preset'));
+    app.use('/__manifolds/presets', presetsRoute(path.join(__dirname, '..', 'manifolds-presets'), 'manifolds-preset'));
 
     app.get(ROUTE, (req, res) => {
         if (!isLocal(req)) { res.status(403).end(); return; }

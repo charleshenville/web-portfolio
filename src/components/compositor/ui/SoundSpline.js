@@ -1,4 +1,4 @@
-// A Manifold's sound panel: which sound it reads (the project's music, or a
+// A Sound spline's sound panel: which sound it reads (the project's music, or a
 // file in the project's media), and its keypoints worked out from it, as
 // you ask or whenever its settings change. The keypoints are kept in the
 // project (params.points, with params.gen saying what they came from), so
@@ -34,7 +34,7 @@ function offsetOf(project, mediaId) {
     return c ? Math.round((c.start - (c.in || 0) / (c.rate || 1)) * 1000) / 1000 : 0;
 }
 
-export default function ManifoldEditor({ obj }) {
+export default function SoundSplineEditor({ obj }) {
     const comp = useComp();
     const p = obj.params;
     const fileRef = useRef(null);

@@ -87,8 +87,8 @@ export function variableValue(v, frame) {
 /** The symbol of a Spline object, as its params have it. */
 export const splineSymbol = (o) => o.params?.symbol || 'P';
 
-/** Whether `o` is drawn through defining points and named by a symbol: a Spline, or a Manifold (whose points come from a sound). */
-export const isSplineObject = (o) => o?.type === 'spline' || o?.type === 'manifold';
+/** Whether `o` is drawn through defining points and named by a symbol: a Spline, or a Sound spline (whose points come from a sound). */
+export const isSplineObject = (o) => o?.type === 'spline' || o?.type === 'soundSpline';
 
 // ---- Scope: which names exist -------------------------------------------------------------
 

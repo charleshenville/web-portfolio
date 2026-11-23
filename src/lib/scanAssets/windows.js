@@ -39,6 +39,10 @@ import { gradeUniforms, GRADE_PICTURE_DECL } from '../pictureGrade';
  */
 export const LAYER = {
     FRONT: 0, BEHIND: 2, OVERLAY: 3, WIN_CUT: 4, WIN_FX: 5, WIN_SCREEN: 6, SCAN_FRONT: 7, SCAN_BEHIND: 8, OVER_MATTE: 9, UNDER_MATTE: 10,
+    // Placed objects drawn at the footage's depth (Layer: At depth): what of the real scene is in front hides them.
+    AT_DEPTH: 11,
+    // What is laid over the frame (2D text, pictures, visualizers), drawn after the objects at depth so it stays on top of them.
+    FLAT_LAST: 12,
 };
 
 /** A window's transform at rest: exactly as its corners were drawn. */

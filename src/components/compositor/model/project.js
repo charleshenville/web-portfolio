@@ -23,7 +23,8 @@ import { stockControllers, makeController, CONTROLLER_TYPES, defaultsFor } from 
 import { DEFAULT_TEMPO, projectTempo } from './tempo';
 
 export const PROJECT_FORMAT = 'compositor-project';
-export const PROJECT_VERSION = 1;
+// v2: the sound-driven spline 'manifold' became 'soundSpline' (a Manifold is the Manifolds tool's object now).
+export const PROJECT_VERSION = 2;
 
 let counter = 0;
 export const newId = (prefix = 'o') => `${prefix}_${Date.now().toString(36)}${(counter++).toString(36)}${Math.random().toString(36).slice(2, 5)}`;
@@ -306,12 +307,21 @@ export function migrateTempo(data) {
     return { ...data, tempo: DEFAULT_TEMPO, objects, controllers };
 }
 
+/** Before v2, a 'manifold' was the spline through a sound's keypoints: it is a Sound spline now. */
+export function migrateSoundSplines(data) {
+    if ((data.version || 1) >= 2) return data;
+    return {
+        ...data,
+        objects: (data.objects || []).map((o) => (o?.type === 'manifold' ? { ...o, type: 'soundSpline' } : o)),
+    };
+}
+
 /** A project read back from a file, with anything missing filled in. Throws on a file that is not one. */
 export function parseProject(text) {
     const raw = typeof text === 'string' ? JSON.parse(text) : text;
     if (!raw || raw.format !== PROJECT_FORMAT) throw new Error('not a compositor project');
     if (raw.version > PROJECT_VERSION) throw new Error(`made by a newer version (v${raw.version})`);
-    const data = migrateTempo(raw);
+    const data = migrateSoundSplines(migrateTempo(raw));
     const base = createProject(data.name || 'Untitled');
     const objects = migrateOverlays((data.objects || []).filter((o) => o && OBJECT_TYPES[o.type])).map(migrateSun).map(migrateWindowSize).map((o) => ({
         ...o,

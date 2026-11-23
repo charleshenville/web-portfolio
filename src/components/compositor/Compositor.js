@@ -145,6 +145,7 @@ export default function Compositor() {
     const [meshEditsSaved, setMeshEditsSaved] = useState(null);
     const [cornerOn, setCornerOn] = useState(null); // object id with corner editing on
     const [cornerHandle, setCornerHandle] = useState(4);
+    const [manifoldStrand, setManifoldStrand] = useState(null); // the strand of the selected Manifold whose points are edited ('g3', 'h0')
     const [uploads, setUploads] = useState([]);
     const [recordingId, setRecordingId] = useState(null);
     const [gizmoMode, setGizmoMode] = useState('translate');
@@ -303,9 +304,21 @@ export default function Compositor() {
         });
         const offChange = engine.on('change', () => setTick((n) => n + 1));
         const offPickCorner = engine.on('cornerPick', (i) => setCornerHandle(i));
+        // A click on a Manifold whose points are being edited picks a strand.
+        const offStrand = engine.on('strandPick', (id, strand) => { setManifoldStrand(strand); setCornerHandle(ALL_POINTS); });
         const offCorners = engine.on('corners', (ev) => {
             if (ev.kind === 'screen') {
                 editAssetRef.current(ev.entryId, (a) => ({ ...a, screen: { ...DEFAULT_SCREEN, ...a.screen, corners: ev.corners } }), ev.done);
+                return;
+            }
+            if (ev.kind === 'manifold') {
+                // Moves made to its generated strands are kept as edits on top of the generator; hand-drawn ones move.
+                apply((p) => ({
+                    ...p,
+                    objects: p.objects.map((o) => (o.id === ev.objectId
+                        ? { ...o, params: { ...o.params, ...ev.patchFor(o.params, ev.corners, ev.handle) } }
+                        : o)),
+                }), ev.done, `corners:${ev.objectId}`);
                 return;
             }
             if (ev.kind === 'spline') {
@@ -336,6 +349,7 @@ export default function Compositor() {
             offEdit();
             offChange();
             offPickCorner();
+            offStrand();
             offCorners();
             engine.dispose();
             engineRef.current = null;
@@ -406,18 +420,21 @@ export default function Compositor() {
     const selectedObj = selection?.kind === 'object' ? project.objects.find((o) => o.id === selection.id) : null;
     const cornerEdit = selectedObj && selectedObj.gizmo !== false
         && (selectedObj.type === 'window' || isPatchType(selectedObj.type) || selectedObj.type === 'splinePoint' || cornerOn === selectedObj.id)
-        ? { objectId: selectedObj.id, handle: cornerHandle } : null;
-    const cornerKey = cornerEdit ? `${cornerEdit.objectId}:${cornerEdit.handle}` : '';
+        ? { objectId: selectedObj.id, handle: cornerHandle, strand: selectedObj.type === 'manifold' ? manifoldStrand : null } : null;
+    const cornerKey = cornerEdit ? `${cornerEdit.objectId}:${cornerEdit.handle}:${cornerEdit.strand || ''}` : '';
     useEffect(() => {
-        engineRef.current?.setCornerEdit(cornerKey ? { objectId: cornerKey.split(':')[0], handle: Number(cornerKey.split(':')[1]) } : null);
+        const [objectId, handle, strand] = cornerKey.split(':');
+        engineRef.current?.setCornerEdit(cornerKey ? { objectId, handle: Number(handle), strand: strand || null } : null);
     }, [cornerKey]);
     // A newly selected thing's handles start on all of them at once.
-    const selectedIsSpline = selectedObj?.type === 'spline';
+    const selectedIsSpline = selectedObj?.type === 'spline' || selectedObj?.type === 'manifold';
     // (Or on one point, when a spline's point asked to be moved.)
     const pendingHandle = useRef(null);
     useEffect(() => {
         setCornerHandle(pendingHandle.current ?? (selectedIsSpline ? ALL_POINTS : 4));
         pendingHandle.current = null;
+        // Another object: no strand of it picked yet.
+        setManifoldStrand(null);
     }, [selection, selectedIsSpline]);
     /** Spline `id` selected, its point `i` picked to drag in the viewport. */
     const pickSplinePoint = useCallback((id, i) => {
@@ -719,7 +736,9 @@ export default function Compositor() {
             if (type === 'cloud') params = { ...at, radius: r * 1.4, pointSize: Math.max(0.0015, r * 0.004), maxPoints: 40000, samples: 20000 };
             if (type === 'curve') params = { ...at, curveScale: r * 1.2, dotSize: Math.max(0.01, r * 0.02) };
             // Written in their own units (a unit circle, a spline across -1..1), scaled to the scene.
-            if (type === 'equation' || type === 'spline' || type === 'manifold') params = { ...at, scale: Math.round(r * 0.6 * 1000) / 1000 || 1 };
+            if (type === 'equation' || type === 'spline' || type === 'soundSpline') params = { ...at, scale: Math.round(r * 0.6 * 1000) / 1000 || 1 };
+            // A Manifold is about four units across in its own: scaled to a little over half the scan's.
+            if (type === 'manifold') params = { ...at, scale: Math.round(r * 0.3 * 1000) / 1000 || 1 };
             if (type === 'shape') {
                 // A fifth of the scan across, at its middle.
                 const s = Math.round(r * 0.2 * 1000) / 1000 || 0.5;
@@ -780,10 +799,10 @@ export default function Compositor() {
                 if (corners) params = { corners };
             }
         }
-        if (type === 'spline' || type === 'manifold') {
-            // A symbol of its own: the next capital no spline has (a Manifold's M if it's free).
+        if (type === 'spline' || type === 'soundSpline') {
+            // A symbol of its own: the next capital no spline has (a Sound spline's M if it's free).
             const used = new Set(projRef.current.objects.filter(isSplineObject).map(splineSymbol));
-            const free = type === 'manifold' && !used.has('M') ? ['M'] : SPLINE_LETTERS.find(([c]) => !used.has(c));
+            const free = type === 'soundSpline' && !used.has('M') ? ['M'] : SPLINE_LETTERS.find(([c]) => !used.has(c));
             if (free) params = { ...params, symbol: free[0] };
         }
         if (type === 'meter' && meterAs) {
@@ -1292,7 +1311,7 @@ export default function Compositor() {
         listUploads().then(setUploads);
     }, [apply, placeMedia]);
 
-    /** A sound file kept in the project's media but not placed on the timeline (for a Manifold to read); its media id. */
+    /** A sound file kept in the project's media but not placed on the timeline (for a Sound spline to read); its media id. */
     const importAudio = useCallback(async (file) => {
         setStatus(`Importing ${file.name}…`);
         const src = await importFile(file);
@@ -1663,6 +1682,8 @@ export default function Compositor() {
         pickSplinePoint,
         cornerHandle,
         setCornerHandle,
+        manifoldStrand,
+        setManifoldStrand,
         uploads,
         analysis,
         duration,

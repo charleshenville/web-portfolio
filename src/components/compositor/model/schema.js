@@ -45,6 +45,10 @@ import { MANIFOLD_FEATURES, MAX_KEYPOINTS } from './acoustics';
 import { MESH_SOURCES, MESH_PART_SOURCES } from './meshEdits';
 import { PALETTE_MENU } from '../engine/depthPalettes';
 import { METER_KINDS, METER_DEFAULTS, METER_PALETTES } from '../engine/meters';
+import {
+    COMPOSITOR_OBJECT_GROUPS as MANIFOLD_GROUPS, OBJECT_LINE_GROUPS as MANIFOLD_LINE_GROUPS,
+    COMPOSITOR_OBJECT_DEFAULTS as MANIFOLD_DEFAULTS, EFFECT_LINE_GROUPS, EFFECT_LINE_DEFAULTS,
+} from '../../manifolds/params';
 
 // The colour grade's parameters (the track editor's, which this replaces).
 const GRADE_PARAMS = [
@@ -112,6 +116,18 @@ export const MATTE_MODES = [['take', 'As the take\u2019s holdouts'], ['hidden', 
 export const matteModeOf = (p) => (p?.matteHold === false || p?.matteHold === 'over' ? 'over' : p?.matteHold === 'hidden' ? 'hidden' : 'take');
 const MATTE_HOLD = select('matteHold', 'Mattes', MATTE_MODES, 'take', { when: (p) => p.depthLayer !== 'behind' });
 const LAYER = [DEPTH_LAYER, MATTE_HOLD];
+// A placed object can also be drawn at the footage's depth: with a depth
+// take, its depth; with a scan take, the scan. Whatever of the real scene is
+// nearer the camera than it (footage included) is drawn in front of it.
+// (Seen through the take's camera; with a free camera it is drawn as in front.)
+const PLACED_LAYER = [
+    select('depthLayer', 'Layer', [
+        ['front', 'In front of footage'],
+        ['behind', 'Behind footage'],
+        ['depth', 'At depth (the footage in front hides it)'],
+    ], 'front'),
+    MATTE_HOLD,
+];
 
 // Wisps: ribbons streaming off a cloud's points (engine/wisps.js), for scan
 // points and point clouds alike. Distances are in the cloud's own units
@@ -241,6 +257,25 @@ const transform = (range = 10, step = 0.005) => ({
     ],
 });
 
+// Move: on top of where something is placed, so a controller can move it
+// without changing where it is placed (the gizmo, its corners, its Transform).
+// The same parameters as text's, so links carry over between them.
+const MOVE_PARAMS = [
+    num('xfMoveX', 'Move X', -20, 20, 0.001, 0),
+    num('xfMoveY', 'Move Y', -20, 20, 0.001, 0),
+    num('xfMoveZ', 'Move Z', -20, 20, 0.001, 0),
+    num('xfTurn', 'Turn (\u00b0)', -180, 180, 0.5, 0),
+    num('xfTilt', 'Tilt (\u00b0)', -180, 180, 0.5, 0),
+    num('xfSpin', 'Spin (\u00b0)', -180, 180, 0.5, 0),
+    num('xfScale', 'Scale', 0.01, 10, 0.01, 1),
+];
+// For equations and splines: about their origin (where Pos puts it), in their own axes.
+const CURVE_MOVE = {
+    title: 'Move',
+    hint: 'On top of its Transform, so a controller can move it: moved along the scene\u2019s axes, turned about its origin and its own axes (turn about its Y, tilt about its X, spin about its Z), and scaled. Its Transform (and the gizmo) stay as they are.',
+    params: MOVE_PARAMS,
+};
+
 const fromFields = (fields, extra = {}) => fields.map(([key, label, min, max, step]) => num(key, label, min, max, step, undefined, extra));
 
 // Nod, as the protagonist, Sackboy and the cat share it.
@@ -283,7 +318,7 @@ const VIEWS = (pointMax, sizeMax) => ({
         bool('castShadow', 'Casts a shadow', true),
         // Emitted glow on his lit surfaces as the scan's surface catches it, on top of the lights.
         num('glowCatch', 'Catch glow', 0, 4, 0.01, 1, { when: (p) => p.viewTextured }),
-        ...LAYER,
+        ...PLACED_LAYER,
     ],
 });
 
@@ -292,7 +327,7 @@ const MODEL_FLOW = SIM_GROUPS.map((g) => ({ ...g, when: (p) => !!p.viewPoints &&
 // Their nod's tempo is the project's until given its own.
 const MODEL_EXTRA_DEFAULTS = { ...SIM_DEFAULTS, glowCatch: 1, bpm: null };
 
-// A Manifold's axes, as it starts: time across, loudness up, brightness in depth.
+// A Sound spline's axes, as it starts: time across, loudness up, brightness in depth.
 const MANIFOLD_AXIS_DEFAULTS = { axisX: 'time', axisY: 'loudness', axisZ: 'centroid' };
 
 // ---- Equations and splines: how a curve is drawn ---------------------------------------
@@ -432,7 +467,7 @@ function curveLookGroups(v) {
                 num('fadeStart', 'Start opacity \u00d7', 0, 1, 0.01, 1),
                 num('fadeEnd', 'End opacity \u00d7', 0, 1, 0.01, 1),
                 bool('castShadow', 'Casts a shadow', false),
-                ...LAYER,
+                ...PLACED_LAYER,
             ],
         },
         {
@@ -927,7 +962,7 @@ export const OBJECT_TYPES = {
                     select('assetId', 'Asset', ASSETS.filter((a) => a.type !== 'glb').map((a) => [a.id, a.name]), 'sphere'),
                     VISIBLE,
                     OPACITY,
-                    ...LAYER,
+                    ...PLACED_LAYER,
                 ],
             },
             {
@@ -983,7 +1018,7 @@ export const OBJECT_TYPES = {
                     select('funcId', 'Shape', CURVES.map((c) => [c.id, c.name]), CURVES[0].id),
                     VISIBLE,
                     OPACITY,
-                    ...LAYER,
+                    ...PLACED_LAYER,
                     num('curveScale', 'Size', 0.05, 24, 0.01, 8),
                     num('dotCount', 'Dots', 10, 3000, 10, 240, { rebuilds: true }),
                     num('dotSize', 'Dot size', 0.002, 0.2, 0.001, 0.045, { rebuilds: true }),
@@ -1222,7 +1257,7 @@ export const OBJECT_TYPES = {
             { title: 'Asset', custom: 'library' },
             {
                 ...transform(10, 0.005),
-                params: [...transform(10, 0.005).params, VISIBLE, OPACITY, bool('castShadow', 'Casts a shadow', true), ...LAYER],
+                params: [...transform(10, 0.005).params, VISIBLE, OPACITY, bool('castShadow', 'Casts a shadow', true), ...PLACED_LAYER],
             },
             {
                 title: 'Screen',
@@ -1301,7 +1336,7 @@ export const OBJECT_TYPES = {
                     OPACITY,
                     bool('castShadow', 'Casts a shadow', true),
                     bool('receiveShadow', 'Takes shadows', true, { when: (p) => p.shading === 'lit' }),
-                    ...LAYER,
+                    ...PLACED_LAYER,
                 ],
             },
             {
@@ -1493,15 +1528,7 @@ export const OBJECT_TYPES = {
                 title: 'Move',
                 when: (p) => p.space !== 'frame',
                 hint: 'On top of where its corners put it, so a controller can move it: moved along the scene\u2019s axes (metres), turned about its own middle (turn about its up, tilt about its width, spin about its face), and scaled. Its corners stay as they are.',
-                params: [
-                    num('xfMoveX', 'Move X', -20, 20, 0.001, 0),
-                    num('xfMoveY', 'Move Y', -20, 20, 0.001, 0),
-                    num('xfMoveZ', 'Move Z', -20, 20, 0.001, 0),
-                    num('xfTurn', 'Turn (\u00b0)', -180, 180, 0.5, 0),
-                    num('xfTilt', 'Tilt (\u00b0)', -180, 180, 0.5, 0),
-                    num('xfSpin', 'Spin (\u00b0)', -180, 180, 0.5, 0),
-                    num('xfScale', 'Scale', 0.01, 10, 0.01, 1),
-                ],
+                params: MOVE_PARAMS,
             },
             {
                 title: 'Text',
@@ -1554,7 +1581,7 @@ export const OBJECT_TYPES = {
                     bool('lit', 'Lit by the sun', false, { when: (p) => p.space !== 'frame' }),
                     bool('castShadow', 'Casts a shadow', false, { when: (p) => p.space !== 'frame' }),
                     bool('hideBehindScan', 'Hide behind the scan', false, { when: (p) => p.space !== 'frame' }),
-                    ...LAYER,
+                    ...PLACED_LAYER,
                 ],
             },
             TEXT_EMIT_GROUP,
@@ -1589,6 +1616,7 @@ export const OBJECT_TYPES = {
             ...curveLookGroups('t'),
             SPIN_GROUP,
             transform(),
+            CURVE_MOVE,
         ],
     },
 
@@ -1677,11 +1705,14 @@ export const OBJECT_TYPES = {
             ...curveLookGroups('u'),
             SPIN_GROUP,
             transform(),
+            CURVE_MOVE,
         ],
     },
 
-    manifold: {
-        label: 'Manifold',
+    // A spline through a sound's keypoints (model/acoustics.js). Was called
+    // 'manifold' until the Manifold below took the name (project v2 migrates).
+    soundSpline: {
+        label: 'Sound spline',
         category: 'placed',
         gizmo: 'transform',
         defaults: {
@@ -1729,7 +1760,7 @@ export const OBJECT_TYPES = {
         groups: [
             {
                 title: 'Sound',
-                custom: 'manifold',
+                custom: 'soundSpline',
                 hint: 'Keypoints are kept with the project; generate again after changing the sound. M(u) is the curve.',
                 params: [
                     select('timing', 'Shown', [['music', 'Comes in with the music'], ['static', 'A static graph']], 'music'),
@@ -1794,6 +1825,7 @@ export const OBJECT_TYPES = {
             ...curveLookGroups('u'),
             SPIN_GROUP,
             transform(),
+            CURVE_MOVE,
         ],
     },
 
@@ -1823,6 +1855,48 @@ export const OBJECT_TYPES = {
         category: 'effect',
         defaults: { visible: true, amount: 0.7 },
         groups: [{ title: 'Haze', params: [VISIBLE, num('amount', 'Amount', 0, 2, 0.01, 0.7)] }],
+    },
+
+    // The Manifolds tool's object (components/manifolds): strands swept along
+    // splines from many defining points, in chrome, glass or flat colour,
+    // reflecting its own sky or the scene, with lines of its own. Its points
+    // (generated, moved, or drawn by hand) are data beside its parameters:
+    // edits, hand, strandLook (see manifolds/params.js).
+    manifold: {
+        label: 'Manifold',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: { ...MANIFOLD_DEFAULTS },
+        groups: [
+            {
+                title: 'Manifold',
+                custom: 'manifoldPanel',
+                params: [VISIBLE, ...PLACED_LAYER],
+            },
+            ...MANIFOLD_GROUPS,
+            ...MANIFOLD_LINE_GROUPS,
+            SPIN_GROUP,
+            transform(),
+            CURVE_MOVE,
+        ],
+    },
+
+    // Lines & fill (the Manifolds tool's edge detection) over the whole
+    // picture or one track's; a Manifold can have its own instead.
+    lines: {
+        label: 'Lines',
+        category: 'effect',
+        defaults: {
+            visible: true, target: 'program', preview: true, ...EFFECT_LINE_DEFAULTS,
+        },
+        groups: [
+            {
+                title: 'Effect',
+                custom: 'effectTarget',
+                params: [VISIBLE, bool('preview', 'Show in preview', true)],
+            },
+            ...EFFECT_LINE_GROUPS,
+        ],
     },
 
     quadtree: {
@@ -2445,9 +2519,9 @@ export const isPatchType = (type) => type === 'text' || type === 'image' || type
 
 /** What the Add menu offers, by section. */
 export const ADDABLE = {
-    placed: ['cloud', 'curve', 'equation', 'spline', 'manifold', 'protagonist', 'sackboy', 'cat', 'prop', 'shape', 'window', 'text', 'image', 'meter'],
+    placed: ['cloud', 'curve', 'equation', 'spline', 'soundSpline', 'manifold', 'protagonist', 'sackboy', 'cat', 'prop', 'shape', 'window', 'text', 'image', 'meter'],
     camera: ['camera'],
-    effect: ['glow', 'haze', 'grade', 'grain', 'flare', 'distort', 'chromatic', 'motionblur', 'quadtree', 'pixelsort', 'blobs'],
+    effect: ['glow', 'haze', 'grade', 'grain', 'flare', 'distort', 'chromatic', 'motionblur', 'quadtree', 'pixelsort', 'blobs', 'lines'],
 };
 
 // Parameters of the timeline's tracks, linkable like any object's: cutting

@@ -11,7 +11,7 @@ model/      plain data and pure functions, no three.js, no React
   expr.js         the maths language: x(t) = cos θ t, P_2.x, {{ω_1}} in text
   spline.js       interpolating splines of degree 1-5, C^(k-1) at every point
   globals.js      variables (project.variables) and splines, valued at a frame
-  acoustics.js    a sound's features (STFT, once per sound) and a Manifold's keypoints from them
+  acoustics.js    a sound's features (STFT, once per sound) and a Sound spline's keypoints from them
   curvePresets.js ready-made equations (the Curve's shapes among them)
   splineLabels.js a spline's points as child objects (marker + LaTeX label), kept in step with its points
   stageCopy.js    copying clips; a 3D stage's clip copies its whole stage as a new one
@@ -43,13 +43,18 @@ engine/     three.js and media, no React
                   playhead (release and peak hold from the frames before), never carried over, so an
                   export draws what the preview does
   shapeObject.js  shapes (cube, sphere…): a real object, or an invisible stand-in that hides what's behind it like the scan
+  manifoldAdapter.js a Manifold (components/manifolds): the tool's object placed and spun; it reflects its own sky or
+                  the scene (a cube capture of the scan's unlit copy and the 3D in front); its points edited as corners
+  linesFx.js      Lines & fill (the tool's EdgeFx): the 3D as a G-buffer (normals, depth, coverage), for the Lines
+                  effect over the picture and for a Manifold's lines on itself alone
   latex.js        MathJax, loaded on first use (mathjax.js), drawn as paths
   media.js        media links, audio mix + analysis, <video> pool
   transport.js    the clock (the audio hardware's while sound plays)
   exporter.js     offline frame-exact MP4 export (WebCodecs)
   lensFx.js       grain, lens flare, lens distortion, chromatic aberration, motion blur passes
 ui/         React: Sidebar (outliner) + Inspector, Timeline, Params (link menu),
-            Maths (expression fields, spline points, variables), Manifold (its sound and keypoints),
+            Maths (expression fields, spline points, variables), SoundSpline (its sound and keypoints),
+            ManifoldPanel (a Manifold's look from a Manifolds preset, and its points),
             MeshEdit (the Scan mesh's Edit mesh panel)
 ```
 
@@ -74,6 +79,14 @@ Rules of the road:
   (UNDER_MATTE: drawn last, and the frame without it laid back inside the
   mattes, Engine.withHidden), or is drawn over them (OVER_MATTE: after the
   holdout is laid, and taken off it so glows treat it as in front too).
+- A placed object's Layer can also be At depth: through the take's camera it
+  is drawn last, in a target of its own, against the depth of the rest of the
+  3D and of the real scene (a depth take's untorn depth surface, or a scan's
+  depth-only copy), then laid over the frame, so whatever of the real scene
+  is nearer, footage included, stays in front of it (Engine.drawAtDepth). The
+  frame's own depth is left alone. With a free camera it draws as in front.
+  A depth take's Depth map is never under it: the footage without the map is
+  laid back wherever it is, so what shows through it is the footage.
 - Only what is shown can be picked in the viewport (a hidden model fades
   out but stays in the scene; it still can't be picked). Edit mode's view
   options (toolbar, kept in the browser; Engine.setEditView): look through

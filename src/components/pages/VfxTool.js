@@ -12,6 +12,7 @@ const TOOLS = {
     procedural: lazy(() => import('../ProceduralAscii')),
     compositor: lazy(() => import('../compositor')),
     'quad-trees': lazy(() => import('../quadtree')),
+    manifolds: lazy(() => import('../manifolds')),
 };
 
 // Tools the compositor replaced: their old links land on it.

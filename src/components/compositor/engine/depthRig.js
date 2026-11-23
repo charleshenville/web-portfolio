@@ -278,6 +278,28 @@ export class DepthRig {
         this.occluder.renderOrder = -1;
         this.occluder.visible = false;
         this.camGroup.add(this.occluder);
+        // The same surface, never torn: what hides objects drawn at depth
+        // (Engine.drawAtDepth). Where depth jumps it bridges the near thing to
+        // what is behind, so nothing at a middle depth shows through the gap
+        // around a branch or an edge. Its quads are all of them, made once;
+        // only the positions it shares change.
+        const all = new Uint32Array((sw - 1) * (sh - 1) * 6);
+        let m = 0;
+        for (let j = 0; j < sh - 1; j++) {
+            for (let i = 0; i < sw - 1; i++) {
+                const a = j * sw + i;
+                all[m++] = a; all[m++] = a + sw; all[m++] = a + 1;
+                all[m++] = a + 1; all[m++] = a + sw; all[m++] = a + sw + 1;
+            }
+        }
+        const solidGeo = new THREE.BufferGeometry();
+        solidGeo.setAttribute('position', geo.getAttribute('position'));
+        solidGeo.setIndex(new THREE.BufferAttribute(all, 1));
+        this.solidOccluder = new THREE.Mesh(solidGeo, new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide }));
+        this.solidOccluder.frustumCulled = false;
+        this.solidOccluder.renderOrder = -1;
+        this.solidOccluder.visible = false;
+        this.camGroup.add(this.solidOccluder);
         this.catcher = new THREE.Mesh(geo, catchOnce(new THREE.ShadowMaterial({
             transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4, side: THREE.DoubleSide,
         }), CATCH_BIT.shadow));
@@ -615,9 +637,10 @@ export class DepthRig {
         if (this.raysLens !== lens) this.makeRays();
         this.amount = Number.isFinite(P?.depthAmount) ? Math.max(0, P.depthAmount) : 1;
 
-        // Hiding what's behind the real scene.
+        // Hiding what's behind the real scene: everything (the Take's), or
+        // the objects drawn at depth (c.atDepth; the engine shows it for them).
         this.occluder.visible = !!T.occlude && !!this.codes;
-        if (this.occluder.visible) this.ensureSurface();
+        if (this.occluder.visible || (c.atDepth && this.codes)) this.ensureSurface();
 
         const cloud = this.cloud;
         const geo = cloud.geometry;
@@ -941,12 +964,13 @@ export class DepthRig {
             if (matte.points === 'hidden') o.layers.enable(LAYER.UNDER_MATTE);
             if (behind.points && o.visible) n++;
         });
-        if (this.occluder) {
-            this.occluder.layers.set(LAYER.FRONT);
-            this.occluder.layers.enable(LAYER.BEHIND);
-            this.occluder.layers.enable(LAYER.SCAN_FRONT);
-            this.occluder.layers.enable(LAYER.SCAN_BEHIND);
-        }
+        [this.occluder, this.solidOccluder].forEach((o) => {
+            if (!o) return;
+            o.layers.set(LAYER.FRONT);
+            o.layers.enable(LAYER.BEHIND);
+            o.layers.enable(LAYER.SCAN_FRONT);
+            o.layers.enable(LAYER.SCAN_BEHIND);
+        });
         if (this.catcher) {
             this.catcher.layers.set(LAYER.FRONT);
             this.catcher.layers.enable(LAYER.SCAN_FRONT);
@@ -962,13 +986,14 @@ export class DepthRig {
         this.dropWorld();
         this.pack?.dispose();
         this.wisps?.dispose();
-        [this.cloud, this.occluder, this.catcher].forEach((o) => {
+        [this.cloud, this.occluder, this.solidOccluder, this.catcher].forEach((o) => {
             if (!o) return;
             o.removeFromParent();
             o.material?.dispose();
         });
         this.cloud?.geometry.dispose();
         this.surfGeo?.dispose();
+        this.solidOccluder?.geometry.dispose();
         this.mapTex?.dispose();
         this.palette.tex?.dispose();
         this.camGroup.removeFromParent();

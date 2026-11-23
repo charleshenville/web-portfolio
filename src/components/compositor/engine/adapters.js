@@ -39,6 +39,7 @@ import CurveAdapter, {
 import Wisps from './wisps';
 import ParticleFlow from './particleFlow';
 import ShapeAdapter from './shapeObject';
+import ManifoldAdapter from './manifoldAdapter';
 import { isTemplate, fillTemplate, formatValue } from '../model/expr';
 
 // A spline point label's {{world.x}} / {{world.y:3}}: the point's coordinate in its scene's frame.
@@ -610,7 +611,8 @@ export function makeAdapter(obj, parent, ctx) {
         case 'splinePoint': return new SplinePointAdapter(obj, parent);
         case 'equation':
         case 'spline':
-        case 'manifold': return new CurveAdapter(obj, parent);
+        case 'soundSpline': return new CurveAdapter(obj, parent);
+        case 'manifold': return new ManifoldAdapter(obj, parent);
         default: return null;
     }
 }

@@ -37,6 +37,7 @@ import { DEFAULT_SCREEN } from '../../../lib/scanAssets/library';
 import { makeFrame, resolveObject, resolveTrack } from '../model/resolve';
 import { globalsOf } from '../model/globals';
 import { ALL_POINTS } from '../model/spline';
+import { setPoint } from '../../manifolds/model/edits';
 import { switchAt as switchStateAt, isSwitch } from '../model/controllers';
 import {
     OBJECT_TYPES, isPatchType, matteModeOf, paramDefs,
@@ -55,6 +56,7 @@ import {
 } from './passes';
 import { isLensFx, makeLensPass, applyLensPass } from './lensFx';
 import QuadTreeFx from '../../quadtree/engine/threeFx';
+import { SceneGBuffer, LinesRunner } from './linesFx';
 import SortFx from './sortFx';
 import BlobFx from './blobFx';
 import { setReactSeed } from '../../../lib/audioScene';
@@ -62,9 +64,11 @@ import { quadAspect } from '../../../lib/scanAssets/props';
 
 // Effects that run on a picture (the program's or one track's) in compose, not as composer passes.
 // They run in effect order, each on the picture the ones before it left.
-const PICTURE_FX = new Set(['quadtree', 'pixelsort', 'blobs']);
+const PICTURE_FX = new Set(['quadtree', 'pixelsort', 'blobs', 'lines']);
 const NOT_PASSES = PICTURE_FX;
-const PICTURE_KIND = { quadtree: 'qt', pixelsort: 'sort', blobs: 'blobs' };
+const PICTURE_KIND = {
+    quadtree: 'qt', pixelsort: 'sort', blobs: 'blobs', lines: 'lines',
+};
 
 // A window's picture laid flat: its patch drawn in its own UV space, each
 // point reading the composite where the camera sees that point of the
@@ -321,7 +325,7 @@ export default class Engine {
         this.activeSceneId = null;
         this.listeners = {
             edit: new Set(), pick: new Set(), change: new Set(), cornerPick: new Set(), corners: new Set(),
-            meshEdit: new Set(), meshEditExit: new Set(),
+            meshEdit: new Set(), meshEditExit: new Set(), strandPick: new Set(),
         };
         this.size = new THREE.Vector2(1, 1);
         this.outputAspect = 4 / 3;
@@ -342,6 +346,11 @@ export default class Engine {
         // Blob Tracker effects, by id, and those on now: { obj, p, fx, target }.
         this.blobFx = new Map();
         this.blobActive = [];
+        // Lines effects and manifolds' own lines, each with its runner, by id;
+        // the manifolds with lines on now; the 3D's G-buffer they read.
+        this.linesFx = new Map();
+        this.objectLines = [];
+        this.gbuffer = null;
     }
 
     on(kind, fn) {
@@ -626,7 +635,7 @@ export default class Engine {
     }
 
     /** The handle that moves all of the target's corners at once. */
-    allHandle(target) { return target?.kind === 'spline' ? ALL_POINTS : 4; }
+    allHandle(target) { return target?.kind === 'spline' || target?.kind === 'manifold' ? ALL_POINTS : 4; }
 
     dispose() {
         this.resizeObserver?.disconnect();
@@ -649,6 +658,12 @@ export default class Engine {
         this.holdout?.dispose();
         this.hideMask?.dispose();
         this.overMatteRT?.dispose();
+        this.atDepthRT?.dispose();
+        this.depthOnly?.dispose();
+        this.atDepthQuad?.dispose();
+        this.mapCutQuad?.dispose();
+        this.underMapRT?.dispose();
+        this.flatRT?.dispose();
         this.footRT?.dispose();
         this.scanDepthRT?.dispose();
         this.frontRT?.dispose();
@@ -665,6 +680,9 @@ export default class Engine {
         this.sortFx?.clear();
         this.blobFx?.forEach((fx) => fx.dispose());
         this.blobFx?.clear();
+        this.linesFx?.forEach((fx) => fx.dispose());
+        this.linesFx?.clear();
+        this.gbuffer?.dispose();
         this.soloLayer?.quad.material.dispose();
         this.unwarp?.targets.forEach((rt) => rt.dispose());
         this.unwarp?.mat.dispose();
@@ -711,7 +729,7 @@ export default class Engine {
     /** Where to read every scan's mesh edits from: `() => ({ [fingerprint]: { doc } })`. */
     setMeshEdits(fn) { this.meshEdits = fn; this.dirty = true; }
 
-    /** Corner editing: `{ objectId, handle }` (0-3 a corner, 4 all of them), or null. */
+    /** Corner editing: `{ objectId, handle, strand }` (0-3 a corner, 4 all of them; a Manifold's strand whose points), or null. */
     setCornerEdit(edit) {
         this.cornerEdit = edit;
         this.dirty = true;
@@ -955,6 +973,11 @@ export default class Engine {
         this.pictureFx = fx ? effects.filter((o) => PICTURE_FX.has(o.type)).map((obj) => {
             const p = resolveObject(obj, frame);
             const qt = obj.type === 'quadtree';
+            if (obj.type === 'lines') {
+                return {
+                    obj, p, kind: 'lines', target: p.target || 'program', mix: 1, preview: p.preview,
+                };
+            }
             return {
                 obj, p, kind: PICTURE_KIND[obj.type],
                 target: (qt ? p.qt_target : p.target) || 'program',
@@ -985,6 +1008,19 @@ export default class Engine {
         }));
         any = any || winQt || (fx && !!this.frameWanted);
         this.qtFx.forEach((q, id) => { if (!keepQt.has(id)) { q.dispose(); this.qtFx.delete(id); } });
+        // Manifolds in the scene on now with lines of their own (resolved at their sync this frame).
+        this.objectLines = [];
+        if (fx) {
+            this.scenes.get(this.activeSceneId)?.adapters.forEach((a) => {
+                if (a.isManifold && a.object.visible && a.p?.linesOn && (a.p.edgeOn || a.p.fillMode !== 'render')) this.objectLines.push(a);
+            });
+        }
+        any = any || this.objectLines.length > 0;
+        const keepLines = new Set([
+            ...this.pictureFx.filter((e) => e.kind === 'lines').map((e) => e.obj.id),
+            ...this.objectLines.map((a) => `obj:${a.obj.id}`),
+        ]);
+        this.linesFx.forEach((l, id) => { if (!keepLines.has(id)) { l.dispose(); this.linesFx.delete(id); } });
         this.unwarp?.targets.forEach((rt, id) => { if (!keepQt.has(`win:${id}`)) { rt.dispose(); this.unwarp.targets.delete(id); } });
         const cur = this.composer.renderTarget1;
         const sizeKey = `${size.x}x${size.y}`;
@@ -1185,6 +1221,14 @@ export default class Engine {
             window.removeEventListener('pointerup', up);
             // A drag is an orbit, not a pick.
             if (Math.hypot(ev.clientX - this.pickStart.x, ev.clientY - this.pickStart.y) > 4) return;
+            // Editing a manifold's points, a click on it picks the strand clicked.
+            const ed = this.cornerEdit;
+            const ma = ed ? s.adapters.get(ed.objectId) : null;
+            if (ma?.isManifold) {
+                const h = hits.find((x) => x.object === ma.mesh && x.face);
+                const strand = h ? ma.strandAtVertex(h.face.a) : null;
+                if (strand) { this.emit('strandPick', ed.objectId, strand); return; }
+            }
             for (const h of hits) {
                 let o = h.object;
                 while (o && !o.userData.objectId) o = o.parent;
@@ -1260,8 +1304,9 @@ export default class Engine {
                 corners = from.corners.map((c) => new THREE.Vector3().fromArray(c).sub(from.mid).applyMatrix4(m).toArray().map((v) => r(v)));
             }
             if (t.toOwn) corners = corners.map(t.toOwn);
+            if (t.toRest) corners = t.toRest(corners);
             this.emit('corners', {
-                objectId: t.obj.id, kind: t.kind, key: t.key, entryId: t.entry?.id, corners, done, handle: h,
+                objectId: t.obj.id, kind: t.kind, key: t.key, entryId: t.entry?.id, corners, done, handle: h, patchFor: t.patchFor,
             });
             return;
         }
@@ -1400,6 +1445,45 @@ export default class Engine {
                 space: S.root,
                 path: true,
                 closed: obj.params.ends === 'closed',
+            };
+        }
+        if (obj.type === 'manifold') {
+            // The picked strand's defining points where they are drawn now
+            // (wobbled, placed, spun), edited in the scene's frame; a move is
+            // made to where they rest, so the wobble carries on over it.
+            const a = S.adapters.get(obj.id);
+            const pts = a?.isManifold && ed.strand ? a.pointsOf(ed.strand) : null;
+            if (!pts?.posed.length) return null;
+            S.root.updateMatrixWorld(true);
+            a.object.updateMatrixWorld(true);
+            const toScene = new THREE.Matrix4().copy(S.root.matrixWorld).invert().multiply(a.mesh.matrixWorld);
+            const toOwn = toScene.clone().invert();
+            const v = new THREE.Vector3();
+            const { posed, rest } = pts;
+            const gen = a.manifold.cache.gen;
+            const strand = ed.strand;
+            return {
+                obj,
+                kind: 'manifold',
+                key: strand,
+                corners: posed.map((pt) => v.set(pt[0], pt[1], pt[2]).applyMatrix4(toScene).toArray()),
+                toOwn: (c) => v.fromArray(c).applyMatrix4(toOwn).toArray(),
+                toRest: (own) => own.map((c, i) => [0, 1, 2].map((k) => rest[i][k] + c[k] - posed[i][k])),
+                // The params patch for points moved to `to` (rest): one (`handle`) or all.
+                patchFor: (params, to, handle) => {
+                    let q = params;
+                    const out = {};
+                    to.forEach((pos, i) => {
+                        if (handle < to.length && i !== handle) return;
+                        const patch = setPoint(q, gen, strand, i, pos);
+                        q = { ...q, ...patch };
+                        Object.assign(out, patch);
+                    });
+                    return out;
+                },
+                space: S.root,
+                path: true,
+                closed: false,
             };
         }
         // The pulse plane or line of the points or the wireframe, in that one's own frame.
@@ -1818,9 +1902,17 @@ export default class Engine {
             footageTex = opts.exportFrame ? opts.exportFrame(base.media.id) : this.pool.follow(base.clip, base.media, t, { playing: !!opts.playing });
         }
 
+        // Objects drawn at the footage's depth (Layer: At depth): only through
+        // the take's camera, where the footage is what they are behind.
+        const atDepthOn = this.programView && base?.media.kind === 'take' && !!rig;
+        const atDepthAny = atDepthOn && objects.some((o) => {
+            const p = resolved.get(o.id);
+            return p?.depthLayer === 'depth' && p.visible !== false;
+        });
         if (rig?.isDepth) {
             const pts = ofType('depthPoints');
             rig.update({ take: takeP, points: pts }, {
+                atDepth: atDepthAny,
                 takeTime, dir: src?.dir ?? 1, footage: footageTex, time: t, freq, live, drawSize, ss: this.ss,
                 // Editing: the whole take as one still cloud, not the frame's cone.
                 world: this.mode === 'edit' && !exporting && !this.programView,
@@ -1859,7 +1951,7 @@ export default class Engine {
             // What links read at other times (a spline's spin adds its rates up from 0 s).
             frame,
             // A spline whose points are being dragged holds its spin still, so they go where they're pulled.
-            holdSpin: this.dragging && this.cornerTargetNow?.kind === 'spline' ? this.cornerTargetNow.obj.id : null,
+            holdSpin: this.dragging && (this.cornerTargetNow?.kind === 'spline' || this.cornerTargetNow?.kind === 'manifold') ? this.cornerTargetNow.obj.id : null,
             music, time: t, take: takeTime, freq, live, drawSize, renderer: this.renderer, scene: this.scene, camera: cam,
             // The scan's mesh as drawn, and its textures (one per part), for text and images laid onto it.
             scanSurface: rig?.mesh ? { mesh: rig.mesh, maps: (rig.texturedList || []).map((m) => m?.map || null) } : null,
@@ -1924,8 +2016,10 @@ export default class Engine {
                 const matte = matteOf(a.parentId ? resolved.get(a.parentId) || p : p);
                 if (matte === 'hidden' && a.object.visible) hiddenCount++;
                 const matteBit = matte === 'over' ? 1 << LAYER.OVER_MATTE : matte === 'hidden' ? 1 << LAYER.UNDER_MATTE : 0;
+                // At the footage's depth (a spline's points as their spline is): drawn in drawAtDepth.
+                const depthBit = atDepthOn && (a.parentId ? resolved.get(a.parentId) || p : p)?.depthLayer === 'depth' ? 1 << LAYER.AT_DEPTH : 0;
                 // And the shadow map it casts into (a spline's points cast into their spline's).
-                const mask = (1 << (back ? LAYER.BEHIND : LAYER.FRONT)) | matteBit
+                const mask = (1 << (back ? LAYER.BEHIND : LAYER.FRONT)) | matteBit | depthBit
                     | (this.casterBits.get(id) || this.casterBits.get(a.parentId) || 0);
                 const walk = (o) => {
                     // A child object's nodes are its own to set.
@@ -2212,7 +2306,7 @@ export default class Engine {
                 const rec = a.rec;
                 const p = a.op;
                 if (!p?.emitOn) return;
-                // Equations, splines and manifolds: what they drew this frame.
+                // Equations, splines and sound splines: what they drew this frame.
                 const drawn = a.emitPoints?.();
                 if (drawn) { sources.push({ id, ...drawn, unit, p }); return; }
                 if (!rec?.basePositions || !rec.instancedMesh || !a.group?.visible) return;
@@ -2383,7 +2477,8 @@ export default class Engine {
         this.withHidden(r, cam, (layer) => {
             if (layer === LAYER.FRONT) this.renderLayer(this.composeScene, cam, LAYER.FRONT, r);
             else { cam.layers.set(layer); r.render(this.scene, cam); }
-        });
+        }, [LAYER.AT_DEPTH]);
+        this.drawAtDepth(this.composeScene, cam, false);
         flat.forEach((o) => { o.visible = true; });
         this.holdOutSource();
     }
@@ -2408,7 +2503,10 @@ export default class Engine {
      */
     withHidden(r, cam, draw, aside = []) {
         const target = r.getRenderTarget();
-        const under = this.hideOn && target ? this.nodesOn(LAYER.UNDER_MATTE) : [];
+        // (Objects at depth are drawAtDepth's, hidden behind the mattes or not: it holds them off them itself.)
+        const atDepth = (o) => o.layers.isEnabled(LAYER.AT_DEPTH);
+        const allUnder = this.hideOn && target ? this.nodesOn(LAYER.UNDER_MATTE) : [];
+        const under = allUnder.filter((o) => !atDepth(o));
         const out = [...under, ...aside.flatMap((b) => this.nodesOn(b))];
         const masks = out.map((o) => o.layers.mask);
         out.forEach((o) => { o.layers.disable(LAYER.FRONT); o.layers.disable(LAYER.SCAN_FRONT); });
@@ -2419,7 +2517,10 @@ export default class Engine {
             r.setRenderTarget(snap);
             this.windows.blit(target.texture);
             r.setRenderTarget(target);
+            const deep = allUnder.filter(atDepth);
+            deep.forEach((o) => o.layers.disable(LAYER.UNDER_MATTE));
             draw(LAYER.UNDER_MATTE);
+            deep.forEach((o) => o.layers.enable(LAYER.UNDER_MATTE));
             this.hideMask.apply(snap.texture);
         }
         cam.layers.set(LAYER.FRONT);
@@ -2428,10 +2529,146 @@ export default class Engine {
     /** The scene in front of the footage (`lift`: less what is drawn over the mattes, which waits for them). */
     drawFront(S, cam, lift) {
         const r = this.renderer;
+        // What is laid over the frame (2D text, pictures, visualizers) goes
+        // last, over all the 3D: after what is hidden behind the mattes (its
+        // own pass) and what is at depth (laid over the frame after the rest).
+        // (Not what a matte hides or what goes over the mattes: those have passes of their own.)
+        const flat = [];
+        this.scene.traverseVisible((o) => {
+            if (o.userData.frame2D && o.layers.isEnabled(LAYER.FRONT)
+                && !o.layers.isEnabled(LAYER.UNDER_MATTE) && !o.layers.isEnabled(LAYER.OVER_MATTE)) flat.push(o);
+        });
+        const flatMasks = flat.map((o) => o.layers.mask);
+        flat.forEach((o) => { o.layers.mask = 1 << LAYER.FLAT_LAST; });
         this.withHidden(r, cam, (layer) => {
             if (layer === LAYER.FRONT) this.renderLayer(S, cam, LAYER.FRONT);
             else { cam.layers.set(layer); r.render(this.scene, cam); }
-        }, lift ? [LAYER.OVER_MATTE] : []);
+        }, lift ? [LAYER.OVER_MATTE, LAYER.AT_DEPTH] : [LAYER.AT_DEPTH]);
+        this.drawAtDepth(S, cam);
+        if (flat.length) {
+            cam.layers.set(LAYER.FLAT_LAST);
+            r.render(this.scene, cam);
+            cam.layers.set(LAYER.FRONT);
+        }
+        flat.forEach((o, i) => { o.layers.mask = flatMasks[i]; });
+    }
+
+    /**
+     * Objects at the footage's depth (Layer: At depth), over what is bound:
+     * drawn in a target of their own against the depth of the rest of the
+     * 3D and of the real scene (a depth take's depth surface, or the scan's
+     * depth-only copy), then laid over the frame. Where the real scene is
+     * nearer the camera, the footage stays in front of them. The frame's
+     * own depth is left as it was, so nothing drawn later is hidden by the
+     * real scene's. With a depth take's Depth map on, there is no map under
+     * them: the frame without it (footage over the backdrop) is laid back
+     * wherever they are, first, so what shows through them is the footage
+     * (`cutMap` false for a source that has no footage in it: the glow's).
+     */
+    drawAtDepth(S, cam, cutMap = true) {
+        const nodes = this.nodesOn(LAYER.AT_DEPTH);
+        if (!nodes.length) return;
+        // Those also hidden behind the mattes (Mattes: Hidden behind them) are a
+        // second lot, held off wherever a matte is; the rest are as the depth says.
+        const hidden = this.hideOn ? nodes.filter((o) => o.layers.isEnabled(LAYER.UNDER_MATTE)) : [];
+        const plain = nodes.filter((o) => !hidden.includes(o));
+        if (plain.length) this.drawAtDepthLot(S, cam, plain, nodes, cutMap, null);
+        if (hidden.length) this.drawAtDepthLot(S, cam, hidden, nodes, cutMap, this.hideMask.holdRT.texture);
+    }
+
+    /** One lot of the objects at depth (`lot`, of `all` of them), laid over the bound target; held off `mask` (red) if given. */
+    drawAtDepthLot(S, cam, lot, all, cutMap, mask) {
+        const r = this.renderer;
+        const target = r.getRenderTarget();
+        const size = r.getDrawingBufferSize(new THREE.Vector2());
+        if (!this.atDepthRT) {
+            this.atDepthRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+            this.depthOnly = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+            const quad = (frag, blend) => new FullScreenQuad(new THREE.ShaderMaterial({
+                transparent: true,
+                depthTest: false,
+                depthWrite: false,
+                ...blend,
+                uniforms: {
+                    tObj: { value: null }, tUnder: { value: null }, tMask: { value: null }, uHasMask: { value: 0 },
+                },
+                vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+                fragmentShader: `uniform sampler2D tObj; uniform sampler2D tUnder; uniform sampler2D tMask; uniform float uHasMask; varying vec2 vUv;
+                    float keep() { return uHasMask > 0.5 ? 1.0 - smoothstep(0.02, 0.35, texture2D(tMask, vUv).r) : 1.0; }
+                    void main() { ${frag} }`,
+            }));
+            // The objects, premultiplied (their target was cleared to nothing).
+            this.atDepthQuad = quad('gl_FragColor = texture2D(tObj, vUv) * keep();', {
+                blending: THREE.CustomBlending,
+                blendSrc: THREE.OneFactor,
+                blendDst: THREE.OneMinusSrcAlphaFactor,
+                blendSrcAlpha: THREE.OneFactor,
+                blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+            });
+            // The frame without the Depth map, wherever any of them is, even faintly (glass, a fade).
+            this.mapCutQuad = quad('gl_FragColor = vec4(texture2D(tUnder, vUv).rgb, clamp(texture2D(tObj, vUv).a * 20.0, 0.0, 1.0) * keep());', {});
+        }
+        const rt = this.atDepthRT;
+        if (rt.width !== size.x || rt.height !== size.y) rt.setSize(size.x, size.y);
+        const prevAuto = r.autoClear;
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        r.autoClear = false;
+        r.setRenderTarget(rt);
+        r.setClearColor(0x000000, 0);
+        r.clear(true, true, true);
+
+        // 1. Depth: the rest of the 3D in front of the footage, and the real
+        // scene's (a depth take's untorn surface, or the scan's depth-only copy).
+        const occ = this.realSceneOccluder(S);
+        const occWas = occ ? occ.visible : false;
+        if (occ) occ.visible = true;
+        const masks = lot.map((o) => o.layers.mask);
+        lot.forEach((o) => { o.layers.disable(LAYER.FRONT); o.layers.disable(LAYER.SCAN_FRONT); });
+        const skip = [];
+        this.scene.traverseVisible((o) => { if (o.userData.frame2D || o.isPoints || o.isLine || o.isSprite) skip.push(o); });
+        skip.forEach((o) => { o.visible = false; });
+        this.scene.overrideMaterial = this.depthOnly;
+        cam.layers.set(LAYER.FRONT);
+        r.render(this.scene, cam);
+        this.scene.overrideMaterial = null;
+        skip.forEach((o) => { o.visible = true; });
+        lot.forEach((o, i) => { o.layers.mask = masks[i]; });
+        if (occ) occ.visible = occWas;
+
+        // 2. This lot, against that (the other lot's left out).
+        const others = all.filter((o) => !lot.includes(o));
+        others.forEach((o) => o.layers.disable(LAYER.AT_DEPTH));
+        cam.layers.set(LAYER.AT_DEPTH);
+        r.render(this.scene, cam);
+        others.forEach((o) => o.layers.enable(LAYER.AT_DEPTH));
+
+        const setQuad = (q, under = null) => {
+            const u = q.material.uniforms;
+            u.tObj.value = rt.texture;
+            u.tUnder.value = under;
+            u.tMask.value = mask;
+            u.uHasMask.value = mask ? 1 : 0;
+        };
+        // 3. No depth map under them: the frame without it, wherever they are.
+        if (cutMap && this.depthMap.mesh.visible) {
+            const under = this.frameUnderMap(size);
+            r.setRenderTarget(target);
+            setQuad(this.mapCutQuad, under);
+            this.mapCutQuad.render(r);
+        }
+        // 4. Over the frame.
+        r.setRenderTarget(target);
+        setQuad(this.atDepthQuad);
+        this.atDepthQuad.render(r);
+        r.setClearColor(prevClear, prevAlpha);
+        r.autoClear = prevAuto;
+        cam.layers.set(LAYER.FRONT);
+    }
+
+    /** What stands for the real scene's depth in scene `S` (objects at depth are behind it), or null. */
+    realSceneOccluder(S) {
+        return S?.rig?.solidOccluder || S?.rig?.occluder || null;
     }
 
     /**
@@ -2615,6 +2852,21 @@ export default class Engine {
     }
 
     /** The footage alone, full frame, into its own target: what a matte shows over hidden footage. */
+    /** The frame as the footage's scene draws it without the Depth map: the footage (as shown) over the backdrop. */
+    frameUnderMap(size) {
+        if (!this.underMapRT) this.underMapRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+        if (this.underMapRT.width !== size.x || this.underMapRT.height !== size.y) this.underMapRT.setSize(size.x, size.y);
+        const r = this.renderer;
+        r.setRenderTarget(this.underMapRT);
+        r.setClearColor(this.backdrop || 0x000000, 1);
+        r.clear();
+        const mapWas = this.depthMap.mesh.visible;
+        this.depthMap.mesh.visible = false;
+        r.render(this.bgScene, this.bgCamera);
+        this.depthMap.mesh.visible = mapWas;
+        return this.underMapRT.texture;
+    }
+
     footageOnly(size) {
         if (!this.footRT) this.footRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
         if (this.footRT.width !== size.x || this.footRT.height !== size.y) this.footRT.setSize(size.x, size.y);
@@ -2633,6 +2885,76 @@ export default class Engine {
     }
 
     /** The runner for a quad tree effect or window, made on first use. */
+    linesRunner(id) {
+        let l = this.linesFx.get(id);
+        if (!l) { l = new LinesRunner(this.renderer); this.linesFx.set(id, l); }
+        return l;
+    }
+
+    /** The 3D in front of the footage as a G-buffer, drawn once a frame (or for `only` one manifold). */
+    sceneGBuffer(cam, only = null) {
+        if (!this.gbuffer) this.gbuffer = new SceneGBuffer(this.renderer);
+        // Objects at depth are behind the real scene's depth there too.
+        return this.gbuffer.render(this.scene, cam, {
+            only, key: only ? null : `all:${this.drawNo}`, realScene: this.realSceneOccluder(this.composeScene),
+        });
+    }
+
+    /**
+     * What is laid over the frame (2D text, pictures, visualizers) as
+     * coverage (alpha, glyphs and all), once a frame; null when there is
+     * none. A manifold's own lines and fill stay under it.
+     */
+    flatCover(cam) {
+        if (this.flatCoverAt === this.drawNo) return this.flatCoverTex;
+        this.flatCoverAt = this.drawNo;
+        const flat = [];
+        this.scene.traverseVisible((o) => { if (o.userData.frame2D) flat.push(o); });
+        this.flatCoverTex = null;
+        if (!flat.length) return null;
+        const r = this.renderer;
+        const size = r.getDrawingBufferSize(new THREE.Vector2());
+        if (!this.flatRT) this.flatRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+        if (this.flatRT.width !== size.x || this.flatRT.height !== size.y) this.flatRT.setSize(size.x, size.y);
+        const prevTarget = r.getRenderTarget();
+        const prevAuto = r.autoClear;
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        const masks = flat.map((o) => o.layers.mask);
+        flat.forEach((o) => { o.layers.mask = 1 << LAYER.FLAT_LAST; });
+        r.setRenderTarget(this.flatRT);
+        r.setClearColor(0x000000, 0);
+        r.autoClear = false;
+        r.clear(true, true, true);
+        cam.layers.set(LAYER.FLAT_LAST);
+        r.render(this.scene, cam);
+        cam.layers.set(LAYER.FRONT);
+        flat.forEach((o, i) => { o.layers.mask = masks[i]; });
+        r.setClearColor(prevClear, prevAlpha);
+        r.autoClear = prevAuto;
+        r.setRenderTarget(prevTarget);
+        this.flatCoverTex = this.flatRT.texture;
+        return this.flatCoverTex;
+    }
+
+    /** Each manifold with lines of its own: found on it alone (what is in front hides them), drawn over the frame. */
+    drawObjectLines(cam, out, t) {
+        const outW = this.project.output?.width || 1440;
+        this.objectLines.forEach((a) => {
+            const g = this.sceneGBuffer(cam, a.manifold);
+            // Held off the mattes as the object is: the take's holdouts, every matte, or none.
+            const mode = matteModeOf(a.p);
+            const hold = mode === 'over' ? null : mode === 'hidden' ? (this.hideOn ? this.hideMask.holdRT.texture : null) : this.composeHold;
+            const res = this.linesRunner(`obj:${a.obj.id}`).run({
+                src: out, gbuffer: g, params: a.p, outW, time: t, hold, over: this.flatCover(cam), lumaOnSurface: true,
+            });
+            this.renderer.setRenderTarget(out);
+            this.windows.blit(res.texture);
+        });
+        // The next whole-scene G-buffer is drawn afresh.
+        if (this.gbuffer) this.gbuffer.key = null;
+    }
+
     qtRunner(id) {
         let q = this.qtFx.get(id);
         if (!q) { q = new QuadTreeFx(this.renderer); this.qtFx.set(id, q); }
@@ -2760,9 +3082,26 @@ export default class Engine {
         const outW = out.width || 1440;
         const outH = out.height || 1080;
         let cur = src;
-        list.forEach(({ obj, p, kind }) => {
+        list.forEach(({
+            obj, p, kind, target,
+        }) => {
             // In place: the picture stays where it is.
             if (kind === 'blobs') { this.runBlobs(obj, p, cur, t); return; }
+            if (kind === 'lines') {
+                // The 3D's outlines and folds where the picture is the 3D scene's (the
+                // program, or the base track's); a video track's picture has only its own.
+                const on3d = p.edgeSource !== 'picture' && this.composeCam && this.composeScene
+                    && (target === 'program' || target === this.composeBaseTrack);
+                cur = this.linesRunner(obj.id).run({
+                    src: cur,
+                    gbuffer: on3d ? this.sceneGBuffer(this.composeCam) : null,
+                    params: p,
+                    outW,
+                    time: t,
+                    hold: on3d ? this.composeHold : null,
+                });
+                return;
+            }
             cur = kind === 'qt'
                 ? this.qtRunner(obj.id).run({
                     src: cur, params: { ...p, qt_mix: p.qt_mix ?? 1 }, outW, outH, time: t,
@@ -3081,6 +3420,10 @@ export default class Engine {
         // Quad trees and pixel sorts on the base track's picture (a take or
         // stage), before the plain video layers go over it.
         const fxOn = (target) => this.pictureFx.filter((e) => e.target === target);
+        // Manifolds' own lines, over the 3D as it is drawn (before any effect on its picture).
+        this.composeBaseTrack = baseTrack;
+        this.composeHold = hold ? this.holdout.holdRT.texture : null;
+        if (out && drawScene && this.objectLines.length) this.drawObjectLines(cam, out, frame.t);
         if (out && baseTrack) this.applyPictureFx(fxOn(baseTrack), out, frame.t);
 
         // Plain video layers over the composite, before the effects.
