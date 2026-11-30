@@ -3,7 +3,8 @@
 // clip's file (lib/mp4Frames) rather than from seeking <video> elements;
 // every controller and the spectrum are read for the exact frame time, so
 // the export is what the preview showed. The program's sound is the same
-// offline mix the transport plays.
+// offline mix the transport plays. A still (openStills) is one such frame,
+// drawn as large as the GPU allows, for a PNG.
 
 import * as THREE from 'three';
 import {
@@ -39,6 +40,197 @@ async function pickAudioCodec(rate, channels) {
         } catch (e) { /* next */ }
     }
     return null;
+}
+
+/**
+ * The pictures behind the program over [t0, t1), on their exact frames:
+ * WebCodecs decoders for every clip's file (and a bounce's reversed take),
+ * the screens' own decoders, and the mattes and depth a take needs.
+ * `prepare(t)` readies timeline time `t` and resolves to the decoded
+ * pictures by media id, for renderAt's `exportFrame`; `close()` frees it all.
+ */
+export async function openFrameSource(engine, project, t0, t1) {
+    const media = new Map(project.media.map((m) => [m.id, m]));
+    const used = new Map();
+    project.clips.forEach((c) => {
+        const m = media.get(c.mediaId);
+        const tr = project.tracks.find((t) => t.id === c.trackId);
+        if (!m || tr?.kind !== 'video' || m.kind === 'stage') return;
+        if (clipEnd(c) <= t0 || c.start >= t1) return;
+        const u = used.get(m.id) || { media: m, back: false };
+        if (c.loop === 'bounce') u.back = true;
+        used.set(m.id, u);
+    });
+    const readers = new Map();
+    await Promise.all(Array.from(used.values()).map(async (u) => {
+        const url = await mediaUrl(u.media);
+        const fwd = url ? await Mp4FrameReader.open(url) : null;
+        const rev = fwd && u.back && u.media.kind === 'take' ? await Mp4FrameReader.open(`${takeBase(u.media.src.take)}_rev.mp4`) : null;
+        // Made on the first decoded picture: three uploads a VideoFrame only
+        // through a VideoTexture.
+        readers.set(u.media.id, { fwd, rev, tex: null, el: null });
+    }));
+
+    // Screens decode their own pictures.
+    const adapters = [];
+    engine.scenes.forEach((s) => s.adapters.forEach((a) => { if (a.openExport) adapters.push(a); }));
+    await Promise.all(adapters.map((a) => a.openExport()));
+
+    const prepare = async (t) => {
+        const frame = makeFrame(project, t, engine.analysis);
+        const prog = programAt(project, t, (tr) => resolveTrack(tr, frame).visible !== false);
+        const shown = [prog.base, ...prog.overlays].filter((x) => x && x.media.kind !== 'stage');
+        const ready = new Map();
+        for (const x of shown) {
+            const r = readers.get(x.media.id);
+            const st = clipSourceTime(x.clip, x.media, t);
+            if (!r || !st) continue;
+            let vf = null;
+            if (r.fwd) {
+                if (st.dir < 0 && r.rev) {
+                    const nF = r.fwd.frameCount;
+                    const nR = r.rev.frameCount;
+                    const k = r.fwd.indexAt(st.time);
+                    const xr = nF > 1 ? (k * (nR - 1)) / (nF - 1) : 0;
+                    // eslint-disable-next-line no-await-in-loop
+                    vf = await r.rev.frame(Math.max(0, Math.min(nR - 1, nR - 1 - Math.round(xr))));
+                } else {
+                    // eslint-disable-next-line no-await-in-loop
+                    vf = await r.fwd.frameAt(st.time);
+                }
+            }
+            if (vf) {
+                if (!r.tex) {
+                    r.tex = new THREE.VideoTexture(vf);
+                    r.tex.colorSpace = THREE.SRGBColorSpace;
+                    r.tex.minFilter = THREE.LinearFilter;
+                    r.tex.magFilter = THREE.LinearFilter;
+                }
+                r.tex.image = vf;
+                r.tex.needsUpdate = true;
+                ready.set(x.media.id, r.tex);
+            } else {
+                // No decoder for this file: seek the preview's element.
+                const it = engine.pool.get(x.media);
+                if (it) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await new Promise((res) => {
+                        if (Math.abs(it.el.currentTime - st.time) < 1 / 240 && it.el.readyState >= 2) { res(); return; }
+                        const tm = setTimeout(res, 2000);
+                        it.el.addEventListener('seeked', () => { clearTimeout(tm); res(); }, { once: true });
+                        it.el.currentTime = st.time;
+                    });
+                    it.tex.needsUpdate = true;
+                    ready.set(x.media.id, it.tex);
+                }
+            }
+        }
+        // Mattes on their exact frame.
+        const base = prog.base;
+        if (base?.media.kind === 'take') {
+            const scene = project.scenes.find((s) => s.take === base.media.src.take);
+            const rig = engine.rig(scene?.id);
+            const takeObj = project.objects.find((o) => o.sceneId === scene?.id && o.type === 'take');
+            // Objects hidden behind the mattes want them all, holdouts or not.
+            const hiding = project.objects.some((o) => o.sceneId === scene?.id && o.params?.matteHold === 'hidden');
+            const holding = takeObj?.params.mattesOn !== false;
+            if (rig?.track && !rig.track.unsolved && (holding || hiding)) {
+                const st = clipSourceTime(base.clip, base.media, t);
+                const hold = takeObj?.extra?.matteHoldout || {};
+                const all = mattesFor(scene.take).map((m) => m.id);
+                const ids = holding ? all.filter((id) => hold[id] !== false) : [];
+                if (holding) project.objects.forEach((o) => { if (o.sceneId === scene.id && o.type === 'window' && o.params.matte) ids.push(o.params.matte); });
+                if (hiding) ids.push(...all);
+                if (ids.length && st) {
+                    engine.mattes.set(scene.take, mattesFor(scene.take));
+                    const idx = Math.max(0, Math.min(rig.track.frame_count - 1, Math.floor(st.time * rig.track.fps + 1e-3)));
+                    await engine.mattes.exact(Array.from(new Set(ids)), idx, st.dir < 0);
+                }
+            }
+        }
+        // A depth take's depth on its exact frame.
+        if (base?.media.kind === 'take') {
+            const scene = project.scenes.find((s) => s.take === base.media.src.take);
+            const rig = engine.rig(scene?.id);
+            const st = clipSourceTime(base.clip, base.media, t);
+            if (rig?.isDepth && st) await rig.ready(st.time);
+        }
+        await Promise.all(adapters.map((a) => a.exportFrame(t)));
+        return ready;
+    };
+
+    const close = () => {
+        readers.forEach((r) => { r.fwd?.close(); r.rev?.close(); r.tex?.dispose(); });
+        adapters.forEach((a) => a.closeExport());
+    };
+    return { prepare, close };
+}
+
+/** The supersampling an export draws at: 2× up to about 1080p's 4×, else none. */
+export const supersampleFor = (w, h) => (w * h <= 3_600_000 ? SS : 1);
+
+/**
+ * The largest picture the GPU and browser will draw: `side`, its longest
+ * side, and `pixels`, its area. Chrome quietly shrinks a WebGL canvas past
+ * about 33 megapixels however large its textures may be, so this asks for
+ * a huge drawing buffer once and sees what it got.
+ */
+export function stillLimit(engine) {
+    if (engine.stillLimit) return engine.stillLimit;
+    const r = engine.renderer;
+    const gl = r?.getContext?.();
+    if (!gl) return { side: 4096, pixels: 4096 * 4096 };
+    const side = Math.min(r.capabilities?.maxTextureSize || 8192, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 8192, ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+    const size = r.getSize(new THREE.Vector2());
+    const ratio = r.getPixelRatio();
+    r.setPixelRatio(1);
+    r.setSize(side, side, false);
+    const pixels = gl.drawingBufferWidth * gl.drawingBufferHeight;
+    r.setPixelRatio(ratio);
+    r.setSize(size.x, size.y, false);
+    engine.dirty = true;
+    engine.stillLimit = { side, pixels };
+    return engine.stillLimit;
+}
+
+/** Whether a w×h still, drawn at `ss`× and scaled down, fits `stillLimit`. */
+export const stillFits = (limit, w, h, ss = 1) => Math.max(w, h) * ss <= limit.side && w * h * ss * ss <= limit.pixels;
+
+/**
+ * A still renderer over the whole timeline: `render(t, w, h, ss)` draws
+ * timeline time `t` as the export would (the program, no editing furniture,
+ * every picture on its exact frame) into a new w×h canvas. Renders run one
+ * at a time; the live view pauses while one draws. `close()` when done.
+ */
+export async function openStills(engine, project, t0 = 0, t1 = Infinity) {
+    const source = await openFrameSource(engine, project, t0, t1);
+    let chain = Promise.resolve();
+    const render = (t, w, h, ss = 1) => {
+        const job = chain.then(async () => {
+            engine.beginExport(w * ss, h * ss, ss);
+            try {
+                const gl = engine.renderer.getContext();
+                if (gl.drawingBufferWidth !== w * ss || gl.drawingBufferHeight !== h * ss) {
+                    throw new Error(`${w * ss}×${h * ss} is more than this browser will draw (it gave ${gl.drawingBufferWidth}×${gl.drawingBufferHeight}).`);
+                }
+                const ready = await source.prepare(t);
+                engine.renderAt(t, { dt: 0, playing: true, exporting: true, exportFrame: (id) => ready.get(id) || null });
+                const out = document.createElement('canvas');
+                out.width = w;
+                out.height = h;
+                const ctx = out.getContext('2d', { alpha: false });
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(engine.renderer.domElement, 0, 0, w, h);
+                return out;
+            } finally {
+                engine.endExport();
+            }
+        });
+        chain = job.catch(() => {});
+        return job;
+    };
+    return { render, close: () => chain.then(() => source.close()) };
 }
 
 /**
@@ -93,33 +285,8 @@ export async function exportProject({
     }
     const audioCodec = pcm ? await pickAudioCodec(pcm.sampleRate, pcm.channels) : null;
 
-    // Decoders for every picture the range needs.
     onProgress(0, 'Opening footage…');
-    const media = new Map(project.media.map((m) => [m.id, m]));
-    const used = new Map();
-    project.clips.forEach((c) => {
-        const m = media.get(c.mediaId);
-        const tr = project.tracks.find((t) => t.id === c.trackId);
-        if (!m || tr?.kind !== 'video' || m.kind === 'stage') return;
-        if (clipEnd(c) <= t0 || c.start >= t1) return;
-        const u = used.get(m.id) || { media: m, back: false };
-        if (c.loop === 'bounce') u.back = true;
-        used.set(m.id, u);
-    });
-    const readers = new Map();
-    await Promise.all(Array.from(used.values()).map(async (u) => {
-        const url = await mediaUrl(u.media);
-        const fwd = url ? await Mp4FrameReader.open(url) : null;
-        const rev = fwd && u.back && u.media.kind === 'take' ? await Mp4FrameReader.open(`${takeBase(u.media.src.take)}_rev.mp4`) : null;
-        // Made on the first decoded picture: three uploads a VideoFrame only
-        // through a VideoTexture.
-        readers.set(u.media.id, { fwd, rev, tex: null, el: null });
-    }));
-
-    // Screens decode their own pictures.
-    const adapters = [];
-    engine.scenes.forEach((s) => s.adapters.forEach((a) => { if (a.openExport) adapters.push(a); }));
-    await Promise.all(adapters.map((a) => a.openExport()));
+    const source = await openFrameSource(engine, project, t0, t1);
 
     const ntsc = Math.abs(fps * 1.001 - Math.round(fps * 1.001)) < 1e-3;
     const timescale = Number.isInteger(fps) ? fps : ntsc ? Math.round(fps * 1001) : 90000;
@@ -161,7 +328,7 @@ export async function exportProject({
         }
     };
 
-    const ss = w * h <= 3_600_000 ? SS : 1;
+    const ss = supersampleFor(w, h);
     const down = document.createElement('canvas');
     down.width = w;
     down.height = h;
@@ -180,88 +347,8 @@ export async function exportProject({
         for (let i = 0; i < total; i++) {
             if (cancelled() || failed) break;
             const t = t0 + i / fps;
-            const frame = makeFrame(project, t, engine.analysis);
-            const prog = programAt(project, t, (tr) => resolveTrack(tr, frame).visible !== false);
-            const shown = [prog.base, ...prog.overlays].filter((x) => x && x.media.kind !== 'stage');
-            const ready = new Map();
-            for (const x of shown) {
-                const r = readers.get(x.media.id);
-                const st = clipSourceTime(x.clip, x.media, t);
-                if (!r || !st) continue;
-                let vf = null;
-                if (r.fwd) {
-                    if (st.dir < 0 && r.rev) {
-                        const nF = r.fwd.frameCount;
-                        const nR = r.rev.frameCount;
-                        const k = r.fwd.indexAt(st.time);
-                        const xr = nF > 1 ? (k * (nR - 1)) / (nF - 1) : 0;
-                        // eslint-disable-next-line no-await-in-loop
-                        vf = await r.rev.frame(Math.max(0, Math.min(nR - 1, nR - 1 - Math.round(xr))));
-                    } else {
-                        // eslint-disable-next-line no-await-in-loop
-                        vf = await r.fwd.frameAt(st.time);
-                    }
-                }
-                if (vf) {
-                    if (!r.tex) {
-                        r.tex = new THREE.VideoTexture(vf);
-                        r.tex.colorSpace = THREE.SRGBColorSpace;
-                        r.tex.minFilter = THREE.LinearFilter;
-                        r.tex.magFilter = THREE.LinearFilter;
-                    }
-                    r.tex.image = vf;
-                    r.tex.needsUpdate = true;
-                    ready.set(x.media.id, r.tex);
-                } else {
-                    // No decoder for this file: seek the preview's element.
-                    const it = engine.pool.get(x.media);
-                    if (it) {
-                        // eslint-disable-next-line no-await-in-loop
-                        await new Promise((res) => {
-                            if (Math.abs(it.el.currentTime - st.time) < 1 / 240 && it.el.readyState >= 2) { res(); return; }
-                            const tm = setTimeout(res, 2000);
-                            it.el.addEventListener('seeked', () => { clearTimeout(tm); res(); }, { once: true });
-                            it.el.currentTime = st.time;
-                        });
-                        it.tex.needsUpdate = true;
-                        ready.set(x.media.id, it.tex);
-                    }
-                }
-            }
-            // Mattes on their exact frame.
-            const base = prog.base;
-            if (base?.media.kind === 'take') {
-                const scene = project.scenes.find((s) => s.take === base.media.src.take);
-                const rig = engine.rig(scene?.id);
-                const takeObj = project.objects.find((o) => o.sceneId === scene?.id && o.type === 'take');
-                // Objects hidden behind the mattes want them all, holdouts or not.
-                const hiding = project.objects.some((o) => o.sceneId === scene?.id && o.params?.matteHold === 'hidden');
-                const holding = takeObj?.params.mattesOn !== false;
-                if (rig?.track && !rig.track.unsolved && (holding || hiding)) {
-                    const st = clipSourceTime(base.clip, base.media, t);
-                    const hold = takeObj?.extra?.matteHoldout || {};
-                    const all = mattesFor(scene.take).map((m) => m.id);
-                    const ids = holding ? all.filter((id) => hold[id] !== false) : [];
-                    if (holding) project.objects.forEach((o) => { if (o.sceneId === scene.id && o.type === 'window' && o.params.matte) ids.push(o.params.matte); });
-                    if (hiding) ids.push(...all);
-                    if (ids.length && st) {
-                        engine.mattes.set(scene.take, mattesFor(scene.take));
-                        const idx = Math.max(0, Math.min(rig.track.frame_count - 1, Math.floor(st.time * rig.track.fps + 1e-3)));
-                        // eslint-disable-next-line no-await-in-loop
-                        await engine.mattes.exact(Array.from(new Set(ids)), idx, st.dir < 0);
-                    }
-                }
-            }
-            // A depth take's depth on its exact frame.
-            if (base?.media.kind === 'take') {
-                const scene = project.scenes.find((s) => s.take === base.media.src.take);
-                const rig = engine.rig(scene?.id);
-                const st = clipSourceTime(base.clip, base.media, t);
-                // eslint-disable-next-line no-await-in-loop
-                if (rig?.isDepth && st) await rig.ready(st.time);
-            }
             // eslint-disable-next-line no-await-in-loop
-            await Promise.all(adapters.map((a) => a.exportFrame(t)));
+            const ready = await source.prepare(t);
 
             engine.renderAt(t, { dt: i ? 1 / fps : 0, playing: true, exporting: true, exportFrame: (id) => ready.get(id) || null });
 
@@ -292,8 +379,7 @@ export async function exportProject({
         engine.endExport();
         try { encoder.close(); } catch (e) { /* closed */ }
         try { audioEncoder?.close(); } catch (e) { /* closed */ }
-        readers.forEach((r) => { r.fwd?.close(); r.rev?.close(); r.tex?.dispose(); });
-        adapters.forEach((a) => a.closeExport());
+        source.close();
     }
     if (failed) throw failed;
     if (!done) { if (fileStream) await fileStream.close(); return null; }

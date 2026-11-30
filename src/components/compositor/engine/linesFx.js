@@ -7,7 +7,9 @@
 //                  material (instancing, skinning and morphs as they are);
 //                  manifolds with their own (their holes cut). Points, lines
 //                  and what is laid over the frame are left out; invisible
-//                  stand-ins only hide what is behind them. With `only` one
+//                  stand-ins only hide what is behind them; text, pictures
+//                  and visualizers in the scene only where they draw
+//                  something (cutout.js). With `only` one
 //                  manifold has coverage and the rest only hide it, for
 //                  lines on that object alone. Objects drawn at the
 //                  footage's depth (Layer: At depth) go last, behind the
@@ -19,14 +21,19 @@
 import * as THREE from 'three';
 import EdgeFx from '../../manifolds/engine/EdgeFx';
 import { LAYER } from '../../../lib/scanAssets/windows';
+import {
+    withCut, CUT_VERT_HEAD, CUT_VERT, CUT_FRAG_HEAD, CUT_FRAG,
+} from './cutout';
 
 const GBUFFER_VERT = /* glsl */`
 #include <common>
 #include <morphtarget_pars_vertex>
 #include <skinning_pars_vertex>
+${CUT_VERT_HEAD}
 varying vec3 vNormalV;
 varying float vDepth;
 void main() {
+    ${CUT_VERT}
     #include <beginnormal_vertex>
     #include <morphnormal_vertex>
     #include <skinbase_vertex>
@@ -41,9 +48,11 @@ void main() {
 }`;
 
 const GBUFFER_FRAG = /* glsl */`
+${CUT_FRAG_HEAD}
 varying vec3 vNormalV;
 varying float vDepth;
 void main() {
+    ${CUT_FRAG}
     vec3 n = normalize(vNormalV) * (gl_FrontFacing ? 1.0 : -1.0);
     gl_FragColor = vec4(n.xy, vDepth, 1.0);
 }`;
@@ -90,7 +99,8 @@ export class SceneGBuffer {
             else use = only ? this.occluder : this.material;
             if (!use) { hidden.push(o); return; }
             swapped.push([o, o.material]);
-            o.material = use;
+            // Text, pictures and visualizers in the scene: only where they draw something (cutout.js).
+            o.material = withCut(use, o);
             if (realScene && o.layers.isEnabled(LAYER.AT_DEPTH)) deep.push(o);
         });
         hidden.forEach((o) => { o.visible = false; });

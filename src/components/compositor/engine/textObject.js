@@ -405,8 +405,8 @@ export default class TextObject {
         }
         // Turned square to the camera in update; otherwise placed by its corners.
         if (!flat && !p.faceCamera) this.unplace2D();
-        // Over the frame, 2D objects stack in their order (frameRank, set by the engine).
-        this.mesh.renderOrder = flat ? 100000 + (this.frameRank || 0) : 0;
+        // Over the frame it is drawn on its own, in its place in the Layers (Engine.runStack).
+        this.mesh.renderOrder = 0;
         // Not part of the 3D scene, as a glow from the 3D objects alone sees it.
         this.mesh.userData.frame2D = flat;
         [this.lit, this.basic].forEach((m) => { m.opacity = Math.max(0, Math.min(1, p.opacity ?? 1)); });

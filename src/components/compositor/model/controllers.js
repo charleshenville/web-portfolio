@@ -14,9 +14,10 @@
 //   switch   named states, cut between in the timeline lane (by hand or by
 //            the auto-cut tools); linking to one picks the state it is on in
 //   logic    a switch worked out from others: On when its inputs (each a
-//            switch or another logic in a chosen state, optionally NOT-ed)
-//            combine to true under AND, OR or XOR. Anything that can follow
-//            a switch can follow one.
+//            switch or another logic in a chosen state, or a number signal
+//            (keyframes, an expression, an LFO, a kick or band) compared
+//            with a number: > ≥ < ≤ = ≠; optionally NOT-ed) combine to true under AND, OR or XOR.
+//            Anything that can follow a switch can follow one.
 //   text     a switch whose states are pieces of text, cut the same way;
 //            a text variable shows the one it is on (and anything that can
 //            follow a switch can follow it).
@@ -29,6 +30,9 @@
 import { kickEnvelope, kickHits, kickLevelAt } from '../../../lib/protagonist/kicks';
 import { modulate, MOD_DEFAULTS } from '../../../lib/scanAssets/modulate';
 import { bpmOr } from './tempo';
+import {
+    EASES, ease, segmentEase,
+} from './easing';
 
 export const CONTROLLER_COLORS = ['#ecebe6', '#e8553d', '#e8c547', '#6fd3ff', '#9b7bff', '#5fd39a', '#ff7bd0', '#ffb347'];
 
@@ -107,8 +111,13 @@ export const CONTROLLER_TYPES = {
         params: [
             {
                 key: 'interp', label: 'Between keys', type: 'select', def: 'linear',
-                options: [['linear', 'Linear'], ['smooth', 'Smooth'], ['hold', 'Hold']],
+                options: EASES,
+                hint: 'How the value travels from one key to the next, unless a key sets its own (right-click it in the lane). Cubic bezier is CSS\u2019s cubic-bezier(x1, y1, x2, y2): x is time, held to 0..1; y may leave it to overshoot.',
             },
+            num('bx1', 'Bezier x1', 0, 1, 0.01, 0.42, { when: (p) => p.interp === 'bezier' }),
+            num('by1', 'Bezier y1', -1, 2, 0.01, 0, { when: (p) => p.interp === 'bezier' }),
+            num('bx2', 'Bezier x2', 0, 1, 0.01, 0.58, { when: (p) => p.interp === 'bezier' }),
+            num('by2', 'Bezier y2', -1, 2, 0.01, 1, { when: (p) => p.interp === 'bezier' }),
         ],
     },
     switch: {
@@ -265,8 +274,12 @@ function lfoAt(p, t, tempo) {
     }
 }
 
-/** Keys sorted by time; held before the first and after the last. */
-export function keysAt(keys, t, interp = 'linear') {
+/**
+ * Keys sorted by time; held before the first and after the last. Between
+ * two, the first key's own transition if it has one (`ease`), else `interp`
+ * (the controller's), a bezier's points from `params` (model/easing.js).
+ */
+export function keysAt(keys, t, interp = 'linear', params = null) {
     if (!keys || !keys.length) return 0;
     if (t <= keys[0].t) return keys[0].v;
     const last = keys[keys.length - 1];
@@ -279,10 +292,50 @@ export function keysAt(keys, t, interp = 'linear') {
     }
     const a = keys[lo];
     const b = keys[hi];
-    if (interp === 'hold') return a.v;
-    let f = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0;
-    if (interp === 'smooth') f = f * f * (3 - 2 * f);
-    return a.v + (b.v - a.v) * f;
+    const { kind, bez } = segmentEase(a, interp, params);
+    if (kind === 'hold') return a.v;
+    const f = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0;
+    return a.v + (b.v - a.v) * ease(kind, f, bez);
+}
+
+// How a Logic compares a keyframes input's value with its number. = and ≠
+// count within ± the input's tolerance (`tol`).
+export const LOGIC_CMPS = [
+    ['gt', '>'], ['gte', '\u2265'], ['lt', '<'], ['lte', '\u2264'], ['eq', '='], ['ne', '\u2260'],
+];
+export const LOGIC_TOL = 0.005;
+
+const NUMBER_TYPES = new Set(['keys', 'expr', 'lfo', 'kick', 'band']);
+
+/** Whether a controller can be a Logic's number input (its 0..1 value compared, not a state): any but a switch. */
+export const isNumberInput = (c) => NUMBER_TYPES.has(c?.type);
+
+/** A keyframes controller's value at `t`, 0..1, as anything linked to it reads. */
+const keysValue = (c, t) => Math.max(0, Math.min(1, keysAt(c.keys, t, c.params?.interp, c.params)));
+
+/**
+ * A number input's value at `t`, 0..1. Those that read the soundtrack find
+ * it on `lookup.ctx` (model/resolve's frame puts it there); without it they
+ * read as silence.
+ */
+function numberAt(c, t, lookup, seen) {
+    if (c.type === 'keys') return keysValue(c, t);
+    // eslint-disable-next-line no-use-before-define
+    return controllerValue(c, t, lookup?.ctx || null, lookup, seen);
+}
+
+/** Whether `v` meets a Logic number input's condition (`cmp` against `value`). */
+export function compareInput(inp, v) {
+    const x = Number.isFinite(inp.value) ? inp.value : 0.5;
+    const tol = Number.isFinite(inp.tol) ? Math.max(0, inp.tol) : LOGIC_TOL;
+    switch (inp.cmp) {
+        case 'gte': return v >= x;
+        case 'lt': return v < x;
+        case 'lte': return v <= x;
+        case 'eq': return Math.abs(v - x) <= tol;
+        case 'ne': return Math.abs(v - x) > tol;
+        default: return v > x;
+    }
 }
 
 /**
@@ -297,9 +350,11 @@ export function logicAt(ctrl, t, lookup, seen = new Set()) {
     let on = 0;
     (ctrl.inputs || []).forEach((inp) => {
         const c = lookup(inp.controller);
-        if (!isSwitch(c)) return;
+        let v;
+        if (isNumberInput(c)) v = compareInput(inp, numberAt(c, t, lookup, seen));
         // eslint-disable-next-line no-use-before-define
-        let v = switchAt(c, t, lookup, seen) === (Number.isInteger(inp.state) ? inp.state : 1);
+        else if (isSwitch(c)) v = switchAt(c, t, lookup, seen) === (Number.isInteger(inp.state) ? inp.state : 1);
+        else return;
         if (inp.not) v = !v;
         count++;
         if (v) on++;
@@ -388,7 +443,7 @@ export function controllerValue(ctrl, t, ctx, lookup = null, seen = undefined) {
             return Math.max(0, Math.min(1, (v - (p.floor ?? 0)) / span));
         }
         case 'lfo': return lfoAt(p, t, ctx?.tempo);
-        case 'keys': return Math.max(0, Math.min(1, keysAt(ctrl.keys, t, p.interp)));
+        case 'keys': return Math.max(0, Math.min(1, keysAt(ctrl.keys, t, p.interp, p)));
         case 'switch':
         case 'text': {
             const n = Math.max(1, (ctrl.states?.length || 1) - 1);
@@ -408,22 +463,94 @@ export function textAt(ctrl, t, lookup = null) {
 }
 
 /**
- * A Logic's state as cuts, `[{ t, s }]` from 0: it can only change where one
- * of the switches it reads (however deep) cuts, so those are the only times
- * it needs working out at.
+ * Where keyframes `keys` (sorted) pass level `x`: the times between two keys
+ * it crosses it at. A held stretch only steps at its end (a cut there, as
+ * for any key). Every other transition is followed along its curve, which a
+ * bezier can take past either key and back, so a stretch may cross more
+ * than once: it is sampled, and each sign change halved down to its time.
  */
-export function logicCuts(ctrl, lookup) {
+function crossings(keys, interp, x, out, params = null) {
+    for (let i = 0; i + 1 < keys.length; i++) {
+        const a = keys[i];
+        const b = keys[i + 1];
+        if (b.t <= a.t) continue;
+        const { kind, bez } = segmentEase(a, interp, params);
+        if (kind === 'hold') continue;
+        const v = (f) => a.v + (b.v - a.v) * ease(kind, f, bez) - x;
+        const N = kind === 'linear' ? 1 : 48;
+        let f0 = 0;
+        let v0 = v(0);
+        for (let k = 1; k <= N; k++) {
+            const f1 = k / N;
+            const v1 = v(f1);
+            if (v0 * v1 < 0 || (v1 === 0 && k < N)) {
+                let lo = f0;
+                let hi = f1;
+                for (let j = 0; j < 40; j++) {
+                    const m = (lo + hi) / 2;
+                    if ((v(m) < 0) === (v0 < 0)) lo = m; else hi = m;
+                }
+                out.add(a.t + ((lo + hi) / 2) * (b.t - a.t));
+            }
+            f0 = f1;
+            v0 = v1;
+        }
+    }
+}
+
+/**
+ * A Logic's state as cuts, `[{ t, s }]` from 0: it can only change where one
+ * of the switches it reads (however deep) cuts, at a keyframe of a keyframes
+ * input, or where one passes its number, so it is worked out between those.
+ * Any other number input (an Expression, an LFO, the music) is looked at
+ * every `step` seconds up to `end`, each change narrowed to a millisecond.
+ */
+export function logicCuts(ctrl, lookup, { end = 0, step = 1 / 60 } = {}) {
     const times = new Set([0]);
+    let sampled = false;
     const walk = (c, seen) => {
         if (!c || seen.has(c.id)) return;
         seen.add(c.id);
         if (isCut(c)) (c.cuts || []).forEach((k) => times.add(Math.max(0, k.t)));
-        if (c.type === 'logic') (c.inputs || []).forEach((inp) => walk(lookup(inp.controller), seen));
+        if (c.type !== 'logic') return;
+        (c.inputs || []).forEach((inp) => {
+            const n = lookup(inp.controller);
+            if (!isNumberInput(n)) { walk(n, seen); return; }
+            if (n.type !== 'keys') { sampled = true; return; }
+            const keys = [...(n.keys || [])].sort((a, b) => a.t - b.t);
+            keys.forEach((k) => times.add(Math.max(0, k.t)));
+            const x = Number.isFinite(inp.value) ? inp.value : 0.5;
+            const tol = Number.isFinite(inp.tol) ? Math.max(0, inp.tol) : LOGIC_TOL;
+            const levels = inp.cmp === 'eq' || inp.cmp === 'ne' ? [x - tol, x + tol] : [x];
+            levels.forEach((l) => crossings(keys, n.params?.interp, l, times, n.params));
+        });
     };
     walk(ctrl, new Set());
+    if (sampled && end > 0) {
+        const dt = Math.max(step, end / 20000);
+        const at = (t) => logicAt(ctrl, t, lookup);
+        let prev = at(0);
+        for (let t = dt; t < end + dt; t += dt) {
+            const cur = at(t);
+            if (cur !== prev) {
+                let lo = t - dt;
+                let hi = t;
+                while (hi - lo > 1e-3) {
+                    const m = (lo + hi) / 2;
+                    if (at(m) === prev) lo = m; else hi = m;
+                }
+                times.add(hi);
+                prev = cur;
+            }
+        }
+    }
+    const ts = Array.from(times).filter((t) => t >= 0).sort((a, b) => a - b);
     const out = [];
-    Array.from(times).sort((a, b) => a - b).forEach((t) => {
-        const s = logicAt(ctrl, t, lookup) ? 1 : 0;
+    ts.forEach((t, i) => {
+        // Between this change and the next (a value only touching its number
+        // there counts as passing it).
+        const probe = i + 1 < ts.length ? (t + ts[i + 1]) / 2 : t + 1;
+        const s = logicAt(ctrl, probe, lookup) ? 1 : 0;
         if (!out.length || out[out.length - 1].s !== s) out.push({ id: `${ctrl.id}_${t}`, t, s });
     });
     return out;

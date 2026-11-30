@@ -13,8 +13,8 @@
 //   - a subtle tiling noise over his fur (or everything), the protagonist's
 //     hull texture laid on triplanar in his bind pose, so it rides the skin.
 //
-// The rig itself (rig.js) is built procedurally; its defaults rebuild
-// headphone_cat_rig.glb exactly. This extends SackboyModel for what the two
+// The rig itself (rig.js) is built procedurally; its shape defaults rebuild
+// headphone_cat_rig.glb exactly (a new cat starts from CAT_LOOK, over them). This extends SackboyModel for what the two
 // share as is: the depth pass, the CPU-skinned wireframe and points, the
 // views, the fade and the kick nod.
 
@@ -177,6 +177,27 @@ export const CAT_BLEND_MENU = [['own', 'Edited pose'], ...Object.entries(CAT_POS
 // Every shape key is its own parameter, `sk_<name>`, added to the presets'.
 export const CAT_KEY_PARAMS = CAT_MORPHS.map((n) => `sk_${n}`);
 
+/**
+ * The cat a new one starts as: "Headphone cat bf" in the meowog project
+ * (compositor-projects/meowog.json), over the rig as exported. His look
+ * only - where he stands, his tempo and the face his controllers drive
+ * (eyes, tongue, mouth) stay the plain defaults.
+ */
+export const CAT_LOOK = {
+    // Shape.
+    headH: 0.87, headD: 0.91, headRound: 2.57,
+    mouthY: -0.47, mouthWeight: 1.21, tongueY: 0.66, tongueOutline: true, outlineWeight: 1.43,
+    glassesStyle: 'rect', glassesX: 0.05, hpSize: 1.01, bandThick: 1.4,
+    // Face: painted into his fur, blinking every 2 s.
+    faceMode: 'paint', faceEase: 0.04, blinkOn: true, blinkEvery: 2,
+    // A cocked left ear, and a nod with more swing.
+    earL: 7, nodOn: true, nodGroove: 0.74,
+    // Black crease lines when Wire is on.
+    wireMode: 'feature', wireAngle: 1, wireColorMode: 'solid', wireColor: '#000000', wireThickness: 0.0022,
+    // A light noise over his fur.
+    texOn: true, texRepeat: 0.935, texStrength: 0.15,
+};
+
 export const CAT_DEFAULTS = {
     posX: 0,
     posY: 0,
@@ -280,6 +301,8 @@ export const CAT_DEFAULTS = {
     texLevels: HULL_TEXTURE.levels,
     texResolution: HULL_TEXTURE.resolution,
     texDither: HULL_TEXTURE.dither,
+
+    ...CAT_LOOK,
 };
 
 /** The noise fields: [key, label, min, max, step]. */

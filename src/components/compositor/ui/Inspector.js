@@ -10,8 +10,10 @@ import {
 import {
     OBJECT_TYPES, paramDefs, TRACK_PARAMS, AUDIO_TRACK_PARAMS,
 } from '../model/schema';
+import { stackOf } from '../model/stack';
 import {
     CONTROLLER_TYPES, CONTROLLER_COLORS, controllerValue, switchAt, isSwitch, isCut, dependsOn, exprInput,
+    isNumberInput, LOGIC_CMPS, LOGIC_TOL,
 } from '../model/controllers';
 import { LOOP_MODES, clipEnd } from '../model/timeline';
 import { linksTo } from '../model/project';
@@ -39,6 +41,9 @@ import {
 } from './Maths';
 import SoundSplineEditor from './SoundSpline';
 import ManifoldPanel from './ManifoldPanel';
+import GradePanel from './GradePanel';
+import EaseCurve from './EaseCurve';
+import { paramsBezier } from '../model/easing';
 import { variableLabel } from '../model/globals';
 import { useComp, useTick } from './context';
 import { ICONS } from './Sidebar';
@@ -719,17 +724,18 @@ function ObjectInspector({ obj }) {
     const Icon = ICONS[obj.type] || Circle;
     const p = obj.params;
     const isScreen = obj.type === 'prop' && comp.library.assets.find((a) => a.id === p.assetId)?.category === 'screen';
-    const effectIndex = !obj.sceneId ? comp.project.objects.filter((o) => !o.sceneId).findIndex((o) => o.id === obj.id) : -1;
+    // In the layers (an effect, or a 2D object): moved up (in front, later) or down there.
+    const inLayers = stackOf(comp.project).includes(obj.id);
     return (
         <>
             <div className={styles.insHead}>
                 <span className={styles.olIcon}><Icon size={13} /></span>
                 <input className={styles.insName} value={obj.name} onChange={(e) => comp.updateObject(obj.id, (o) => ({ ...o, name: e.target.value }), false, `name:${obj.id}`)} onBlur={comp.commit} />
                 <span className={styles.insKind}>{type.label}</span>
-                {effectIndex >= 0 && (
+                {inLayers && (
                     <>
-                        <button type="button" className={styles.olToggle} title="Earlier in the chain" onClick={() => comp.moveEffect(obj.id, -1)}><ArrowUp size={12} /></button>
-                        <button type="button" className={styles.olToggle} title="Later in the chain" onClick={() => comp.moveEffect(obj.id, 1)}><ArrowDown size={12} /></button>
+                        <button type="button" className={styles.olToggle} title="Up the layers: in front, later in the chain (])" onClick={() => comp.restack(obj.id, { by: 1 })}><ArrowUp size={12} /></button>
+                        <button type="button" className={styles.olToggle} title="Down the layers: behind, earlier in the chain ([)" onClick={() => comp.restack(obj.id, { by: -1 })}><ArrowDown size={12} /></button>
                     </>
                 )}
                 {!type.unique && (
@@ -742,6 +748,21 @@ function ObjectInspector({ obj }) {
             {type.groups.map((g) => {
                 if (g.screenOnly && !isScreen) return null;
                 if (g.when && !g.when(p)) return null;
+                if (g.panel === 'grade') {
+                    return (
+                        <Group key={`${obj.id}:${g.title}`} owner={obj.id} title={g.title} hint={g.hint}>
+                            <GradePanel
+                                defs={g.params}
+                                values={p}
+                                links={obj.links}
+                                owner={obj.id}
+                                patch={(ch, tag) => comp.updateObject(obj.id, (o) => ({ ...o, params: { ...o.params, ...ch } }), false, `pg:${obj.id}:${tag}`)}
+                                setLink={(key, l) => comp.setLink(obj.id, key, l)}
+                                commit={comp.commit}
+                            />
+                        </Group>
+                    );
+                }
                 const params = (g.params || []).filter((d) => !d.when || d.when(p));
                 const Custom = g.custom ? CUSTOM[g.custom] : null;
                 if (!params.length && !Custom) return null;
@@ -819,7 +840,7 @@ function SwitchTools({ ctrl }) {
         <>
             <Group owner={ctrl.id} id="states" title={ctrl.type === 'text' ? 'Texts' : 'States'}>
                 {ctrl.type === 'text' && (
-                    <p className={styles.hint}>Cut between texts in its lane. Show the current one with a text variable, as {'{{τ}}'}.</p>
+                    <p className={styles.hint}>Cut between texts in its lane. Show the current one with a text variable, as {'{{τ}}'}. A text can show values in turn: {'{{θ:1}}'}, or another text variable.</p>
                 )}
                 <Field label="Starts at">
                     <select
@@ -892,7 +913,7 @@ function SwitchTools({ ctrl }) {
                 <Field label="States">
                     <span style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                         {ctrl.states.map((s, i) => (
-                            <button key={i} type="button" className={`${styles.btn} ${use.includes(i) ? styles.btnOn : ''}`} style={{ height: 22 }} onClick={() => setUse(use.includes(i) ? use.filter((x) => x !== i) : [...use, i].sort())}>
+                            <button key={i} type="button" className={`${styles.btn} ${use.includes(i) ? styles.btnOn : ''}`} style={{ height: 22 }} onClick={() => setUse(use.includes(i) ? use.filter((x) => x !== i) : [...use, i].sort((a, b) => a - b))}>
                                 {s}
                             </button>
                         ))}
@@ -935,27 +956,41 @@ function KeyTools({ ctrl }) {
 
 const OP_WORD = { and: 'AND', or: 'OR', xor: 'XOR' };
 
-/** A Logic's inputs: each a Switch (or another Logic) in a state, optionally NOT-ed. */
+/**
+ * A Logic's inputs: each a Switch (or another Logic) in a state, or a number
+ * signal (Keyframes, an Expression, an LFO, the music) compared with a
+ * number; NOT flips any.
+ */
 function LogicTools({ ctrl }) {
     const comp = useComp();
     const all = comp.project.controllers;
     const lookup = (id) => all.find((c) => c.id === id);
     // Not itself, nor anything that already reads it: that would be a loop.
-    const choices = all.filter((c) => isSwitch(c) && !dependsOn(c, ctrl.id, lookup));
+    const choices = all.filter((c) => (isSwitch(c) || isNumberInput(c)) && !dependsOn(c, ctrl.id, lookup));
+    const groups = [
+        ['Switches', choices.filter(isSwitch)],
+        ['Keyframes', choices.filter((c) => c.type === 'keys')],
+        ['Expressions', choices.filter((c) => c.type === 'expr')],
+        ['LFOs and the music', choices.filter((c) => c.type === 'lfo' || c.type === 'kick' || c.type === 'band')],
+    ].filter(([, list]) => list.length);
     const inputs = ctrl.inputs || [];
     const setInputs = (fn) => comp.updateController(ctrl.id, (c) => ({ ...c, inputs: fn(c.inputs || []) }), true);
     const setInput = (i, patch) => setInputs((list) => list.map((x, j) => (j === i ? { ...x, ...patch } : x)));
     const onState = (c) => Math.min(1, (c?.states?.length || 1) - 1);
+    // What an input on `c` starts as: its On state, or above halfway.
+    const fresh = (c) => (isNumberInput(c) ? { controller: c.id, cmp: 'gt', value: 0.5 } : { controller: c.id, state: onState(c) });
     const add = () => {
         const c = choices.find((o) => !inputs.some((x) => x.controller === o.id)) || choices[0];
-        if (c) setInputs((list) => [...list, { controller: c.id, state: onState(c), not: false }]);
+        if (c) setInputs((list) => [...list, { ...fresh(c), not: false }]);
     };
     const word = OP_WORD[ctrl.params.op] || 'AND';
     return (
         <Group owner={ctrl.id} title="Inputs">
-            <p className={styles.hint}>Each input is a Switch in a state; NOT flips it.</p>
+            <p className={styles.hint}>Each input is a Switch in a state, or a value (Keyframes, an Expression, an LFO, the music) compared with a number from 0 to 1; NOT flips it.</p>
             {inputs.map((inp, i) => {
                 const c = lookup(inp.controller);
+                const num = isNumberInput(c);
+                const cmp = inp.cmp || 'gt';
                 return (
                     // eslint-disable-next-line react/no-array-index-key
                     <React.Fragment key={i}>
@@ -973,29 +1008,57 @@ function LogicTools({ ctrl }) {
                             <select
                                 className={styles.select}
                                 value={inp.controller}
-                                onChange={(e) => { const n = lookup(e.target.value); setInput(i, { controller: n.id, state: onState(n) }); }}
+                                onChange={(e) => {
+                                    const n = lookup(e.target.value);
+                                    // Same kind: keep the condition; else start afresh.
+                                    if (isNumberInput(n) === num) setInput(i, { controller: n.id, ...(num ? {} : { state: onState(n) }) });
+                                    else setInput(i, fresh(n));
+                                }}
                             >
                                 {!c && <option value={inp.controller}>(missing)</option>}
                                 {c && !choices.includes(c) && <option value={c.id}>{c.name}</option>}
-                                {choices.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+                                {groups.map(([label, list]) => <optgroup key={label} label={label}>{list.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</optgroup>)}
                             </select>
-                            <select
-                                className={styles.select}
-                                value={inp.state ?? onState(c)}
-                                onChange={(e) => setInput(i, { state: parseInt(e.target.value, 10) })}
-                                title="The state it has to be in"
-                            >
-                                {(c?.states || []).map((s, k) => <option key={s + k} value={k}>is {s}</option>)}
-                            </select>
+                            {num ? (
+                                <span style={{ display: 'flex', gap: 4, minWidth: 0 }}>
+                                    <select
+                                        className={styles.select}
+                                        style={{ width: 44, flex: 'none' }}
+                                        value={cmp}
+                                        onChange={(e) => setInput(i, { cmp: e.target.value })}
+                                        title="How its value compares with the number"
+                                    >
+                                        {LOGIC_CMPS.map(([k, sym]) => <option key={k} value={k}>{sym}</option>)}
+                                    </select>
+                                    <NumberBox value={Number.isFinite(inp.value) ? inp.value : 0.5} step={0.01} onCommit={(v) => setInput(i, { value: v })} />
+                                </span>
+                            ) : (
+                                <select
+                                    className={styles.select}
+                                    value={inp.state ?? onState(c)}
+                                    onChange={(e) => setInput(i, { state: parseInt(e.target.value, 10) })}
+                                    title="The state it has to be in"
+                                >
+                                    {(c?.states || []).map((s, k) => <option key={s + k} value={k}>is {s}</option>)}
+                                </select>
+                            )}
                             <button type="button" className={styles.olToggle} title="Remove input" onClick={() => setInputs((list) => list.filter((_, j) => j !== i))}><Trash2 size={12} /></button>
                         </div>
+                        {num && (cmp === 'eq' || cmp === 'ne') && (
+                            <div className={styles.logicRow}>
+                                <span />
+                                <span className={styles.rowLabel} title="= and ≠ count a value within this of the number as equal">Within ±</span>
+                                <NumberBox value={Number.isFinite(inp.tol) ? inp.tol : LOGIC_TOL} step={0.001} onCommit={(v) => setInput(i, { tol: Math.max(0, v) })} />
+                                <span />
+                            </div>
+                        )}
                     </React.Fragment>
                 );
             })}
             <div className={styles.wideRow}>
                 <button type="button" className={styles.btn} disabled={!choices.length} onClick={add}>Add input</button>
             </div>
-            {!choices.length && <p className={styles.hint}>Make a Switch first.</p>}
+            {!choices.length && <p className={styles.hint}>Make a Switch, Keyframes or an Expression first.</p>}
             {choices.length > 0 && inputs.length < 2 && <p className={styles.hint}>Needs two or more inputs.</p>}
         </Group>
     );
@@ -1108,11 +1171,17 @@ function ControllerInspector({ ctrl }) {
                         <ParamRow
                             key={d.key}
                             def={{ ...d }}
-                            value={ctrl.params[d.key]}
+                            value={ctrl.params[d.key] ?? d.def}
                             onChange={(v) => comp.updateController(ctrl.id, (c) => ({ ...c, params: { ...c.params, [d.key]: v } }), false, `cp:${ctrl.id}:${d.key}`)}
                             onCommit={comp.commit}
                         />
                     ))}
+                    {ctrl.type === 'keys' && (
+                        <div className={styles.wideRow} style={{ alignItems: 'center', gap: 10 }}>
+                            <EaseCurve kind={ctrl.params.interp || 'linear'} bez={paramsBezier(ctrl.params)} size={64} />
+                            <p className={styles.hint} style={{ margin: 0 }}>Between keys, unless a key sets its own: right-click it in the lane.</p>
+                        </div>
+                    )}
                 </Group>
             )}
             {isCut(ctrl) && <SwitchTools ctrl={ctrl} />}
@@ -1147,8 +1216,10 @@ function ControllerInspector({ ctrl }) {
 // ---- Clips, tracks, media -----------------------------------------------------------
 
 /**
- * Which camera a 3D clip films through: one, fixed, or whichever a Switch
- * picks state by state, so the Switch's cuts on the timeline cut the view.
+ * Which camera a 3D clip films through: one, fixed; whichever a Switch
+ * picks state by state, so the Switch's cuts on the timeline cut the view;
+ * or a blend of two, as far from the first to the second as a controller
+ * (keyframes, made for it) says.
  */
 function CameraPick({
     clip, media, cams, set,
@@ -1158,14 +1229,40 @@ function CameraPick({
     const sw = clip.cameraSwitch;
     const ctrl = sw && switches.find((c) => c.id === sw.controller);
     const fixed = clip.camera || (media.kind === 'take' ? 'solve' : (cams[0]?.id || ''));
+    const bl = clip.cameraBlend;
+    const blCtrl = bl && comp.project.controllers.find((c) => c.id === bl.controller);
+    const numbers = comp.project.controllers.filter(isNumberInput);
     const options = (
         <>
             {media.kind === 'take' && <option value="solve">The take&apos;s solve</option>}
             {cams.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </>
     );
-    const setSwitch = (v) => { set('cameraSwitch')(v); comp.commit(); };
+    const setSwitch = (v) => {
+        if (bl) set('cameraBlend')(undefined);
+        set('cameraSwitch')(v);
+        comp.commit();
+    };
     const pool = [...(media.kind === 'take' ? ['solve'] : []), ...cams.map((x) => x.id)];
+    const setBlend = (v) => { set('cameraBlend')(v); comp.commit(); };
+    // A blend from this camera to the next, by a Keyframes controller made
+    // for it: 0 at the clip's start, 1 two seconds in (or at its end), eased.
+    const startBlend = () => {
+        const from = fixed;
+        const to = pool.find((id) => id !== from) || from;
+        const c = comp.addController('keys');
+        const r = (v) => Math.round(v * 1000) / 1000;
+        const t0 = r(clip.start);
+        const t1 = r(clip.start + Math.min(2, clip.dur));
+        comp.updateController(c.id, () => ({
+            ...c,
+            name: 'Camera blend',
+            params: { ...c.params, interp: 'smooth' },
+            keys: [{ id: `${c.id}_k0`, t: t0, v: 0 }, { id: `${c.id}_k1`, t: t1, v: 1 }],
+        }), true);
+        if (sw) set('cameraSwitch')(undefined);
+        setBlend({ from, to, controller: c.id });
+    };
     const follow = (c, keep = true) => setSwitch({
         controller: c.id,
         map: Object.fromEntries(c.states.map((_, i) => [i, (keep && sw?.map?.[i]) || pool[i % Math.max(1, pool.length)]])),
@@ -1189,6 +1286,7 @@ function CameraPick({
                     onFollow={(c) => follow(c)}
                     onNew={newCameraSwitch}
                     onFixed={() => setSwitch(undefined)}
+                    onBlend={startBlend}
                     onClose={() => setMenu(null)}
                 />
             )}
@@ -1196,10 +1294,12 @@ function CameraPick({
             <Field label="Camera">
                 <select
                     className={styles.select}
-                    value={ctrl ? `switch:${ctrl.id}` : fixed}
+                    value={blCtrl ? 'blend' : ctrl ? `switch:${ctrl.id}` : fixed}
                     onChange={(e) => {
                         const v = e.target.value;
-                        if (v.startsWith('switch:')) {
+                        if (v === 'blend') {
+                            startBlend();
+                        } else if (v.startsWith('switch:')) {
                             const id = v.slice(7);
                             const c = switches.find((x) => x.id === id);
                             // Start each state on a camera of its own, in turn.
@@ -1208,6 +1308,7 @@ function CameraPick({
                             setSwitch({ controller: id, map });
                         } else {
                             if (sw) set('cameraSwitch')(undefined);
+                            if (bl) set('cameraBlend')(undefined);
                             set('camera')(v);
                             comp.commit();
                         }
@@ -1219,8 +1320,33 @@ function CameraPick({
                             {switches.map((c) => <option key={c.id} value={`switch:${c.id}`}>{c.name}</option>)}
                         </optgroup>
                     )}
+                    <optgroup label="Blend">
+                        <option value="blend">{blCtrl ? `Blend, by ${blCtrl.name}` : 'Blend two cameras (keyframes)'}</option>
+                    </optgroup>
                 </select>
             </Field>
+            {blCtrl && (
+                <>
+                    <Field label="From (0)">
+                        <select className={styles.select} value={bl.from || fixed} onChange={(e) => setBlend({ ...bl, from: e.target.value })}>
+                            {options}
+                        </select>
+                    </Field>
+                    <Field label="To (1)">
+                        <select className={styles.select} value={bl.to || fixed} onChange={(e) => setBlend({ ...bl, to: e.target.value })}>
+                            {options}
+                        </select>
+                    </Field>
+                    <Field label="Blend by">
+                        <select className={styles.select} value={bl.controller} onChange={(e) => setBlend({ ...bl, controller: e.target.value })}>
+                            {numbers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                        </select>
+                    </Field>
+                    <p className={styles.hint}>
+                        {`Key ${blCtrl.name}\u2019s lane: 0 films through From, 1 through To. At either end it is that camera exactly; between, the position, rotation and lens move together.`}
+                    </p>
+                </>
+            )}
             {ctrl && ctrl.states.map((st, i) => (
                 <Field key={i} label={`When ${st}`}>
                     <select
@@ -1233,8 +1359,8 @@ function CameraPick({
                 </Field>
             ))}
             </div>
-            {!ctrl && (
-                <p className={styles.hint}>Right-click Camera to cut between cameras with a Switch.</p>
+            {!ctrl && !blCtrl && (
+                <p className={styles.hint}>Right-click Camera to cut between cameras with a Switch, or blend between two.</p>
             )}
         </>
     );
@@ -1242,7 +1368,7 @@ function CameraPick({
 
 /** The Camera row's right-click menu: follow a Switch, make one, or go fixed. */
 function CameraMenu({
-    at, switches, current, onFollow, onNew, onFixed, onClose,
+    at, switches, current, onFollow, onNew, onFixed, onBlend, onClose,
 }) {
     const ref = useRef(null);
     React.useEffect(() => {
@@ -1265,6 +1391,8 @@ function CameraMenu({
                 </button>
             ))}
             <button type="button" className={styles.menuItem} onClick={pick(onNew)}>New Switch, one state per camera</button>
+            <div className={styles.menuSep} />
+            <button type="button" className={styles.menuItem} onClick={pick(onBlend)}>Blend two cameras, by new keyframes</button>
             {current && (
                 <>
                     <div className={styles.menuSep} />
@@ -1332,7 +1460,7 @@ function TrackInspector({ track }) {
     const comp = useComp();
     const defs = track.kind === 'audio' ? AUDIO_TRACK_PARAMS : TRACK_PARAMS;
     const params = { ...Object.fromEntries(defs.map((d) => [d.key, d.def])), ...track.params };
-    const grade = defs.filter((d) => d.group === 'Grade' && (!d.when || d.when(params)));
+    const grade = defs.filter((d) => d.group === 'Grade');
     const row = (d) => (
         <ParamRow
             key={d.key}
@@ -1359,7 +1487,15 @@ function TrackInspector({ track }) {
             </div>
             {grade.length > 0 && (
                 <Group title="Grade" id="grade" owner={track.id}>
-                    {grade.map(row)}
+                    <GradePanel
+                        defs={grade}
+                        values={params}
+                        links={track.links}
+                        owner={track.id}
+                        patch={(ch, tag) => comp.updateTrack(track.id, (t) => ({ ...t, params: { ...t.params, ...ch } }), false, `tg:${track.id}:${tag}`)}
+                        setLink={(key, l) => comp.setTrackLink(track.id, key, l)}
+                        commit={comp.commit}
+                    />
                 </Group>
             )}
         </>
@@ -1416,6 +1552,8 @@ function OutputInspector() {
     const comp = useComp();
     const o = comp.project.output;
     const take = comp.project.media.find((m) => m.kind === 'take' && m.width);
+    // Or, with no take, the first video's own size.
+    const video = !take && comp.project.media.find((m) => m.kind === 'video' && m.width > 0 && m.height > 0);
     const set = (patch) => comp.setOutput({ ...patch, auto: false });
     return (
         <>
@@ -1434,6 +1572,16 @@ function OutputInspector() {
                         <button key={label} type="button" className={`${styles.btn} ${o.width === w && o.height === h ? styles.btnOn : ''}`} onClick={() => set({ width: w, height: h })}>{label}</button>
                     ))}
                     {take && <button type="button" className={styles.btn} onClick={() => set({ width: take.width, height: take.height })}>Take ({take.width}×{take.height})</button>}
+                    {video && (
+                        <button
+                            type="button"
+                            className={`${styles.btn} ${o.width * video.height === o.height * video.width ? styles.btnOn : ''}`}
+                            onClick={() => set({ width: Math.round(video.width / 2) * 2, height: Math.round(video.height / 2) * 2 })}
+                            title={video.name}
+                        >
+                            {`Video (${video.width}×${video.height})`}
+                        </button>
+                    )}
                 </div>
             </div>
         </>

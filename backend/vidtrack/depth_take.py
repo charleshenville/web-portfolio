@@ -53,6 +53,7 @@ import depth as D  # noqa: E402
 import depth_track  # noqa: E402
 from export_track import write_reverse  # noqa: E402
 from pipeline import PUBLIC, WORK, place_public, probe_fps, register_take, stage_frames  # noqa: E402
+from runlog import attach, run_main  # noqa: E402  (the take monitor; backend/utils, via pipeline)
 
 STAGES = ["frames", "depth", "export", "track", "verify", "publish"]
 
@@ -277,6 +278,7 @@ def main():
         raise SystemExit(f"'{name}' is a scan take in {PUBLIC / name}; give the depth take another --name")
 
     (WORK / name).mkdir(parents=True, exist_ok=True)
+    attach(name, "depth", todo, STAGES, video=args.video, label=label)
     fps = probe_fps(args.video) if args.video else None
     if fps is None:
         meta = staging(name) / "depth.json"
@@ -301,4 +303,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_main(main)

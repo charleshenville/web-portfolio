@@ -5,17 +5,22 @@ Replaces the Scan Compositor, the Audio Visualizer and the Track Editor.
 ```
 model/      plain data and pure functions, no three.js, no React
   schema.js       object types, their parameters and inspector layout
-  controllers.js  kick / band / LFO / keyframes / switch, evaluated at a time
+  controllers.js  kick / band / LFO / keyframes / switch, evaluated at a time;
+                  a logic's inputs are switches in a state or any number signal
+                  compared (> ≥ < ≤ = ≠), the music reaching it on lookup.ctx
   maps.js         link maps (normal, inverted, ease…) and new-link defaults
   resolve.js      an object's parameters at a time, links applied
   expr.js         the maths language: x(t) = cos θ t, P_2.x, {{ω_1}} in text
   spline.js       interpolating splines of degree 1-5, C^(k-1) at every point
-  globals.js      variables (project.variables) and splines, valued at a frame
+  globals.js      variables (project.variables) and splines, valued at a frame;
+                  a text variable's words fill their own {{…}} (values, other
+                  text variables), a loop back to itself showing ?
   acoustics.js    a sound's features (STFT, once per sound) and a Sound spline's keypoints from them
   curvePresets.js ready-made equations (the Curve's shapes among them)
   splineLabels.js a spline's points as child objects (marker + LaTeX label), kept in step with its points
   stageCopy.js    copying clips; a 3D stage's clip copies its whole stage as a new one
   timeline.js     clips, source time (hold / loop / ping-pong), the program at t
+  stack.js        the Layers: the video tracks, 2D objects and effects over the 3D picture, in one order
   project.js      the project document, scenes, file format
   cuts.js         auto-cut: filling a Switch from kicks or a tempo grid
   tempo.js        the project's tempo, which every tempo field follows until given its own
@@ -50,12 +55,17 @@ engine/     three.js and media, no React
   latex.js        MathJax, loaded on first use (mathjax.js), drawn as paths
   media.js        media links, audio mix + analysis, <video> pool
   transport.js    the clock (the audio hardware's while sound plays)
-  exporter.js     offline frame-exact MP4 export (WebCodecs)
+  exporter.js     offline frame-exact MP4 export (WebCodecs), and stills: one frame as a PNG,
+                  previewed and scrubbed in the Export dialog, as large as the browser will draw
+                  (Chrome caps a WebGL canvas near 33 megapixels, so the sizes offered stop there)
   lensFx.js       grain, lens flare, lens distortion, chromatic aberration, motion blur passes
+  pointCover.js   what stands in front of the points for their glow: the 3D nearer than the points
+                  around each pixel (and the real scene, for points at depth), and the 2D laid so far
+  cutout.js       depth-only and G-buffer passes keep text's and pictures' cut-outs (only the letters hide)
 ui/         React: Sidebar (outliner) + Inspector, Timeline, Params (link menu),
             Maths (expression fields, spline points, variables), SoundSpline (its sound and keypoints),
             ManifoldPanel (a Manifold's look from a Manifolds preset, and its points),
-            MeshEdit (the Scan mesh's Edit mesh panel)
+            MeshEdit (the Scan mesh's Edit mesh panel), GradePanel (the colour grade, wherever one is)
 ```
 
 Rules of the road:
@@ -92,5 +102,56 @@ Rules of the road:
   options (toolbar, kept in the browser; Engine.setEditView): look through
   the program camera, footage and all; show hidden objects, drawn and
   pickable as if Visible; camera frustums.
-- Effects are objects with no scene, applied in outliner order (glow before
-  gamma; haze, grade and the lens effects after, on display colour).
+- The Layers (model/stack.js, `project.stack`, bottom first): over the 3D
+  picture, the plain video tracks, the 2D objects (text, images and
+  visualizers placed in the frame) and the effects, in one order the user
+  sets (the outliner's Layers section, drag or ] and [). Engine.runStack lays
+  them in turn: a 2D object is drawn alone and laid with its blend (held off
+  the mattes as its Mattes setting says); an effect works on everything
+  below it. Glows and picture effects work in linear light, grade, haze,
+  grain and flare on display colour, the lens effects on either; the frame
+  is turned between the two only where the next layer wants the other.
+  Picking and the 2D boxes follow only the lens distortions under each
+  object. Projects without a stack get the old order (2D by their Order,
+  the tracks, picture effects, glows, the rest).
+- A points-only glow stops where something is in front of the points:
+  points the scene hides (at depth: the real scene too) aren't in what
+  blooms, and the halo and its light are held off whatever is nearer than
+  the points around it, and off the 2D laid under the glow (pointCover.js).
+- One colour grade (lib/pictureGrade.js, its parameters in lib/gradeParams.js)
+  for the Grade effect, the footage, each video track and every screen (a
+  prop's, a window's): the same parameters, shader and panel (ui/GradePanel.js,
+  for a schema group with `panel: 'grade'`). Basic (exposure, contrast,
+  shadows, highlights, saturation, vibrance...), lift/gamma/gain wheels,
+  curves (master, then R, G, B; baked to a row of texels per grade) and
+  colour isolation: a hue (picked off the frame with the eyedropper, which
+  draws it once with that grade left out, Engine.pickColor), its range and
+  softness, the saturation and brightness it needs, then its own hue,
+  saturation and exposure and the rest's (a colour splash: the rest at no
+  saturation). The key is taken on the colour as it comes in, before the
+  grade.
+- Objects at depth (Layer: At depth) are behind the real scene only while it
+  is in the picture: the footage or a depth take's Depth map shown. With
+  neither (a take's Points alone, or nothing), the real-scene occluder is
+  left out, and they are behind the points that write depth instead
+  (Engine.realShown, realSceneOccluder).
+- What a 3D clip films through (`clip.camera`): the take's solve, or a
+  Camera object; or, following a Switch (`clip.cameraSwitch`), whichever its
+  state picks; or a blend of two (`clip.cameraBlend: { from, to,
+  controller }`), as far from `from` (0) to `to` (1) as the controller is
+  (a Keyframes controller, made for it, by default). Each end is that camera
+  exactly (the solve through its own frustum); between them position lerps,
+  rotation slerps and the lens moves as a zoom would (tan of half the field,
+  geometrically; a solve's taken at the output's cover). A Camera's Pose from
+  can be the take's solve (`params.source: 'solve'`, Add > Solve camera):
+  it is then the solve's pose and lens each frame (Engine.solveView, a zoom
+  take's per-frame focal included), seen, picked and blended like any camera,
+  and its frustum stands in for the solve's.
+- Keyframes (model/easing.js): a Keyframes controller's Between keys is the
+  transition every stretch takes unless its first key sets its own
+  (`key.ease`, right-click the key in the lane): Linear, Ease in / out /
+  in-out (quadratic; 'smooth' is the old Smooth), their strong (cubic)
+  versions, Cubic bezier (CSS's cubic-bezier(x1, y1, x2, y2): the
+  controller's bx1..by2, or the key's own `key.bezier`; y may overshoot,
+  the value still held to 0..1) and Hold. keysAt, the lane's curve and a
+  Logic's crossings all read the same curve.

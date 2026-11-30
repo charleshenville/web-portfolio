@@ -83,5 +83,41 @@
         "id": "antenna",
         "label": "Antenna",
         "kind": "depth"
+    },
+    {
+        "id": "eyez",
+        "label": "Eyez"
+    },
+    {
+        "id": "rat",
+        "label": "Rat"
+    },
+    {
+        "id": "telephone",
+        "label": "Telephone"
+    },
+    {
+        "id": "kitter",
+        "label": "Kitter"
+    },
+    {
+        "id": "forestgreen",
+        "label": "Forestgreen"
+    },
+    {
+        "id": "mice",
+        "label": "Mice"
+    },
+    {
+        "id": "acid",
+        "label": "Acid"
+    },
+    {
+        "id": "swampy",
+        "label": "Swampy"
+    },
+    {
+        "id": "cartwheel",
+        "label": "Cartwheel"
     }
 ]

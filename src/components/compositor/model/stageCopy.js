@@ -66,6 +66,7 @@ export function pasteClip(project, payload, at) {
     let next = project;
     let scene = null;
     let camera = src.camera;
+    let blend = src.cameraBlend ? { ...src.cameraBlend } : undefined;
     if (payload.stage) {
         // A new stage, scene and objects.
         const { stage } = payload;
@@ -99,6 +100,8 @@ export function pasteClip(project, payload, at) {
             return obj;
         });
         if (camera && camera !== 'solve') camera = ids.get(camera);
+        // A camera blend's ends are the copy's own cameras.
+        if (blend) ['from', 'to'].forEach((k) => { if (blend[k] && blend[k] !== 'solve') blend[k] = ids.get(blend[k]); });
         // Variables the copy reads that this project lacks.
         const have = new Set((project.variables || []).map(variableKey));
         const variables = (stage.variables || []).filter((v) => !have.has(variableKey(v))).map((v) => ({
@@ -118,6 +121,7 @@ export function pasteClip(project, payload, at) {
         media = project.media.find((m) => m.id === src.mediaId);
         if (!media) return null;
         if (camera && camera !== 'solve' && !project.objects.some((o) => o.id === camera)) camera = undefined;
+        if (blend) ['from', 'to'].forEach((k) => { if (blend[k] && blend[k] !== 'solve' && !project.objects.some((o) => o.id === blend[k])) blend[k] = undefined; });
     }
     const kind = media.kind === 'audio' ? 'audio' : 'video';
     const dur = src.dur;
@@ -135,7 +139,10 @@ export function pasteClip(project, payload, at) {
         mediaId: media.id,
         start: firstFit(next, track.id, at, dur),
         camera,
+        cameraBlend: blend,
     };
     if (clip.camera === undefined) delete clip.camera;
+    // Without the controller that drives it (pasted into another project), no blend.
+    if (!blend || !next.controllers.some((c) => c.id === blend.controller)) delete clip.cameraBlend;
     return { project: { ...next, clips: [...next.clips, clip] }, clip, scene };
 }

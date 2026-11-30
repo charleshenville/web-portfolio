@@ -14,12 +14,21 @@ import { clipEnd, fits, sourceSpan } from '../model/timeline';
 import {
     CONTROLLER_TYPES, controllerEnvelope, traceHz, kickTimes, logicCuts, isCut,
 } from '../model/controllers';
+import { createPortal } from 'react-dom';
 import { useComp, useTick } from './context';
 import { projectTempo, withTempo } from '../model/tempo';
+import {
+    EASES, BEZIER_PRESETS, DEFAULT_BEZIER, ease, segmentEase, paramsBezier,
+} from '../model/easing';
+import { NumberBox } from './Params';
+import EaseCurve from './EaseCurve';
 import styles from '../compositor.module.css';
 
 const HEAD_W = 132;
-const stateColor = (i, n) => `hsl(${(i * 360) / Math.max(1, n) + 200}, 55%, ${i === 0 ? 30 : 62}%)`;
+// A state's colour in its lane, from its index alone, so adding a state (a
+// text) never recolours the cuts already there. State 1 keeps the On colour;
+// the rest step round by the golden angle so neighbours stay apart.
+const stateColor = (i) => `hsl(${i === 0 ? 200 : (20 + (i - 1) * 137.508) % 360}, 55%, ${i === 0 ? 30 : 62}%)`;
 
 // Whether the view follows the playhead: the viewer's own choice, kept in the browser.
 const FOLLOW_KEY = 'compositor.followPlayhead';
@@ -49,6 +58,21 @@ const TRACE_MAX = 60000; // the most slices across a lane
 const TRACE_PER_CYCLE = 24; // looks a cycle of the fastest LFO gets
 const traceRate = (pps) => Math.max(TRACE_RATE, 2 ** Math.ceil(Math.log2(Math.max(1, pps / 2))));
 
+// A Logic's lane, kept until the controllers, the music or the length change
+// (one comparing an Expression or the music is looked at all along it).
+const logicLanes = new WeakMap();
+function logicLane(ctrl, controllers, analysis, tempo, end) {
+    const hit = logicLanes.get(ctrl);
+    if (hit && hit.controllers === controllers && hit.analysis === analysis && hit.tempo === tempo && hit.end === end) return hit.cuts;
+    const lookup = (id) => controllers.find((c) => c.id === id);
+    lookup.ctx = withTempo(analysis, tempo);
+    const cuts = logicCuts(ctrl, lookup, { end });
+    logicLanes.set(ctrl, {
+        controllers, analysis, tempo, end, cuts,
+    });
+    return cuts;
+}
+
 /** An audio or LFO controller's signal across its lane. */
 function TraceSvg({
     ctrl, seconds, width, height, analysis, controllers, pps,
@@ -61,6 +85,8 @@ function TraceSvg({
     const { line, area, hits } = useMemo(() => {
         if (!analysis?.music && (ctrl.type === 'kick' || ctrl.type === 'band')) return { line: '', area: '', hits: [] };
         const lookup = (id) => reads?.find((c) => c.id === id);
+        // (A Logic it reads may compare the music.)
+        lookup.ctx = withTempo(analysis, tempo);
         const n = Math.max(2, Math.min(TRACE_MAX, Math.ceil(seconds * rate)));
         const hz = traceHz(ctrl, lookup, tempo);
         // Enough looks inside a slice to catch an LFO's peaks and troughs.
@@ -85,20 +111,24 @@ function TraceSvg({
     );
 }
 
-/** A keyframe controller's curve, exactly through its keys. */
-function keysPath(keys, interp, seconds) {
+/**
+ * A keyframe controller's curve, exactly through its keys: each stretch by
+ * its own transition (the key's, or the controller's `interp`), held to the
+ * lane's 0..1 as the value is.
+ */
+function keysPath(keys, interp, seconds, params) {
     if (!keys.length) return '';
-    const y = (v) => (1 - v).toFixed(4);
+    const y = (v) => (1 - Math.max(0, Math.min(1, v))).toFixed(4);
     const pts = [`0,${y(keys[0].v)}`];
     keys.forEach((k, i) => {
         if (i > 0) {
             const a = keys[i - 1];
-            if (interp === 'hold') pts.push(`${k.t},${y(a.v)}`);
-            else if (interp === 'smooth') {
-                for (let j = 1; j < 24; j++) {
-                    const f = j / 24;
-                    const e = f * f * (3 - 2 * f);
-                    pts.push(`${(a.t + (k.t - a.t) * f).toFixed(4)},${y(a.v + (k.v - a.v) * e)}`);
+            const { kind, bez } = segmentEase(a, interp, params);
+            if (kind === 'hold') pts.push(`${k.t},${y(a.v)}`);
+            else if (kind !== 'linear') {
+                for (let j = 1; j < 32; j++) {
+                    const f = j / 32;
+                    pts.push(`${(a.t + (k.t - a.t) * f).toFixed(4)},${y(a.v + (k.v - a.v) * ease(kind, f, bez))}`);
                 }
             }
         }
@@ -108,8 +138,69 @@ function keysPath(keys, interp, seconds) {
     return pts.join(' ');
 }
 
+/**
+ * A key's transition into the next: the controller's (its Between keys) or
+ * one of its own, a cubic bezier with its four numbers and CSS's presets.
+ */
+function KeyEaseMenu({
+    at, ctrl, keyObj, isLast, onSet, onClose,
+}) {
+    const ref = useRef(null);
+    useEffect(() => {
+        const away = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
+        const esc = (e) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('pointerdown', away, true);
+        window.addEventListener('keydown', esc);
+        return () => { window.removeEventListener('pointerdown', away, true); window.removeEventListener('keydown', esc); };
+    }, [onClose]);
+    const own = keyObj.ease || null;
+    const fallback = EASES.find(([v]) => v === (ctrl.params?.interp || 'linear'))?.[1] || 'Linear';
+    const { kind, bez } = segmentEase(keyObj, ctrl.params?.interp, ctrl.params);
+    const ownBez = Array.isArray(keyObj.bezier) ? keyObj.bezier : paramsBezier(ctrl.params) || DEFAULT_BEZIER;
+    const setBez = (i, v) => { const b = [...ownBez]; b[i] = (i % 2 === 0) ? Math.max(0, Math.min(1, v)) : v; onSet({ ease: 'bezier', bezier: b }); };
+    return createPortal(
+        <div ref={ref} className={styles.menu} style={{ left: Math.min(at.x, window.innerWidth - 270), top: Math.max(8, Math.min(at.y, window.innerHeight - 520)), maxWidth: 260 }}>
+            <div className={styles.menuTitle}>{isLast ? 'Last key: nothing after it' : 'Into the next key'}</div>
+            <div style={{ display: 'flex', justifyContent: 'center', padding: '2px 0 6px' }}><EaseCurve kind={kind} bez={bez} /></div>
+            <button type="button" className={`${styles.menuItem} ${!own ? styles.menuItemOn : ''}`} onClick={() => onSet({ ease: undefined, bezier: undefined })}>
+                {`The controller\u2019s (${fallback})`}
+            </button>
+            {EASES.map(([v, label]) => (
+                <button
+                    key={v}
+                    type="button"
+                    className={`${styles.menuItem} ${own === v ? styles.menuItemOn : ''}`}
+                    onClick={() => onSet(v === 'bezier' ? { ease: 'bezier', bezier: ownBez } : { ease: v, bezier: undefined })}
+                >
+                    {label}
+                </button>
+            ))}
+            {own === 'bezier' && (
+                <>
+                    <div className={styles.menuSep} />
+                    <div className={styles.menuTitle}>cubic-bezier(x1, y1, x2, y2)</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4, padding: '0 8px 6px' }}>
+                        {ownBez.map((v, i) => (
+                            // eslint-disable-next-line react/no-array-index-key
+                            <NumberBox key={i} value={v} step={0.01} onCommit={(n) => setBez(i, n)} />
+                        ))}
+                    </div>
+                    <div className={styles.menuGrid}>
+                        {BEZIER_PRESETS.map(([id, label, b]) => (
+                            <button key={id} type="button" className={styles.menuItem} title={`cubic-bezier(${b.join(', ')})`} onClick={() => onSet({ ease: 'bezier', bezier: b })}>{label}</button>
+                        ))}
+                    </div>
+                </>
+            )}
+        </div>,
+        document.body,
+    );
+}
+
 /** Peaks of an audio buffer section, drawn across a clip. */
-function WaveCanvas({ buffer, clip, media, width, height }) {
+function WaveCanvas({
+    buffer, clip, media, width, height, muted = false,
+}) {
     const ref = useRef(null);
     useEffect(() => {
         const c = ref.current;
@@ -136,7 +227,7 @@ function WaveCanvas({ buffer, clip, media, width, height }) {
             g.fillRect(x, (height - h) / 2, 1, Math.max(1, h));
         }
     }, [buffer, clip, media, width, height]);
-    return <canvas ref={ref} className={styles.clipWave} style={{ width, height }} />;
+    return <canvas ref={ref} className={`${styles.clipWave} ${muted ? styles.clipWaveMuted : ''}`} style={{ width, height }} />;
 }
 
 export default function Timeline() {
@@ -152,6 +243,8 @@ export default function Timeline() {
     // Scrolled by hand (the wheel, the scrollbar) a moment ago: following waits.
     const handScroll = useRef(-1e9);
     const [drop, setDrop] = useState(null);
+    // A key's transition menu (right-click on a key): { x, y, ctrl, key }.
+    const [easeMenu, setEaseMenu] = useState(null);
     const scrollRef = useRef(null);
     const playheadRef = useRef(null);
     const timeRef = useRef(0);
@@ -417,8 +510,9 @@ export default function Timeline() {
                                 onPointerDown={(e) => dragClip(e, c, 'move')}
                                 title={`${m?.name || 'missing'} · ${c.dur.toFixed(2)}s`}
                             >
-                                {kind === 'audio' && comp.audioBuffers.get(c.mediaId) && (
-                                    <WaveCanvas buffer={comp.audioBuffers.get(c.mediaId)} clip={c} media={m} width={c.dur * pps} height={32} />
+                                {kind !== 'stage' && comp.audioBuffers.get(c.mediaId) && (
+                                    // A video's own sound too; faint when the clip leaves it out.
+                                    <WaveCanvas buffer={comp.audioBuffers.get(c.mediaId)} clip={c} media={m} width={c.dur * pps} height={32} muted={kind !== 'audio' && c.withAudio === false} />
                                 )}
                                 {loops.map((x) => <span key={x} className={styles.clipLoopMark} style={{ left: x * pps }} />)}
                                 <span className={styles.clipLabel}>{m?.name || 'Missing media'}{c.loop !== 'off' ? ` · ${c.loop === 'bounce' ? 'ping-pong' : 'loop'}` : ''}</span>
@@ -445,7 +539,7 @@ export default function Timeline() {
                     <React.Fragment key={c.id}>
                         <div
                             className={`${styles.seg2} ${on ? styles.seg2On : ''}`}
-                            style={{ left: c.t * pps, width: Math.max(1, (end - c.t) * pps), background: stateColor(c.s, ctrl.states.length) }}
+                            style={{ left: c.t * pps, width: Math.max(1, (end - c.t) * pps), background: stateColor(c.s) }}
                             title={`${ctrl.states[c.s]} · alt-click to step its state`}
                             onPointerDown={(e) => {
                                 if (e.button !== 0) return;
@@ -476,15 +570,14 @@ export default function Timeline() {
             });
         } else if (ctrl.type === 'logic') {
             // Worked out from its inputs, so shown but not edited here.
-            const lookup = (id) => project.controllers.find((c) => c.id === id);
-            const cuts = logicCuts(ctrl, lookup);
+            const cuts = logicLane(ctrl, project.controllers, comp.analysis, projectTempo(project), Math.ceil(width / pps));
             body = cuts.map((c, i) => {
                 const end = i + 1 < cuts.length ? cuts[i + 1].t : width / pps;
                 return (
                     <div
                         key={c.id}
                         className={`${styles.seg2} ${on ? styles.seg2On : ''}`}
-                        style={{ left: c.t * pps, width: Math.max(1, (end - c.t) * pps), background: stateColor(c.s, 2), cursor: 'default' }}
+                        style={{ left: c.t * pps, width: Math.max(1, (end - c.t) * pps), background: stateColor(c.s), cursor: 'default' }}
                         title={`${ctrl.states[c.s]} · from its inputs`}
                         onPointerDown={(e) => {
                             if (e.button !== 0) return;
@@ -503,7 +596,7 @@ export default function Timeline() {
                 <>
                     {ctrl.keys.length > 0 && (
                         <svg className={styles.trace} width={width} height={40} viewBox={`0 ${-4 / 32} ${width / pps} ${40 / 32}`} preserveAspectRatio="none">
-                            <polyline points={keysPath(ctrl.keys, ctrl.params.interp, width / pps)} fill="none" stroke={ctrl.color} strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
+                            <polyline points={keysPath(ctrl.keys, ctrl.params.interp, width / pps, ctrl.params)} fill="none" stroke={ctrl.color} strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
                         </svg>
                     )}
                     {ctrl.keys.map((k) => (
@@ -511,8 +604,16 @@ export default function Timeline() {
                             key={k.id}
                             className={styles.key}
                             style={{ left: k.t * pps, top: 4 + (1 - k.v) * 32, background: ctrl.color }}
-                            title={`${k.t.toFixed(2)}s · ${k.v.toFixed(2)}`}
+                            title={`${k.t.toFixed(2)}s · ${k.v.toFixed(2)}${k.ease ? ` · ${EASES.find(([v]) => v === k.ease)?.[1] || k.ease} into the next` : ''} (right-click: transition)`}
                             onPointerDown={(e) => dragKey(e, ctrl, k)}
+                            onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                comp.select({ kind: 'controller', id: ctrl.id });
+                                setEaseMenu({
+                                    x: e.clientX, y: e.clientY, ctrl: ctrl.id, key: k.id,
+                                });
+                            }}
                             onDoubleClick={(e) => { e.stopPropagation(); comp.updateController(ctrl.id, (c) => ({ ...c, keys: c.keys.filter((x) => x.id !== k.id) }), true); }}
                         />
                     ))}
@@ -550,6 +651,31 @@ export default function Timeline() {
 
     return (
         <section className={styles.timeline} style={{ '--head-w': `${HEAD_W}px` }}>
+            {easeMenu && (() => {
+                const ctrl = project.controllers.find((c) => c.id === easeMenu.ctrl);
+                const keys = ctrl?.keys || [];
+                const k = keys.find((x) => x.id === easeMenu.key);
+                if (!k) return null;
+                return (
+                    <KeyEaseMenu
+                        at={easeMenu}
+                        ctrl={ctrl}
+                        keyObj={k}
+                        isLast={keys[keys.length - 1]?.id === k.id}
+                        onClose={() => setEaseMenu(null)}
+                        onSet={(patch) => comp.updateController(ctrl.id, (c) => ({
+                            ...c,
+                            keys: c.keys.map((x) => {
+                                if (x.id !== k.id) return x;
+                                const y = { ...x, ...patch };
+                                if (!y.ease) delete y.ease;
+                                if (!y.bezier) delete y.bezier;
+                                return y;
+                            }),
+                        }), true)}
+                    />
+                );
+            })()}
             <div className={styles.tlBar}>
                 <button type="button" className={styles.btn} title="Add video track" onClick={() => comp.addTrack('video')}><Plus size={12} /><Film size={12} /></button>
                 <button type="button" className={styles.btn} title="Add audio track" onClick={() => comp.addTrack('audio')}><Plus size={12} /><Music size={12} /></button>

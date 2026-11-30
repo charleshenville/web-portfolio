@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
     scopeOf, compileIn, variableDef, variableKey, variableLabel, globalsOf, splineSymbol, solveLoose, VARIABLE_KINDS,
+    textVariableSources,
 } from '../model/globals';
 import { isSwitch } from '../model/controllers';
 import { makeFrame } from '../model/resolve';
@@ -101,24 +102,36 @@ export function sourcesOf(obj) {
     return [];
 }
 
-/** The variables, missing names and splines `obj`'s expressions read. */
-function readsOf(obj, scope) {
+/**
+ * The variables, missing names and splines expressions `srcs` read, and
+ * through any text variable among them, what its words show in turn.
+ */
+function readsOfSources(srcs, scope, project) {
     const vars = new Set();
     const missing = new Set();
     const splines = new Set();
     const texts = new Set();
-    sourcesOf(obj).forEach((src) => {
+    const read = (list) => list.forEach((src) => {
         if (src === undefined || src === null || !String(src).trim()) return;
         const c = compileIn(scope, String(src));
         c.vars.forEach((k) => vars.add(k));
         c.missing.forEach((k) => missing.add(k));
         c.splines.forEach((k) => splines.add(k));
-        (c.texts || []).forEach((k) => texts.add(k));
+        (c.texts || []).forEach((k) => {
+            if (texts.has(k)) return;
+            texts.add(k);
+            const v = scope.textList[scope.texts.get(k)];
+            if (v) read(textVariableSources(v, project));
+        });
     });
+    read(srcs);
     return {
         vars, missing, splines, texts,
     };
 }
+
+/** The variables, missing names and splines `obj`'s expressions read (through text variables too). */
+const readsOf = (obj, scope, project) => readsOfSources(sourcesOf(obj), scope, project);
 
 const LOWER = new Set(VARIABLE_LETTERS.map(([c]) => c));
 const splitKey = (key) => [key[0], key.length > 2 ? key.slice(2) : ''];
@@ -218,7 +231,7 @@ export function UsedVariables({ obj }) {
     const scope = scopeOf(comp.project);
     const {
         vars, missing, splines, texts,
-    } = readsOf(obj, scope);
+    } = readsOf(obj, scope, comp.project);
     const asText = obj.type === 'text' || obj.type === 'splinePoint';
     const used = scope.varList.filter((v) => vars.has(variableKey(v)));
     const usedTexts = scope.textList.filter((v) => texts.has(variableKey(v)));
@@ -615,11 +628,16 @@ export function VariableInspector({ v }) {
     });
     const set = (patch) => comp.updateVariable(v.id, (o) => ({ ...o, ...patch }), true);
     const isText = v.set === 'text';
-    const users = comp.project.objects.filter((o) => sourcesOf(o).some((src) => {
-        if (!src) return false;
-        const c = compileIn(scope, String(src));
-        return c.vars.has(key) || (c.texts || new Set()).has(key);
-    }));
+    // Whatever shows it, directly or through a text variable.
+    const users = comp.project.objects.filter((o) => {
+        if (!sourcesOf(o).some((src) => src && String(src).trim())) return false;
+        const r = readsOf(o, scope, comp.project);
+        return r.vars.has(key) || r.texts.has(key);
+    });
+    // What a text variable's own words show.
+    const shows = isText ? readsOfSources(textVariableSources(v, comp.project), scope, comp.project) : null;
+    const showsVars = shows ? scope.varList.filter((x) => shows.vars.has(variableKey(x))) : [];
+    const showsTexts = shows ? scope.textList.filter((x) => x.id !== v.id && shows.texts.has(variableKey(x))) : [];
     const kind = isText ? 'Text variable' : v.set === 'int' ? 'Integer variable' : 'Real variable';
     return (
         <>
@@ -668,8 +686,13 @@ export function VariableInspector({ v }) {
                     <>
                         <TextVariableValue v={v} />
                         <p className={styles.hint}>
-                            {`Show it as {{${v.sub ? `${v.symbol}_{${v.sub}}` : v.symbol}}}.`}
+                            {`Show it as {{${v.sub ? `${v.symbol}_{${v.sub}}` : v.symbol}}}. Its words can show values too: {{θ}}, {{θ:1}}, or another text variable.`}
                         </p>
+                        {(showsVars.length > 0 || showsTexts.length > 0 || shows.missing.size > 0) && <p className={styles.subTitle}>It shows</p>}
+                        {showsVars.map((x) => <VariableValue key={x.id} v={x} />)}
+                        {showsTexts.map((x) => <TextVariableValue key={x.id} v={x} label={variableLabel(x)} />)}
+                        {shows.texts.has(key) && <p className={`${styles.hint} ${styles.warn}`}>It shows itself (through another text variable), which reads as ?.</p>}
+                        {shows.missing.size > 0 && <p className={`${styles.hint} ${styles.warn}`}>{`Not defined yet: ${Array.from(shows.missing).join(', ')}`}</p>}
                     </>
                 )}
                 {!isText && <VariableValue v={v} label="Value" />}

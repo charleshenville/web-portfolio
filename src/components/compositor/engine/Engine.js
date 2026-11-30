@@ -15,8 +15,11 @@
 // The per-frame compositing is the scan compositor's: things behind the
 // footage, the footage, windows cutting it back out and their effects, then
 // things in front, with object mattes holding the front pass out where a
-// real object stands in front of it. Plain video clips over the base clip
-// are drawn last, as flat layers, before the effects.
+// real object stands in front of it. Over that 3D picture goes the program's
+// stack (model/stack.js), bottom to top: the plain video tracks, the 2D
+// objects (text, images and visualizers laid over the frame) and the
+// effects, in whatever order they are put (runStack); each effect works on
+// everything below it.
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -40,19 +43,22 @@ import { ALL_POINTS } from '../model/spline';
 import { setPoint } from '../../manifolds/model/edits';
 import { switchAt as switchStateAt, isSwitch } from '../model/controllers';
 import {
-    OBJECT_TYPES, isPatchType, matteModeOf, paramDefs,
+    isPatchType, matteModeOf, paramDefs,
 } from '../model/schema';
 import { programAt, clipSourceTime } from '../model/timeline';
-import { TakeRig, poseAt, applyIntrinsics } from './takeRig';
+import { TakeRig, poseAt, applyIntrinsics, intrinsicsAt } from './takeRig';
 import { DepthRig } from './depthRig';
 import DepthMapLayer from './depthMapLayer';
 import { makeAdapter } from './adapters';
 import { editKeyFor } from '../model/meshEdits';
 import { Emission, makeGlowCatcher } from './emission';
+import { withCut } from './cutout';
+import PointCover from './pointCover';
+import { stackOf, TRACKS, isEffect } from '../model/stack';
 import { drawnSpan, knotU } from './curveObject';
 import { VideoPool } from './media';
 import {
-    GradeShader, GRADE_KEYS, MatteSnapPass, MatteTopShader, gradeMaterial, setPictureGrade,
+    GradeShader, applyGradePass, MatteSnapPass, MatteTopShader, gradeMaterial, setPictureGrade,
 } from './passes';
 import { isLensFx, makeLensPass, applyLensPass } from './lensFx';
 import QuadTreeFx from '../../quadtree/engine/threeFx';
@@ -69,6 +75,67 @@ const NOT_PASSES = PICTURE_FX;
 const PICTURE_KIND = {
     quadtree: 'qt', pixelsort: 'sort', blobs: 'blobs', lines: 'lines',
 };
+
+// The colour each effect works in. The frame is drawn in linear light; the
+// glows, picture effects and 2D objects work on it that way, the grade,
+// haze, grain and flare on display colour (sRGB), as they were made to;
+// lens distortion, chromatic aberration and motion blur only move the
+// picture about, so they take it as it comes. The stack turns the frame
+// from one to the other only where the next thing in it wants the other.
+const DISPLAY_FX = new Set(['grade', 'haze', 'grain', 'flare']);
+const spaceOf = (type) => (DISPLAY_FX.has(type) ? 'display' : 'any');
+
+// Display colour (sRGB) back to linear: the gamma pass undone.
+const UngammaShader = {
+    uniforms: { tDiffuse: { value: null } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `
+        uniform sampler2D tDiffuse;
+        varying vec2 vUv;
+        void main() {
+            vec4 c = texture2D(tDiffuse, vUv);
+            vec3 v = max(c.rgb, vec3(0.0));
+            gl_FragColor = vec4(mix(pow((v + 0.055) / 1.055, vec3(2.4)), v / 12.92, vec3(lessThanEqual(v, vec3(0.04045)))), c.a);
+        }`,
+};
+
+// A 2D object over the frame: its own picture (drawn alone, premultiplied)
+// laid over the stack so far with its blend, held off the mattes it is
+// held off. Difference is the real one here, |B - A| (a blend unit can only
+// manage exclusion).
+const FLAT_FRAG = /* glsl */`
+uniform sampler2D tBase;
+uniform sampler2D tLayer;
+uniform sampler2D tMask;
+uniform float hasMask;
+uniform int mode;
+varying vec2 vUv;
+void main() {
+    vec4 b = texture2D(tBase, vUv);
+    vec4 l = texture2D(tLayer, vUv);
+    l *= hasMask > 0.5 ? 1.0 - smoothstep(0.02, 0.35, texture2D(tMask, vUv).r) : 1.0;
+    vec3 c;
+    if (mode == 1) c = b.rgb * (1.0 - l.rgb) + l.rgb;
+    else if (mode == 2) c = l.rgb * b.rgb + b.rgb * (1.0 - l.a);
+    else if (mode == 3) c = b.rgb + l.rgb;
+    else if (mode == 4) c = b.rgb * (1.0 - l.a) + abs(b.rgb * l.a - l.rgb);
+    else c = b.rgb * (1.0 - l.a) + l.rgb;
+    gl_FragColor = vec4(c, b.a);
+}`;
+const FLAT_MODES = {
+    normal: 0, screen: 1, multiply: 2, add: 3, difference: 4,
+};
+// The 2D laid so far, as coverage (what stops the points' glow).
+const FLAT_ALPHA_FRAG = /* glsl */`
+uniform sampler2D tLayer;
+uniform sampler2D tMask;
+uniform float hasMask;
+varying vec2 vUv;
+void main() {
+    float a = texture2D(tLayer, vUv).a;
+    a *= hasMask > 0.5 ? 1.0 - smoothstep(0.02, 0.35, texture2D(tMask, vUv).r) : 1.0;
+    gl_FragColor = vec4(a);
+}`;
 
 // A window's picture laid flat: its patch drawn in its own UV space, each
 // point reading the composite where the camera sees that point of the
@@ -246,8 +313,18 @@ ${each}
 		#endif`);
 })();
 
-/** A camera object's pose at `t`: its recorded path, or its placement. */
-export function cameraPoseAt(obj, p, t) {
+/**
+ * A camera object's pose at `t`: its recorded path, or its placement; or,
+ * for a camera whose pose comes from the take's solve (`source: 'solve'`),
+ * the solve's at this moment of the take, `solve` (from Engine.solveView),
+ * lens and all. Without a solve to follow it keeps its own.
+ */
+export function cameraPoseAt(obj, p, t, solve = null) {
+    if (p.source === 'solve' && solve) {
+        return {
+            pos: solve.pos.clone(), quat: solve.quat.clone(), fov: solve.fov, intr: solve.intr, solve: true, ortho: false, height: 4,
+        };
+    }
     const path = obj.extra?.path;
     if (p.usePath !== false && path && path.length) {
         let i = 0;
@@ -265,6 +342,36 @@ export function cameraPoseAt(obj, p, t) {
     }
     const quat = new THREE.Quaternion().setFromEuler(new THREE.Euler(p.rotX * D2R, p.rotY * D2R, p.rotZ * D2R, 'YXZ'));
     return { pos: new THREE.Vector3(p.posX, p.posY, p.posZ), quat, fov: p.fov, ...projectionOf(p) };
+}
+
+/**
+ * The vertical field of view (degrees) a solve's lens shows at an output of
+ * `aspect`, covering it as applyIntrinsics does: a wider output crops the
+ * frame's top and bottom.
+ */
+function coverFov(intr, aspect) {
+    const src = intr.width / intr.height;
+    const k = aspect > src ? src / aspect : 1;
+    return 2 * Math.atan((intr.height / (2 * intr.fy)) * k) / D2R;
+}
+
+/**
+ * Between two views, `x` of the way (0 is `a`, 1 is `b`): position along a
+ * line, rotation along the shortest arc, and the lens as a zoom would (the
+ * view's size, tan of half the field, geometrically). A perspective and an
+ * orthographic view can't be mixed, so between those it cuts at halfway.
+ */
+function blendViews(a, b, x, aspect) {
+    if (a.ortho !== b.ortho) return x < 0.5 ? a : b;
+    const pos = a.pos.clone().lerp(b.pos, x);
+    const quat = a.quat.clone().slerp(b.quat, x);
+    if (a.ortho) return { pos, quat, ortho: true, height: a.height * (b.height / a.height) ** x };
+    const fa = a.intr ? coverFov(a.intr, aspect) : a.fov;
+    const fb = b.intr ? coverFov(b.intr, aspect) : b.fov;
+    const ta = Math.tan((fa * D2R) / 2);
+    const tb = Math.tan((fb * D2R) / 2);
+    const fov = 2 * Math.atan(ta * (tb / ta) ** x) / D2R;
+    return { pos, quat, fov, ortho: false, height: 4 };
 }
 
 /** Whether a camera object draws orthographically, and how much it sees top to bottom. */
@@ -481,19 +588,45 @@ export default class Engine {
         // behind it (a stand-in laid over the scan's floor fights it in teeth).
         const fxTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, stencilBuffer: true });
         this.composer = new EffectComposer(renderer, fxTarget);
-        // Each Glow effect gets its own passes before gamma (glow works in
-        // linear light); haze, grade and the lens effects (lensFx.js) come
-        // after it, on display colour.
-        // Within each group they run in the outliner's order.
+        // The passes are run by runStack, in the stack's order, not by the
+        // composer (which only sizes them and keeps the two buffers). Each
+        // Glow effect has its own passes; the rest one each. Gamma and its
+        // undoing turn the frame between linear light and display colour.
         this.gamma = new ShaderPass(GammaCorrectionShader);
+        this.ungamma = new ShaderPass(UngammaShader);
         this.composer.addPass(this.gamma);
+        this.composer.addPass(this.ungamma);
+        // A 2D object laid over the frame, and its coverage kept (runStack).
+        const fsq = (frag, uniforms, extra = {}) => new FullScreenQuad(new THREE.ShaderMaterial({
+            uniforms,
+            vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+            fragmentShader: frag,
+            depthTest: false,
+            depthWrite: false,
+            ...extra,
+        }));
+        this.flatQuad = fsq(FLAT_FRAG, {
+            tBase: { value: null }, tLayer: { value: null }, tMask: { value: null }, hasMask: { value: 0 }, mode: { value: 0 },
+        });
+        this.flatAlphaQuad = fsq(FLAT_ALPHA_FRAG, { tLayer: { value: null }, tMask: { value: null }, hasMask: { value: 0 } }, {
+            transparent: true,
+            blending: THREE.CustomBlending,
+            blendSrc: THREE.OneFactor,
+            blendDst: THREE.OneMinusSrcColorFactor,
+            blendSrcAlpha: THREE.OneFactor,
+            blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+        });
+        // The finished frame onto the screen as it is (already display colour).
+        this.copyQuad = fsq('uniform sampler2D tSrc; varying vec2 vUv; void main() { gl_FragColor = texture2D(tSrc, vUv); }', { tSrc: { value: null } });
+        this.flatNow = new Map(); // the 2D objects drawn this frame: id -> { a, p }
+        this.stackNow = []; // the stack as it runs this frame (applyEffects)
         // Mattes over the glows: the frame before them, laid back where a matte is.
         this.matteSnap = new MatteSnapPass();
         this.matteTop = new ShaderPass(MatteTopShader);
         this.matteSnap.enabled = false;
         this.matteTop.enabled = false;
         this.glowPasses = []; // [{ id, bloom, point }]
-        this.postPasses = []; // [{ id, type, pass }]
+        this.postPasses = []; // [{ id, type, pass, space }]
 
         this.windows = new WindowCompositor(renderer);
         this.holdout = new HoldoutPass(renderer);
@@ -663,7 +796,12 @@ export default class Engine {
         this.atDepthQuad?.dispose();
         this.mapCutQuad?.dispose();
         this.underMapRT?.dispose();
-        this.flatRT?.dispose();
+        this.layerRT?.dispose();
+        this.flatAlphaRT?.dispose();
+        this.flatQuad?.material.dispose();
+        this.flatAlphaQuad?.material.dispose();
+        this.copyQuad?.material.dispose();
+        this.pointCoverFx?.dispose();
         this.footRT?.dispose();
         this.scanDepthRT?.dispose();
         this.frontRT?.dispose();
@@ -822,6 +960,42 @@ export default class Engine {
         this.dirty = true;
     }
 
+    /**
+     * The colour on screen at a client point, as it is without the grade of
+     * `owner` (an object's or a track's id): the colour as that grade takes
+     * it in, which is what its colour isolation keys on. [r, g, b] from 0 to
+     * 1 as displayed, averaged over a few pixels; null off the canvas.
+     */
+    pickColor(clientX, clientY, owner = null) {
+        const r = this.renderer;
+        if (!r || !this.project) return null;
+        const rect = r.domElement.getBoundingClientRect();
+        const fx = (clientX - rect.left) / Math.max(1, rect.width);
+        const fy = (clientY - rect.top) / Math.max(1, rect.height);
+        if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return null;
+        this.gradeBypass = owner;
+        try {
+            this.renderAt(this.lastTime || 0, { dt: 0, playing: !!this.lastPlaying });
+        } finally {
+            this.gradeBypass = null;
+        }
+        const gl = r.getContext();
+        const w = gl.drawingBufferWidth;
+        const h = gl.drawingBufferHeight;
+        const R = 2;
+        const x0 = Math.max(0, Math.min(w - 1, Math.round(fx * (w - 1))) - R);
+        const y0 = Math.max(0, Math.min(h - 1, Math.round((1 - fy) * (h - 1))) - R);
+        const ww = Math.min(w - x0, 2 * R + 1);
+        const hh = Math.min(h - y0, 2 * R + 1);
+        const buf = new Uint8Array(ww * hh * 4);
+        r.setRenderTarget(null);
+        gl.readPixels(x0, y0, ww, hh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        const sum = [0, 0, 0];
+        for (let i = 0; i < ww * hh; i++) for (let c = 0; c < 3; c++) sum[c] += buf[i * 4 + c];
+        this.dirty = true;
+        return sum.map((v) => v / (ww * hh * 255));
+    }
+
     setProject(project) {
         this.project = project;
         const out = project.output || {};
@@ -886,7 +1060,7 @@ export default class Engine {
     // ---- Effects ----------------------------------------------------------------------
 
     rebuildPost() {
-        const effects = this.project.objects.filter((o) => !o.sceneId && OBJECT_TYPES[o.type]?.category === 'effect');
+        const effects = this.project.objects.filter(isEffect);
         const key = effects.map((e) => `${e.id}:${e.type}`).join(',');
         if (key === this.postKey) return;
         this.postKey = key;
@@ -906,12 +1080,15 @@ export default class Engine {
         });
         c.addPass(this.matteTop);
         c.addPass(this.gamma);
+        c.addPass(this.ungamma);
         this.postPasses = effects.filter((e) => e.type !== 'glow' && !NOT_PASSES.has(e.type)).map((e) => {
             let pass;
             if (isLensFx(e.type)) pass = makeLensPass(e.type);
             else pass = new ShaderPass(e.type === 'grade' ? GradeShader : DreamHazeShader);
             c.addPass(pass);
-            return { id: e.id, type: e.type, pass };
+            return {
+                id: e.id, type: e.type, pass, space: spaceOf(e.type),
+            };
         });
         // New passes size themselves from the composer at the next frame.
         this.composerSized = null;
@@ -961,9 +1138,9 @@ export default class Engine {
                 u.tint.value = Math.min(1, p.amount);
                 u.time.value = frame.t;
             } else {
-                GRADE_KEYS.forEach((k) => { u[k].value = p[k]; });
-                u.invert.value = p.invert ? 1 : 0;
-                u.aspect.value = size.x / Math.max(1, size.y);
+                // Left out while its colour is picked (pickColor): the colour as it comes in.
+                if (id === this.gradeBypass) pass.enabled = false;
+                else applyGradePass(pass, p, size.x / Math.max(1, size.y));
             }
             any = any || pass.enabled;
         });
@@ -1016,6 +1193,25 @@ export default class Engine {
             });
         }
         any = any || this.objectLines.length > 0;
+        // 2D objects are laid in the stack, which needs the frame in a target.
+        any = any || this.flatNow.size > 0;
+        // The stack as it runs now, bottom first (what draws nothing now left out).
+        const glowOf = new Map(this.glowPasses.map((g) => [g.id, g]));
+        const passOf = new Map(this.postPasses.map((x) => [x.id, x]));
+        const pictureOf = new Map(this.pictureFx.filter((e) => e.target === 'program').map((e) => [e.obj.id, e]));
+        this.stackIds = stackOf(this.project);
+        this.stackNow = this.stackIds.map((id, index) => {
+            if (id === TRACKS) return { kind: 'tracks', id, index };
+            const flat = this.flatNow.get(id);
+            if (flat) return { kind: '2d', id, index, ...flat };
+            const g = glowOf.get(id);
+            if (g) return g.point.enabled || g.bloom.enabled ? { kind: 'glow', index, ...g } : null;
+            const pic = pictureOf.get(id);
+            if (pic) return { kind: 'picture', id, index, fx: pic };
+            const pass = passOf.get(id);
+            if (pass?.pass.enabled) return { kind: 'pass', index, ...pass };
+            return null;
+        }).filter(Boolean);
         const keepLines = new Set([
             ...this.pictureFx.filter((e) => e.kind === 'lines').map((e) => e.obj.id),
             ...this.objectLines.map((a) => `obj:${a.obj.id}`),
@@ -1052,10 +1248,18 @@ export default class Engine {
     // effects but bent the same way (drawOverlayBent), so the pointer meets
     // them through it too: what shows and what takes the click never differ.
 
-    /** The distortions bending the picture now, outermost first. */
-    lensWarps() {
-        if (this.mode === 'edit' || this.exporting || !this.postPasses) return [];
-        return this.postPasses.filter((x) => x.type === 'distort' && x.pass.enabled).map((x) => x.pass.uniforms).reverse();
+    /**
+     * The distortions bending the picture now, outermost first: of what is
+     * in the stack at `id` (a 2D object, say), only those under it; of the
+     * 3D picture (no `id`), all of them.
+     */
+    lensWarps(id = null) {
+        if (this.mode === 'edit' || this.exporting || !this.stackNow) return [];
+        const at = id ? this.stackIds?.indexOf(id) ?? -1 : -1;
+        return this.stackNow
+            .filter((x) => x.kind === 'pass' && x.type === 'distort' && x.pass.enabled && (at < 0 || x.index < at))
+            .map((x) => x.pass.uniforms)
+            .reverse();
     }
 
     /** The helpers' layer drawn on its own and laid over the screen through the lens (BEND_FRAG). */
@@ -1091,19 +1295,19 @@ export default class Engine {
         q.render(r);
     }
 
-    /** What changes where things show: for anything kept in step with it. */
-    lensKey() {
-        return this.lensWarps().map((U) => [U.k1.value, U.k2.value, U.zoom.value, U.fill.value, U.edge.value, U.aspect.value, U.centre.value.x, U.centre.value.y].join()).join('|');
+    /** What changes where things show (what is at `id` in the stack): for anything kept in step with it. */
+    lensKey(id = null) {
+        return this.lensWarps(id).map((U) => [U.k1.value, U.k2.value, U.zoom.value, U.fill.value, U.edge.value, U.aspect.value, U.centre.value.x, U.centre.value.y].join()).join('|');
     }
 
     /**
      * Where on the drawn frame (u, v 0..1, v up) the screen's point (u, v)
      * shows, or null where it shows nothing of it (past a black edge).
      */
-    lensToFrame(u, v) {
+    lensToFrame(u, v, id = null) {
         let x = u;
         let y = v;
-        for (const U of this.lensWarps()) {
+        for (const U of this.lensWarps(id)) {
             [x, y] = lensWarp(U, x, y);
             const edge = U.edge.value;
             if (edge > 1.5) { x = 1 - Math.abs(1 - (((x % 2) + 2) % 2)); y = 1 - Math.abs(1 - (((y % 2) + 2) % 2)); }
@@ -1114,10 +1318,10 @@ export default class Engine {
     }
 
     /** Where on the screen (u, v) the drawn frame's point (u, v) shows: lensToFrame undone. */
-    lensToScreen(u, v) {
+    lensToScreen(u, v, id = null) {
         let x = u;
         let y = v;
-        const warps = this.lensWarps();
+        const warps = this.lensWarps(id);
         for (let i = warps.length - 1; i >= 0; i--) {
             const tx = x;
             const ty = y;
@@ -1133,11 +1337,11 @@ export default class Engine {
         return { x, y };
     }
 
-    /** A pointer event's place on the canvas followed back through the lens, in client pixels; null where nothing shows. */
-    unlensEvent(e) {
+    /** A pointer event's place on the canvas followed back through the lens (what bends `id`), in client pixels; null where nothing shows. */
+    unlensEvent(e, id = null) {
         const box = this.renderer.domElement.getBoundingClientRect();
-        if (!this.lensWarps().length) return { x: e.clientX, y: e.clientY };
-        const q = this.lensToFrame((e.clientX - box.left) / box.width, 1 - (e.clientY - box.top) / box.height);
+        if (!this.lensWarps(id).length) return { x: e.clientX, y: e.clientY };
+        const q = this.lensToFrame((e.clientX - box.left) / box.width, 1 - (e.clientY - box.top) / box.height, id);
         return q ? { x: box.left + q.x * box.width, y: box.top + (1 - q.y) * box.height } : null;
     }
 
@@ -1150,6 +1354,8 @@ export default class Engine {
     hitsAt(s, ray, only = null) {
         const targets = [];
         s.adapters.forEach((a, id) => {
+            // The 2D over the frame is met apart (pick), each through the lens under it.
+            if (!only && this.flatNow.has(id)) return;
             if ((!only || id === only) && a.object?.visible !== false && !this.hiddenIds?.has(id)) targets.push(a.object);
         });
         const shown = (o) => { for (let x = o; x; x = x.parent) if (!x.visible) return false; return true; };
@@ -1167,7 +1373,7 @@ export default class Engine {
     shownAt(id, x, y) {
         const s = this.scenes.get(this.activeSceneId);
         if (!s || !this.activeCamera) return false;
-        const at = this.unlensEvent({ clientX: x, clientY: y });
+        const at = this.unlensEvent({ clientX: x, clientY: y }, id);
         if (!at) return false;
         const box = this.renderer.domElement.getBoundingClientRect();
         const ray = new THREE.Raycaster();
@@ -1183,18 +1389,21 @@ export default class Engine {
         const s = this.scenes.get(this.activeSceneId);
         if (!s) return;
         const box = this.renderer.domElement.getBoundingClientRect();
+        // The 2D over the frame is over all the 3D: the topmost in the stack
+        // showing something here (each met through the lens under it).
+        const flat = [...this.stackNow].reverse().find((x) => x.kind === '2d' && this.shownAt(x.id, e.clientX, e.clientY));
         // Where the click lands on what is drawn, through any lens distortion.
         const at = this.unlensEvent(e);
-        if (!at) {
-            // Past the picture's edge: nothing there to pick.
+        const only = (id) => {
             this.pickStart = { x: e.clientX, y: e.clientY };
             const none = (ev) => {
                 window.removeEventListener('pointerup', none);
-                if (Math.hypot(ev.clientX - this.pickStart.x, ev.clientY - this.pickStart.y) <= 4) this.emit('pick', null);
+                if (Math.hypot(ev.clientX - this.pickStart.x, ev.clientY - this.pickStart.y) <= 4) this.emit('pick', id);
             };
             window.addEventListener('pointerup', none);
-            return;
-        }
+        };
+        // Past the picture's edge: nothing of the 3D there to pick.
+        if (!at) { only(flat ? flat.id : null); return; }
         // A corner marker, by distance on screen: they are only a few pixels across.
         if (this.cornerTargetNow && this.cornerHandles.visible) {
             const p = new THREE.Vector3();
@@ -1210,6 +1419,7 @@ export default class Engine {
             });
             if (best) { this.emit('cornerPick', best.i); return; }
         }
+        if (flat) { only(flat.id); return; }
         const ndc = new THREE.Vector2(((at.x - box.left) / box.width) * 2 - 1, -((at.y - box.top) / box.height) * 2 + 1);
         const ray = new THREE.Raycaster();
         ray.params.Points.threshold = 0.02;
@@ -1728,6 +1938,7 @@ export default class Engine {
         if (!this.renderer || !P) return;
         const dt = opts.dt ?? 0;
         const exporting = !!opts.exporting;
+        this.lastPlaying = !!opts.playing;
         // Flying runs on the wall clock: the timeline's step is zero while
         // it is paused, which is when you most want to look around.
         const now = performance.now();
@@ -1789,7 +2000,9 @@ export default class Engine {
         // pictures, visualizers) isn't there, nor picked, hidden ones shown or not.
         const editing = this.mode === 'edit' && !exporting;
         const resolved = new Map(objects.map((o) => {
-            const p = resolveObject(o, frame);
+            let p = resolveObject(o, frame);
+            // Its own grade left out while a colour is picked for it (pickColor).
+            if (o.id === this.gradeBypass && p.gradeOn) p = { ...p, gradeOn: false };
             if (editing && p.space === 'frame' && isPatchType(o.type)) return [o.id, p.visible === false ? p : { ...p, visible: false }];
             return [o.id, showHidden && p.visible === false && showable(o.type) ? { ...p, visible: true } : p];
         }));
@@ -1818,6 +2031,10 @@ export default class Engine {
         const rig = S?.rig;
         const drawSize = this.renderer.getDrawingBufferSize(new THREE.Vector2());
         const aspect = drawSize.x / Math.max(1, drawSize.y);
+        // The take's solve at this moment: what the 'solve' camera and any
+        // camera object following it film through.
+        const solve = this.solveView(rig, takeTime, takeP);
+        this.lastSolve = solve;
         let cam;
         this.throughId = null; // the camera object looked through, if any ('solve': the take's)
         if (!this.programView) {
@@ -1831,31 +2048,47 @@ export default class Engine {
             const sw = base?.clip.cameraSwitch;
             const swCtrl = sw && P.controllers.find((c) => c.id === sw.controller && isSwitch(c));
             if (swCtrl) camId = sw.map?.[switchStateAt(swCtrl, t, frame.controller)] ?? camId;
-            const camObj = camId && camId !== 'solve'
-                ? objects.find((o) => o.id === camId && o.type === 'camera')
-                : (base?.media.kind === 'stage' ? objects.find((o) => o.type === 'camera') : null);
-            if (camObj) {
-                this.throughId = camObj.id;
-                const pose = cameraPoseAt(camObj, resolveObject(camObj, frame), t);
-                cam = pose.ortho ? this.orthoCamera : this.objectCamera;
-                cam.position.copy(pose.pos);
-                cam.quaternion.copy(pose.quat);
-                if (pose.ortho) {
-                    setOrtho(cam, pose.height, aspect, 0.01, 1000);
+            // A view by id: 'solve' (or nothing, on a take) is the take's
+            // solve; a camera object is its pose (the solve's, if it follows it).
+            const viewOf = (id) => {
+                const o = id && id !== 'solve'
+                    ? objects.find((x) => x.id === id && x.type === 'camera')
+                    : (base?.media.kind === 'stage' ? objects.find((x) => x.type === 'camera') : null);
+                if (o) return { id: o.id, ...cameraPoseAt(o, resolveObject(o, frame), t, solve) };
+                return solve ? { id: 'solve', ...solve } : null;
+            };
+            // Or, blending, two views and how far between them the
+            // controller (keyframes, usually) is: 0 the first, 1 the second.
+            const bl = base?.clip.cameraBlend;
+            const blCtrl = bl && P.controllers.find((c) => c.id === bl.controller);
+            let view = null;
+            if (blCtrl) {
+                const a = viewOf(bl.from);
+                const b = viewOf(bl.to);
+                const x = Math.max(0, Math.min(1, frame.value(blCtrl.id) || 0));
+                if (a && b) {
+                    // At either end it is that camera exactly (a solve's own frustum).
+                    view = x <= 1e-4 ? a : x >= 1 - 1e-4 ? b : { ...blendViews(a, b, x, aspect), id: x < 0.5 ? a.id : b.id };
+                } else view = a || b;
+            } else view = viewOf(camId);
+            if (view?.solve) {
+                this.throughId = view.id;
+                cam = this.trackedCamera;
+                cam.position.copy(view.pos);
+                cam.quaternion.copy(view.quat);
+                applyIntrinsics(cam, view.intr, aspect);
+            } else if (view) {
+                this.throughId = view.id;
+                cam = view.ortho ? this.orthoCamera : this.objectCamera;
+                cam.position.copy(view.pos);
+                cam.quaternion.copy(view.quat);
+                if (view.ortho) {
+                    setOrtho(cam, view.height, aspect, 0.01, 1000);
                 } else {
-                    cam.fov = pose.fov;
+                    cam.fov = view.fov;
                     cam.aspect = aspect;
                     cam.updateProjectionMatrix();
                 }
-            } else if (rig?.track && !rig.track.unsolved && takeTime != null) {
-                this.throughId = 'solve';
-                cam = this.trackedCamera;
-                // A depth take's camera holds at each frame's pose, stepping with its footage and depth.
-                const pose = rig.isDepth ? rig.poseAt(takeTime) : poseAt(takeTime, rig.track);
-                if (pose) { cam.position.copy(pose.pos); cam.quaternion.copy(pose.quat); }
-                // A depth take films through the lens its depth is unprojected with (the Take's focal scale).
-                const lens = rig.isDepth ? rig.intrinsics(Math.max(0.05, Number.isFinite(takeP?.focalScale) ? takeP.focalScale : 1)) : null;
-                applyIntrinsics(cam, lens || rig.track.intrinsics, aspect);
             } else {
                 cam = this.freeCamera;
                 cam.aspect = aspect;
@@ -1969,16 +2202,9 @@ export default class Engine {
                 if (!owners.has(o.parentId)) owners.set(o.parentId, new Set());
                 owners.get(o.parentId).add(o.pointLabel.index);
             });
-            // 2D objects stack by their Order, then as they were added (later in front).
-            const flatRank = new Map(objects
-                .map((o, i) => ({ o, i, p: resolved.get(o.id) }))
-                .filter(({ o, p }) => p?.space === 'frame' && isPatchType(o.type))
-                .sort((x, y) => (x.p.frameZ || 0) - (y.p.frameZ || 0) || x.i - y.i)
-                .map(({ o }, r) => [o.id, r]));
             order.forEach((o) => {
                 const a = S.adapters.get(o.id);
                 if (!a) return;
-                if (a.text) a.text.frameRank = flatRank.get(o.id) ?? 0;
                 if (o.type === 'spline') a.knotOwners = owners.get(o.id) || null;
                 if (o.type === 'splinePoint') {
                     a.look = resolved.get(o.parentId) || {};
@@ -1993,6 +2219,12 @@ export default class Engine {
         // Text, pictures and visualizers drawing nothing at all now (empty
         // words from a blank Text controller, say) are as good as hidden.
         S?.adapters.forEach((a, id) => { if (a.text?.blank?.()) this.hiddenIds.add(id); });
+        // What is laid over the frame now (2D), each drawn in its place in the stack (runStack).
+        this.flatNow = new Map();
+        S?.adapters.forEach((a, id) => {
+            const p = resolved.get(id);
+            if (a.text && p?.space === 'frame' && a.object.visible && !this.hiddenIds.has(id)) this.flatNow.set(id, { a, p });
+        });
         this.placeSun(S, sunP);
         this.placeEmission(S, rig, ofType);
         this.syncHelpers(objects, resolved, S, takeTime);
@@ -2015,6 +2247,16 @@ export default class Engine {
                 // What the mattes do to it (a spline's points as to their spline).
                 const matte = matteOf(a.parentId ? resolved.get(a.parentId) || p : p);
                 if (matte === 'hidden' && a.object.visible) hiddenCount++;
+                // Laid over the frame (2D): on a layer of its own, drawn only in the stack.
+                if (a.text && p?.space === 'frame') {
+                    const flatWalk = (o) => {
+                        if (o !== a.object && o.userData.objectId && o.userData.objectId !== id) return;
+                        o.layers.set(o.userData.handle ? LAYER.OVERLAY : LAYER.FLAT_LAST);
+                        o.children.forEach(flatWalk);
+                    };
+                    flatWalk(a.object);
+                    return;
+                }
                 const matteBit = matte === 'over' ? 1 << LAYER.OVER_MATTE : matte === 'hidden' ? 1 << LAYER.UNDER_MATTE : 0;
                 // At the footage's depth (a spline's points as their spline is): drawn in drawAtDepth.
                 const depthBit = atDepthOn && (a.parentId ? resolved.get(a.parentId) || p : p)?.depthLayer === 'depth' ? 1 << LAYER.AT_DEPTH : 0;
@@ -2051,6 +2293,8 @@ export default class Engine {
             // Mattes and windows crop by the footage quad's cover, footage shown or not.
             this.coverQuad(this.bgQuad, rig.track?.intrinsics, aspect);
         }
+        // Whether the real scene is in the picture: objects at depth are behind it only then.
+        this.realShown = this.bgQuad.visible || !!mapShown;
 
         // Plain video layers over the base (preview only).
         const layers = [];
@@ -2060,7 +2304,7 @@ export default class Engine {
                 if (!tex) return;
                 const tr = resolveTrack(ov.track, frame);
                 layers.push({
-                    tex, opacity: tr.opacity ?? 1, media: ov.media, trackId: ov.track.id, grade: tr,
+                    tex, opacity: tr.opacity ?? 1, media: ov.media, trackId: ov.track.id, grade: ov.track.id === this.gradeBypass ? null : tr,
                 });
             });
         }
@@ -2128,6 +2372,25 @@ export default class Engine {
     }
 
     /** Scale the footage quad to cover an output of `aspect`, as the solve's frustum is. */
+    /**
+     * The take's solve at `takeTime`: where its camera was and the lens it
+     * filmed through (a zoom take's own focal at that frame; a depth take's
+     * through its Take's focal scale), or null without one.
+     */
+    solveView(rig, takeTime, takeP) {
+        if (!rig?.track || rig.track.unsolved || takeTime == null) return null;
+        // A depth take's camera holds at each frame's pose, stepping with its footage and depth.
+        const pose = rig.isDepth ? rig.poseAt(takeTime) : poseAt(takeTime, rig.track);
+        if (!pose) return null;
+        const intr = rig.isDepth
+            ? rig.intrinsics(Math.max(0.05, Number.isFinite(takeP?.focalScale) ? takeP.focalScale : 1)) || rig.track.intrinsics
+            : intrinsicsAt(rig.track.intrinsics, pose);
+        if (!intr) return null;
+        return {
+            pos: pose.pos, quat: pose.quat, intr, fov: 2 * Math.atan(intr.height / (2 * intr.fy)) / D2R, solve: true, ortho: false, height: 4,
+        };
+    }
+
     coverQuad(quad, intr, aspect) {
         const src = intr ? intr.width / intr.height : aspect;
         const sx = aspect > src ? 1 : src / aspect;
@@ -2398,7 +2661,7 @@ export default class Engine {
             this.cameraHelpers.delete(id);
         });
         cams.forEach((o) => {
-            const pose = cameraPoseAt(o, resolved.get(o.id), takeTime ?? this.lastTime);
+            const pose = cameraPoseAt(o, resolved.get(o.id), takeTime ?? this.lastTime, this.lastSolve);
             let h = this.cameraHelpers.get(o.id);
             if (h && h.userData.ortho !== pose.ortho) {
                 h.removeFromParent();
@@ -2419,10 +2682,12 @@ export default class Engine {
         const track = S?.rig?.track;
         const pose = track && !track.unsolved && takeTime != null
             ? (S.rig.isDepth ? S.rig.poseAt(takeTime) : poseAt(takeTime, track)) : null;
-        this.solveHelper.visible = !!pose && frustums && this.throughId !== 'solve';
+        // A camera object following the solve draws it instead.
+        const shown = cams.some((o) => resolved.get(o.id)?.source === 'solve');
+        this.solveHelper.visible = !!pose && frustums && !shown && this.throughId !== 'solve';
         if (pose) {
             // A depth take's camera films through its Take's focal scale.
-            const intr = S.rig.isDepth ? S.rig.intrinsics() || track.intrinsics : track.intrinsics;
+            const intr = S.rig.isDepth ? S.rig.intrinsics() || track.intrinsics : intrinsicsAt(track.intrinsics, pose);
             const fov = THREE.MathUtils.radToDeg(2 * Math.atan(intr.height / (2 * intr.fy)));
             this.placeFrustum(this.solveHelper, pose.pos, pose.quat, fov, reach);
         }
@@ -2468,18 +2733,15 @@ export default class Engine {
     /**
      * The 3D-objects glow's source: everything in the scene in front of the
      * footage, over black. The footage and video layers are drawn apart from
-     * the scene, so they are not in it; text laid over the frame is set aside.
+     * the scene, so they are not in it; nor is the 2D over the frame (on a
+     * layer of its own, drawn in the stack).
      */
     drawSceneSource(r, cam) {
-        const flat = [];
-        this.scene.traverseVisible((o) => { if (o.userData.frame2D) flat.push(o); });
-        flat.forEach((o) => { o.visible = false; });
         this.withHidden(r, cam, (layer) => {
             if (layer === LAYER.FRONT) this.renderLayer(this.composeScene, cam, LAYER.FRONT, r);
             else { cam.layers.set(layer); r.render(this.scene, cam); }
         }, [LAYER.AT_DEPTH]);
         this.drawAtDepth(this.composeScene, cam, false);
-        flat.forEach((o) => { o.visible = true; });
         this.holdOutSource();
     }
 
@@ -2526,31 +2788,19 @@ export default class Engine {
         cam.layers.set(LAYER.FRONT);
     }
 
-    /** The scene in front of the footage (`lift`: less what is drawn over the mattes, which waits for them). */
+    /**
+     * The scene in front of the footage (`lift`: less what is drawn over the
+     * mattes, which waits for them). What is laid over the frame (2D text,
+     * pictures, visualizers) isn't: it is on a layer of its own, laid in the
+     * stack over the finished 3D (runStack).
+     */
     drawFront(S, cam, lift) {
         const r = this.renderer;
-        // What is laid over the frame (2D text, pictures, visualizers) goes
-        // last, over all the 3D: after what is hidden behind the mattes (its
-        // own pass) and what is at depth (laid over the frame after the rest).
-        // (Not what a matte hides or what goes over the mattes: those have passes of their own.)
-        const flat = [];
-        this.scene.traverseVisible((o) => {
-            if (o.userData.frame2D && o.layers.isEnabled(LAYER.FRONT)
-                && !o.layers.isEnabled(LAYER.UNDER_MATTE) && !o.layers.isEnabled(LAYER.OVER_MATTE)) flat.push(o);
-        });
-        const flatMasks = flat.map((o) => o.layers.mask);
-        flat.forEach((o) => { o.layers.mask = 1 << LAYER.FLAT_LAST; });
         this.withHidden(r, cam, (layer) => {
             if (layer === LAYER.FRONT) this.renderLayer(S, cam, LAYER.FRONT);
             else { cam.layers.set(layer); r.render(this.scene, cam); }
         }, lift ? [LAYER.OVER_MATTE, LAYER.AT_DEPTH] : [LAYER.AT_DEPTH]);
         this.drawAtDepth(S, cam);
-        if (flat.length) {
-            cam.layers.set(LAYER.FLAT_LAST);
-            r.render(this.scene, cam);
-            cam.layers.set(LAYER.FRONT);
-        }
-        flat.forEach((o, i) => { o.layers.mask = flatMasks[i]; });
     }
 
     /**
@@ -2626,12 +2876,26 @@ export default class Engine {
         const masks = lot.map((o) => o.layers.mask);
         lot.forEach((o) => { o.layers.disable(LAYER.FRONT); o.layers.disable(LAYER.SCAN_FRONT); });
         const skip = [];
-        this.scene.traverseVisible((o) => { if (o.userData.frame2D || o.isPoints || o.isLine || o.isSprite) skip.push(o); });
+        const swapped = [];
+        // Points stand for the real scene too: with it not shown (a take's
+        // points alone), what is at depth is behind them where they are.
+        const pointDepth = [];
+        this.scene.traverseVisible((o) => {
+            const solidPoints = o.isPoints && !occ && !o.userData.frame2D
+                && (Array.isArray(o.material) ? o.material : [o.material]).filter((m) => m && m.depthWrite);
+            if (solidPoints && solidPoints.length) {
+                // Their own material (their size), writing depth only.
+                solidPoints.forEach((m) => { if (m.colorWrite && !pointDepth.includes(m)) { m.colorWrite = false; pointDepth.push(m); } });
+            } else if (o.userData.frame2D || o.isPoints || o.isLine || o.isSprite) skip.push(o);
+            // Depth only; text, pictures and visualizers only where they draw something (cutout.js).
+            else if (o.isMesh) swapped.push([o, o.material]);
+        });
         skip.forEach((o) => { o.visible = false; });
-        this.scene.overrideMaterial = this.depthOnly;
+        swapped.forEach(([o]) => { o.material = withCut(this.depthOnly, o); });
         cam.layers.set(LAYER.FRONT);
         r.render(this.scene, cam);
-        this.scene.overrideMaterial = null;
+        pointDepth.forEach((m) => { m.colorWrite = true; });
+        swapped.forEach(([o, m]) => { o.material = m; });
         skip.forEach((o) => { o.visible = true; });
         lot.forEach((o, i) => { o.layers.mask = masks[i]; });
         if (occ) occ.visible = occWas;
@@ -2668,6 +2932,9 @@ export default class Engine {
 
     /** What stands for the real scene's depth in scene `S` (objects at depth are behind it), or null. */
     realSceneOccluder(S) {
+        // Only while the real scene is shown (the footage, or the depth take's
+        // Depth map): with neither, there is nothing there to stand in front.
+        if (!this.realShown) return null;
         return S?.rig?.solidOccluder || S?.rig?.occluder || null;
     }
 
@@ -2705,7 +2972,13 @@ export default class Engine {
         this.holdout.apply(this.blackTex);
     }
 
-    /** The points-only glow's source: points in front of the footage, solids still writing depth. */
+    /**
+     * The points-only glow's source: points in front of the footage, solids
+     * still writing depth (text and pictures in the scene only where they
+     * draw), so a point hidden behind one is left out. Points at the
+     * footage's depth (Layer: At depth) go last, behind the real scene's
+     * depth too, as they are drawn: one the real scene hides doesn't glow.
+     */
     drawPointSource(r, cam) {
         const points = [];
         const solids = [];
@@ -2715,25 +2988,121 @@ export default class Engine {
             else if (o.isLineSegments2 || o.isLine) lines.push(o);
             else if (o.isMesh) solids.push(o);
         });
+        const deep = points.filter((o) => o.layers.isEnabled(LAYER.AT_DEPTH));
+        const occ = deep.length ? this.realSceneOccluder(this.composeScene) : null;
         const mats = [];
         solids.forEach((o) => (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => {
             if (m && m.colorWrite) { m.colorWrite = false; mats.push(m); }
         }));
+        const show = (list, v) => list.forEach((o) => { o.visible = v; });
         const draw = (layer) => {
             mats.forEach((m) => { m.colorWrite = false; });
-            points.forEach((o) => { o.visible = false; });
-            lines.forEach((o) => { o.visible = false; });
+            show(points, false);
+            show(lines, false);
             cam.layers.set(layer);
             r.render(this.scene, cam);
             mats.forEach((m) => { m.colorWrite = true; });
-            solids.forEach((o) => { o.visible = false; });
-            points.forEach((o) => { o.visible = true; });
+            show(solids, false);
+            show(points, true);
+            show(deep, false);
             r.render(this.scene, cam);
-            solids.forEach((o) => { o.visible = true; });
-            lines.forEach((o) => { o.visible = true; });
+            if (deep.length) {
+                show(points, false);
+                if (occ) {
+                    // The real scene's depth (its depth-only copy draws no colour).
+                    const was = occ.visible;
+                    occ.visible = true;
+                    r.render(this.scene, cam);
+                    occ.visible = was;
+                }
+                show(deep, true);
+                r.render(this.scene, cam);
+                show(points, true);
+            }
+            show(solids, true);
+            show(lines, true);
         };
         this.withHidden(r, cam, draw);
         this.holdOutSource();
+    }
+
+    /**
+     * What stands in front of the points for a glow (engine/pointCover.js):
+     * the points' depth, front and at depth apart; the solids' (their own
+     * materials drawing no colour, so cut-out text only where it draws); the
+     * real scene's for the points at depth; and the 2D laid so far. Drawn
+     * once a frame (a second glow of the points reuses it), unless the 2D
+     * under it differs. `depth` false: the 2D alone (a glow of the 3D).
+     */
+    pointCover(cam, depth = true) {
+        const r = this.renderer;
+        const flat = this.flatAlphaOn ? this.flatAlphaRT.texture : null;
+        if (!this.pointCoverFx) this.pointCoverFx = new PointCover(r);
+        const pc = this.pointCoverFx;
+        const size = r.getDrawingBufferSize(new THREE.Vector2());
+        pc.setSize(size.x, size.y);
+        if (!depth) return flat ? pc.flatCover(flat) : null;
+        const key = `${this.drawNo}:${this.flatAlphaCount || 0}`;
+        if (this.pointCoverKey === key) return this.pointCoverTex;
+        const prevTarget = r.getRenderTarget();
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        const prevMask = cam.layers.mask;
+        const front = [];
+        const deep = [];
+        const solids = [];
+        const lines = [];
+        this.scene.traverseVisible((o) => {
+            if (o.isLight || !o.layers.isEnabled(LAYER.FRONT)) return;
+            if (o.isPoints || o.isInstancedMesh) (o.layers.isEnabled(LAYER.AT_DEPTH) ? deep : front).push(o);
+            else if (o.isLineSegments2 || o.isLine || o.isSprite || o.material?.isShadowMaterial) lines.push(o);
+            else if (o.isMesh) solids.push(o);
+        });
+        // (Shadow catchers are the scan's or depth's surface drawn for its shadows: not in front of anything.)
+        const all = [...front, ...deep, ...solids, ...lines];
+        const was = all.map((o) => o.visible);
+        const only = (list) => { all.forEach((o) => { o.visible = false; }); list.forEach((o) => { o.visible = true; }); };
+        const into = (which) => {
+            r.setRenderTarget(pc.target(which));
+            r.setClearColor(0x000000, 0);
+            r.clear(true, true, false);
+        };
+        cam.layers.set(LAYER.FRONT);
+        // The points, each writing its depth (a soft one too).
+        const pointMats = [];
+        [...front, ...deep].forEach((o) => (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => {
+            if (m && !m.depthWrite) { m.depthWrite = true; pointMats.push(m); }
+        }));
+        into('a');
+        if (front.length) { only(front); r.render(this.scene, cam); }
+        into('b');
+        if (deep.length) { only(deep); r.render(this.scene, cam); }
+        pointMats.forEach((m) => { m.depthWrite = false; });
+        // What hides them: the solids, as they write depth, drawing no colour.
+        const solidMats = [];
+        solids.forEach((o) => (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => {
+            if (m && m.colorWrite) { m.colorWrite = false; solidMats.push(m); }
+        }));
+        into('solid');
+        if (solids.length) { only(solids); r.render(this.scene, cam); }
+        solidMats.forEach((m) => { m.colorWrite = true; });
+        // And for the points at depth, the real scene.
+        const occ = deep.length ? this.realSceneOccluder(this.composeScene) : null;
+        into('real');
+        if (occ) {
+            only([]);
+            const occWas = occ.visible;
+            occ.visible = true;
+            r.render(this.scene, cam);
+            occ.visible = occWas;
+        }
+        all.forEach((o, i) => { o.visible = was[i]; });
+        cam.layers.mask = prevMask;
+        r.setClearColor(prevClear, prevAlpha);
+        this.pointCoverTex = pc.finish(cam, { hasB: deep.length > 0, hasReal: !!occ, flat });
+        this.pointCoverKey = key;
+        r.setRenderTarget(prevTarget);
+        return this.pointCoverTex;
     }
 
     /**
@@ -2901,43 +3270,10 @@ export default class Engine {
     }
 
     /**
-     * What is laid over the frame (2D text, pictures, visualizers) as
-     * coverage (alpha, glyphs and all), once a frame; null when there is
-     * none. A manifold's own lines and fill stay under it.
+     * Each manifold with lines of its own: found on it alone (what is in
+     * front hides them), drawn over the 3D picture (so under all the 2D,
+     * which is laid after it in the stack).
      */
-    flatCover(cam) {
-        if (this.flatCoverAt === this.drawNo) return this.flatCoverTex;
-        this.flatCoverAt = this.drawNo;
-        const flat = [];
-        this.scene.traverseVisible((o) => { if (o.userData.frame2D) flat.push(o); });
-        this.flatCoverTex = null;
-        if (!flat.length) return null;
-        const r = this.renderer;
-        const size = r.getDrawingBufferSize(new THREE.Vector2());
-        if (!this.flatRT) this.flatRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
-        if (this.flatRT.width !== size.x || this.flatRT.height !== size.y) this.flatRT.setSize(size.x, size.y);
-        const prevTarget = r.getRenderTarget();
-        const prevAuto = r.autoClear;
-        const prevClear = r.getClearColor(new THREE.Color());
-        const prevAlpha = r.getClearAlpha();
-        const masks = flat.map((o) => o.layers.mask);
-        flat.forEach((o) => { o.layers.mask = 1 << LAYER.FLAT_LAST; });
-        r.setRenderTarget(this.flatRT);
-        r.setClearColor(0x000000, 0);
-        r.autoClear = false;
-        r.clear(true, true, true);
-        cam.layers.set(LAYER.FLAT_LAST);
-        r.render(this.scene, cam);
-        cam.layers.set(LAYER.FRONT);
-        flat.forEach((o, i) => { o.layers.mask = masks[i]; });
-        r.setClearColor(prevClear, prevAlpha);
-        r.autoClear = prevAuto;
-        r.setRenderTarget(prevTarget);
-        this.flatCoverTex = this.flatRT.texture;
-        return this.flatCoverTex;
-    }
-
-    /** Each manifold with lines of its own: found on it alone (what is in front hides them), drawn over the frame. */
     drawObjectLines(cam, out, t) {
         const outW = this.project.output?.width || 1440;
         this.objectLines.forEach((a) => {
@@ -2946,7 +3282,7 @@ export default class Engine {
             const mode = matteModeOf(a.p);
             const hold = mode === 'over' ? null : mode === 'hidden' ? (this.hideOn ? this.hideMask.holdRT.texture : null) : this.composeHold;
             const res = this.linesRunner(`obj:${a.obj.id}`).run({
-                src: out, gbuffer: g, params: a.p, outW, time: t, hold, over: this.flatCover(cam), lumaOnSurface: true,
+                src: out, gbuffer: g, params: a.p, outW, time: t, hold, lumaOnSurface: true,
             });
             this.renderer.setRenderTarget(out);
             this.windows.blit(res.texture);
@@ -3211,8 +3547,10 @@ export default class Engine {
         const bgColor = (takeObj ? resolveObject(takeObj, frame) : null)?.bgColor || '#000000';
         const fx = this.applyEffects(frame);
         this.glowPasses.forEach(({ point }) => {
-            if (!point.enabled) point.drawSource = null;
-            else point.drawSource = point.mode === 'scene' ? (rr) => this.drawSceneSource(rr, cam) : (rr) => this.drawPointSource(rr, cam);
+            if (!point.enabled) { point.drawSource = null; point.drawCover = null; return; }
+            point.drawSource = point.mode === 'scene' ? (rr) => this.drawSceneSource(rr, cam) : (rr) => this.drawPointSource(rr, cam);
+            // What stops it: for the points, whatever is in front of them; for the 3D, the 2D under it.
+            point.drawCover = () => this.pointCover(cam, point.mode !== 'scene');
         });
         const out = fx ? this.composer.readBuffer : null;
         const drawScene = !!S;
@@ -3426,52 +3764,13 @@ export default class Engine {
         if (out && drawScene && this.objectLines.length) this.drawObjectLines(cam, out, frame.t);
         if (out && baseTrack) this.applyPictureFx(fxOn(baseTrack), out, frame.t);
 
-        // Plain video layers over the composite, before the effects.
-        const layerScale = (L, q) => this.layerScale(L, q, bufSize);
-        // A layer with a quad tree or pixel sort on its track: the layer
-        // alone, framed as it would be drawn, through those, then drawn as that.
-        layers.forEach((L) => {
-            const list = out ? fxOn(L.trackId) : [];
-            L.qt = null;
-            if (!list.length) return;
-            if (!this.qtLayerRT) this.qtLayerRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
-            if (this.qtLayerRT.width !== bufSize.x || this.qtLayerRT.height !== bufSize.y) this.qtLayerRT.setSize(bufSize.x, bufSize.y);
-            r.setRenderTarget(this.qtLayerRT);
-            r.setClearColor(0x000000, 1);
-            r.clear();
-            this.drawLayerAlone(L, bufSize);
-            L.qt = this.runPictureFx(list, this.qtLayerRT, frame.t).texture;
-        });
-        if (layers.length) {
-            r.setRenderTarget(out);
-            while (this.layerQuads.length < layers.length) {
-                const q = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), gradeMaterial({ transparent: true, depthTest: false, depthWrite: false }));
-                this.layerQuads.push(q);
-                this.layerScene.add(q);
-            }
-            this.layerQuads.forEach((q, i) => {
-                const L = layers[i];
-                q.visible = !!L;
-                if (!L) return;
-                const map = L.qt || L.tex;
-                if (q.material.map !== map) { q.material.map = map; q.material.needsUpdate = true; }
-                q.material.opacity = L.opacity;
-                setPictureGrade(q.material, L.qt ? null : L.grade);
-                q.renderOrder = i;
-                if (L.qt) q.scale.set(1, 1, 1);
-                else layerScale(L, q);
-            });
-            r.render(this.layerScene, this.bgCamera);
-        }
+        // The stack over the 3D picture: the video tracks, the 2D and the
+        // effects, in their order. Without a target (editing, nothing over
+        // it but the tracks), the tracks go straight onto the screen.
+        this.composeTracks = { layers, bufSize, fxOn };
+        if (out) this.runStack(cam, frame);
+        else if (layers.length) this.drawTracks(null, frame.t);
 
-        // Quad trees, pixel sorts and Blob Trackers over the whole program,
-        // in effect order, before the other effects.
-        if (out) this.applyPictureFx(fxOn('program'), out, frame.t);
-
-        if (fx) {
-            r.setRenderTarget(null);
-            this.composer.render();
-        }
         if (!this.exporting) {
             r.setRenderTarget(null);
             // The mesh editor's shell hides what is behind the scan from its
@@ -3488,6 +3787,175 @@ export default class Engine {
         // render, the mesh editor's picking) should be cut by it.
         MESH_CUT.winCutOn.value = 0;
         POINT_PUNCH.uPunchN.value = 0;
+    }
+
+    /**
+     * The plain video tracks over the bound picture (`target`, or the
+     * screen): each track's picture effects (quad trees, pixel sorts... aimed
+     * at it) on its picture alone first, when there is a target to run them.
+     */
+    drawTracks(target, t) {
+        const r = this.renderer;
+        const { layers, bufSize, fxOn } = this.composeTracks;
+        const layerScale = (L, q) => this.layerScale(L, q, bufSize);
+        // A layer with a quad tree or pixel sort on its track: the layer
+        // alone, framed as it would be drawn, through those, then drawn as that.
+        layers.forEach((L) => {
+            const list = target ? fxOn(L.trackId) : [];
+            L.qt = null;
+            if (!list.length) return;
+            if (!this.qtLayerRT) this.qtLayerRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+            if (this.qtLayerRT.width !== bufSize.x || this.qtLayerRT.height !== bufSize.y) this.qtLayerRT.setSize(bufSize.x, bufSize.y);
+            r.setRenderTarget(this.qtLayerRT);
+            r.setClearColor(0x000000, 1);
+            r.clear();
+            this.drawLayerAlone(L, bufSize);
+            L.qt = this.runPictureFx(list, this.qtLayerRT, t).texture;
+        });
+        r.setRenderTarget(target);
+        while (this.layerQuads.length < layers.length) {
+            const q = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), gradeMaterial({ transparent: true, depthTest: false, depthWrite: false }));
+            this.layerQuads.push(q);
+            this.layerScene.add(q);
+        }
+        this.layerQuads.forEach((q, i) => {
+            const L = layers[i];
+            q.visible = !!L;
+            if (!L) return;
+            const map = L.qt || L.tex;
+            if (q.material.map !== map) { q.material.map = map; q.material.needsUpdate = true; }
+            q.material.opacity = L.opacity;
+            setPictureGrade(q.material, L.qt ? null : L.grade);
+            q.renderOrder = i;
+            if (L.qt) q.scale.set(1, 1, 1);
+            else layerScale(L, q);
+        });
+        r.render(this.layerScene, this.bgCamera);
+    }
+
+    /**
+     * The stack (model/stack.js, as applyEffects found it for this frame)
+     * over the 3D picture in the composer's read buffer, bottom to top, then
+     * onto the screen. The frame is in linear light; an effect that works
+     * on display colour has it turned to that first, and back if what comes
+     * next wants linear (see DISPLAY_FX). The 2D laid so far is kept as
+     * coverage, which the points' glow stops at.
+     */
+    runStack(cam, frame) {
+        const r = this.renderer;
+        const c = this.composer;
+        let space = 'linear';
+        const run = (pass) => {
+            pass.render(r, c.writeBuffer, c.readBuffer, 0, false);
+            if (pass.needsSwap) c.swapBuffers();
+        };
+        const to = (want) => {
+            if (want === 'any' || want === space) return;
+            run(want === 'display' ? this.gamma : this.ungamma);
+            space = want;
+        };
+        this.flatAlphaOn = false;
+        this.flatAlphaCount = 0;
+        this.stackNow.forEach((it) => {
+            if (it.kind === 'tracks') {
+                if (!this.composeTracks.layers.length) return;
+                to('linear');
+                this.drawTracks(c.readBuffer, frame.t);
+            } else if (it.kind === '2d') {
+                to('linear');
+                this.drawFlat(it, cam);
+            } else if (it.kind === 'picture') {
+                to('linear');
+                this.applyPictureFx([it.fx], c.readBuffer, frame.t);
+            } else if (it.kind === 'glow') {
+                to('linear');
+                // The frame before it laid back over a held-out object (a matte), after.
+                const snap = this.matteSnap.enabled;
+                if (snap) run(this.matteSnap);
+                if (it.point.enabled) run(it.point);
+                if (it.bloom.enabled) run(it.bloom);
+                if (snap) run(this.matteTop);
+            } else if (it.kind === 'pass') {
+                to(it.space);
+                run(it.pass);
+            }
+        });
+        to('display');
+        r.setRenderTarget(null);
+        this.copyQuad.material.uniforms.tSrc.value = c.readBuffer.texture;
+        this.copyQuad.render(r);
+    }
+
+    /**
+     * A 2D object (`it` of the stack: its adapter and parameters) laid over
+     * the composer's read buffer: drawn on its own into a target (plainly,
+     * premultiplied), then laid with its blend, held off the mattes as it
+     * is (the take's holdouts, every matte, or none); its coverage kept.
+     */
+    drawFlat({ id, a, p }, cam) {
+        const r = this.renderer;
+        const c = this.composer;
+        const read = c.readBuffer;
+        const w = read.width;
+        const h = read.height;
+        if (!this.layerRT) this.layerRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+        if (this.layerRT.width !== w || this.layerRT.height !== h) this.layerRT.setSize(w, h);
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        r.setRenderTarget(this.layerRT);
+        r.setClearColor(0x000000, 0);
+        r.clear(true, true, false);
+        // It alone, blended plainly over nothing (its blend is the lay's).
+        const others = [];
+        this.flatNow.forEach((x, oid) => { if (oid !== id && x.a.object.visible) others.push(x.a.object); });
+        others.forEach((o) => { o.visible = false; });
+        const mats = [a.text.basic, a.text.lit];
+        const keep = mats.map((m) => [m.blending, m.blendSrc, m.blendDst, m.blendEquation, m.blendSrcAlpha, m.blendDstAlpha, m.blendEquationAlpha]);
+        mats.forEach((m) => {
+            m.blending = THREE.CustomBlending;
+            m.blendEquation = THREE.AddEquation;
+            m.blendSrc = m.premultipliedAlpha ? THREE.OneFactor : THREE.SrcAlphaFactor;
+            m.blendDst = THREE.OneMinusSrcAlphaFactor;
+            m.blendEquationAlpha = THREE.AddEquation;
+            m.blendSrcAlpha = THREE.OneFactor;
+            m.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+        });
+        const mask = cam.layers.mask;
+        cam.layers.set(LAYER.FLAT_LAST);
+        r.render(this.scene, cam);
+        cam.layers.mask = mask;
+        mats.forEach((m, i) => {
+            [m.blending, m.blendSrc, m.blendDst, m.blendEquation, m.blendSrcAlpha, m.blendDstAlpha, m.blendEquationAlpha] = keep[i];
+        });
+        others.forEach((o) => { o.visible = true; });
+        // Held off the mattes as it is: the take's holdouts, every matte, or none.
+        const mode = matteModeOf(p);
+        const held = mode === 'over' ? null : mode === 'hidden' ? (this.hideOn ? this.hideMask.holdRT.texture : null) : (this.pointHold ? this.holdout.holdRT.texture : null);
+        let u = this.flatQuad.material.uniforms;
+        u.tBase.value = read.texture;
+        u.tLayer.value = this.layerRT.texture;
+        u.tMask.value = held;
+        u.hasMask.value = held ? 1 : 0;
+        u.mode.value = FLAT_MODES[p.blend] ?? 0;
+        r.setRenderTarget(c.writeBuffer);
+        this.flatQuad.render(r);
+        c.swapBuffers();
+        // Its coverage, over the 2D's before it.
+        if (!this.flatAlphaRT) this.flatAlphaRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
+        if (this.flatAlphaRT.width !== w || this.flatAlphaRT.height !== h) this.flatAlphaRT.setSize(w, h);
+        r.setRenderTarget(this.flatAlphaRT);
+        if (!this.flatAlphaOn) {
+            r.setClearColor(0x000000, 0);
+            r.clear(true, false, false);
+            this.flatAlphaOn = true;
+        }
+        u = this.flatAlphaQuad.material.uniforms;
+        u.tLayer.value = this.layerRT.texture;
+        u.tMask.value = held;
+        u.hasMask.value = held ? 1 : 0;
+        this.flatAlphaQuad.render(r);
+        this.flatAlphaCount++;
+        r.setClearColor(prevClear, prevAlpha);
     }
 }
 

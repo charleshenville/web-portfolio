@@ -61,6 +61,16 @@ MIN_ANCHOR_INLIERS = 12
 # noise rather than the lens.
 MAX_FOCAL_FIT_RMS = 4.0
 
+# Zoom takes (--zoom): how far a frame's focal may move from the previous
+# frame's before it costs as much as one point a pixel out. Loose enough that
+# the data decides wherever it can - a real zoom moves the focal a fraction of
+# a percent a frame - and only where the data cannot tell zooming from
+# walking in (a flat face filmed square-on) does it hold the focal still.
+ZOOM_STEP_SIGMA = 0.02
+# ...and how far an anchor's focal may move from the sweep's or the tracked
+# guess it starts from, on the same terms.
+ZOOM_ANCHOR_SIGMA = 0.15
+
 
 def load_scan(glb_path: Path):
     """
@@ -197,6 +207,83 @@ def solve_pose(obj: np.ndarray, img: np.ndarray, K: np.ndarray,
             rvec, tvec)
         return rvec, tvec, idx
     return None, None, empty
+
+
+def fit_pose_focal(obj: np.ndarray, img: np.ndarray, rvec, tvec,
+                   focal: float, width: int, height: int,
+                   prior: float | None = None, sigma: float = ZOOM_STEP_SIGMA,
+                   loss_px: float = 2.0):
+    """
+    Refine a pose and the focal together, for a lens that zooms.
+
+    A fixed-focal solve meets a zoom by moving the camera along its view
+    instead, which lines up the middle of the frame and nothing else. Fitting
+    the focal with the pose puts the change where it belongs. Robust (soft L1
+    beyond `loss_px`), so a few bad tracks cannot drag it.
+
+    Args:
+        prior: the focal to hold it near (log-space, `sigma` wide); where the
+            points cannot separate zoom from distance this is what decides
+
+    Returns:
+        (rvec, tvec, focal)
+    """
+    from scipy.optimize import least_squares
+
+    obj = np.ascontiguousarray(obj, dtype=np.float64).reshape(-1, 3)
+    img = np.ascontiguousarray(img, dtype=np.float64).reshape(-1, 2)
+    cx, cy = width / 2.0, height / 2.0
+    lp = np.log(prior if prior else focal)
+
+    def residual(x):
+        f = np.exp(x[6])
+        K = np.array([[f, 0, cx], [0, f, cy], [0, 0, 1.0]])
+        proj, _ = cv2.projectPoints(obj, x[:3], x[3:6], K, None)
+        r = (proj.reshape(-1, 2) - img).ravel()
+        return np.append(r, (x[6] - lp) / sigma)
+
+    x0 = np.concatenate([np.asarray(rvec, float).ravel(),
+                         np.asarray(tvec, float).ravel(), [np.log(focal)]])
+    try:
+        res = least_squares(residual, x0, loss="soft_l1", f_scale=loss_px,
+                            x_scale="jac", max_nfev=200)
+        x = res.x
+    except (ValueError, np.linalg.LinAlgError):
+        return rvec, tvec, focal
+    f = float(np.exp(x[6]))
+    if not np.isfinite(f) or not 0.5 * focal <= f <= 2.0 * focal:
+        return rvec, tvec, focal
+    return x[:3].reshape(3, 1), x[3:6].reshape(3, 1), f
+
+
+def solve_pose_zoom(obj: np.ndarray, img: np.ndarray, focal: float,
+                    width: int, height: int, reproj: float = 4.0):
+    """
+    PnP for a frame whose focal has moved a little from `focal`.
+
+    RANSAC runs at the old focal with a wider gate (a zoom of half a percent
+    already moves the frame's edges several pixels), then the pose and focal
+    are refined together on what agrees, and the inliers are taken again at
+    the new focal and the usual gate.
+
+    Returns:
+        (rvec, tvec, inlier_indices, focal) or (None, None, empty, focal)
+    """
+    K = intrinsics(focal, width, height)
+    rvec, tvec, idx = solve_pose(obj, img, K, 2.5 * reproj)
+    if rvec is None:
+        return None, None, idx, focal
+    f = focal
+    for _ in range(2):
+        rvec, tvec, f = fit_pose_focal(obj[idx], img[idx], rvec, tvec, f,
+                                       width, height, prior=focal)
+        proj, _ = cv2.projectPoints(obj, rvec, tvec,
+                                    intrinsics(f, width, height), None)
+        err = np.linalg.norm(proj.reshape(-1, 2) - img, axis=1)
+        idx = np.flatnonzero(err < reproj)
+        if len(idx) < 6:
+            return None, None, np.empty(0, int), focal
+    return rvec, tvec, idx, f
 
 
 def gl_view_from_pose(rvec: np.ndarray, tvec: np.ndarray) -> np.ndarray:
@@ -439,7 +526,7 @@ def find_pose(renderer, candidates, frame_gray, sift, focal_frame, render_wh,
 
 
 def sweep_focal(renderer, candidates, frame_gray, sift, width, height,
-                render_wh, reproj, interior=False, box=None):
+                render_wh, reproj, interior=False, box=None, tele=False):
     """
     Choose a focal length by which one best explains the keyframe.
 
@@ -463,9 +550,14 @@ def sweep_focal(renderer, candidates, frame_gray, sift, width, height,
     # lands near 0.67. The range used to stop at 0.55, and an ultrawide take
     # simply picked that edge - PnP then hid the wrong focal by moving the
     # camera, which lines up the centre of frame and nothing else.
-    grid = [m * max(width, height)
-            for m in (0.3, 0.36, 0.43, 0.5, 0.58, 0.67, 0.8, 0.95, 1.15,
-                      1.4, 1.7)]
+    #
+    # A zoom lens on a camera reaches far past a phone's: a 14-140mm on Micro
+    # Four Thirds runs from about 0.8x to 8x the frame width in 1080p. With
+    # `tele` the grid carries on up that far, at the same ~18% steps.
+    mults = [0.3, 0.36, 0.43, 0.5, 0.58, 0.67, 0.8, 0.95, 1.15, 1.4, 1.7]
+    if tele:
+        mults += [2.0, 2.4, 2.9, 3.5, 4.2, 5.0, 6.0, 7.2, 8.6]
+    grid = [m * max(width, height) for m in mults]
     for f in grid:
         score(f)
     if not any(scores.values()):
@@ -580,7 +672,7 @@ def densify(renderer, rvec, tvec, frame_gray, focal, render_wh, K, reproj,
 
 
 def track_and_solve(paths, key_idx, obj, img, K, reproj, win=31, levels=4,
-                    reach=None, box=None):
+                    reach=None, box=None, zoom=False):
     """
     Carry the keyframe's correspondences through the take with optical flow.
 
@@ -597,13 +689,18 @@ def track_and_solve(paths, key_idx, obj, img, K, reproj, win=31, levels=4,
         K: camera matrix
         reproj: RANSAC reprojection threshold
 
+        zoom: the lens zooms through the take; each frame fits its own
+            focal, starting from its neighbour's
+
     Returns:
-        dict of frame index -> (rvec, tvec, n_inliers)
+        dict of frame index -> (rvec, tvec, n_inliers, focal)
     """
     lk = dict(winSize=(win, win), maxLevel=levels,
               criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
                         30, 0.01))
     out = {}
+    key_focal = float(K[0, 0])
+    W, H = int(round(2 * K[0, 2])), int(round(2 * K[1, 2]))
 
     rvec, tvec, inl = solve_pose(obj, img, K, reproj)
     if rvec is None:
@@ -613,9 +710,10 @@ def track_and_solve(paths, key_idx, obj, img, K, reproj, win=31, levels=4,
         print(f"[track] anchor {key_idx}: correspondences do not solve, "
               "skipping this segment")
         return {}
-    out[key_idx] = (rvec, tvec, len(inl))
+    out[key_idx] = (rvec, tvec, len(inl), key_focal)
 
     for direction in (-1, 1):
+        focal = key_focal
         cur = cv2.imread(str(paths[key_idx]), cv2.IMREAD_GRAYSCALE)
         pts = img.astype(np.float32).reshape(-1, 1, 2)
         live = obj.copy()
@@ -635,9 +733,15 @@ def track_and_solve(paths, key_idx, obj, img, K, reproj, win=31, levels=4,
 
             pts = fwd[ok].reshape(-1, 1, 2)
             live = live[ok]
-            r, t, inl = solve_pose(live, pts.reshape(-1, 2), K, reproj)
+            if zoom:
+                r, t, inl, f = solve_pose_zoom(live, pts.reshape(-1, 2),
+                                               focal, W, H, reproj)
+            else:
+                (r, t, inl), f = solve_pose(live, pts.reshape(-1, 2), K,
+                                            reproj), key_focal
             if plausible(r, t, box):
-                out[i] = (r, t, len(inl))
+                out[i] = (r, t, len(inl), f)
+                focal = f
             cur = nxt
             i += direction
 
@@ -665,6 +769,10 @@ def smooth_poses(frames: list, window: int) -> list:
 
     tv = np.array([f["tvec"] for f in frames], dtype=np.float64)
     rot = Rotation.from_quat(np.array([f["qvec_xyzw"] for f in frames]))
+    # A zoom take's focal is smoothed with its pose, so the two keep trading
+    # off the same way they were solved (log space: zoom is a ratio).
+    zoom = all("focal" in f for f in frames)
+    lf = np.log([f["focal"] for f in frames]) if zoom else None
 
     for i, f in enumerate(frames):
         k = min(half, i, n - 1 - i)
@@ -672,6 +780,8 @@ def smooth_poses(frames: list, window: int) -> list:
         f["tvec"] = tv[lo:hi].mean(axis=0).tolist()
         # Rotations are averaged in their own chart, not componentwise.
         f["qvec_xyzw"] = rot[lo:hi].mean().as_quat().tolist()
+        if zoom:
+            f["focal"] = float(np.exp(lf[lo:hi].mean()))
     return frames
 
 
@@ -679,7 +789,7 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
              reproj: float, smooth: int, focal: float | None,
              keyframe: int | None, anchors: int,
              min_anchor: int = MIN_ANCHOR_INLIERS,
-             interior: bool = False) -> dict:
+             interior: bool = False, zoom: bool = False) -> dict:
     """Solve a pose for every frame and write it out in COLMAP's layout."""
     paths = sorted((work_dir / "frames").glob("*.jpg"))
     if not paths:
@@ -707,7 +817,9 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
     # Where a camera may stand: inside the scan for an interior take, and
     # for an object, anywhere within a few radii of it.
     lo, hi = verts.min(axis=0), verts.max(axis=0)
-    margin = 0.05 * float((hi - lo).max()) if interior else 4.0 * radius
+    # A zoom lens at its long end films from much further off.
+    margin = (0.05 * float((hi - lo).max()) if interior
+              else (16.0 if zoom else 4.0) * radius)
     box = (lo - margin, hi + margin)
 
     # The full search, and a thinner one for the focal sweep and fit, which
@@ -742,7 +854,14 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
     seeds = []
     solved = {}
     try:
-        if focal is None:
+        if focal is None and zoom:
+            # Each anchor fits its own focal (anchor_focal below); this only
+            # has to find the first one's neighbourhood. Swept on the first
+            # anchor's frame, since that is the one it seeds.
+            first = cv2.imread(str(paths[key_idxs[0]]), cv2.IMREAD_GRAYSCALE)
+            focal = sweep_focal(renderer, quick, first, sift, width, height,
+                                render_wh, reproj, interior, box, tele=True)
+        elif focal is None:
             focal = sweep_focal(renderer, quick, key_gray, sift, width,
                                 height, render_wh, reproj, interior, box)
             # Match a few frames across the take at the current focal, fit,
@@ -766,6 +885,33 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
             print(f"[focal] using f={focal:.1f}px")
         K = intrinsics(focal, width, height)
 
+        def anchor_focal(gray, rvec, tvec, obj, img, n, f0):
+            """
+            Fit this anchor's own focal, for a zoom take.
+
+            On its SIFT matches, not densified points (see refine_focal), and
+            rematched at the fitted value, since the matches a focal keeps lean
+            towards it. Held loosely to where it started, the sweep or the
+            focal tracking carried here.
+            """
+            f = f0
+            for _ in range(3):
+                r1, t1, f2 = fit_pose_focal(obj, img, rvec, tvec, f, width,
+                                            height, prior=f0,
+                                            sigma=ZOOM_ANCHOR_SIGMA)
+                if abs(f2 - f) / f < 0.005:
+                    f = f2
+                    break
+                r2, t2, o2, i2, n2 = find_pose(
+                    renderer, None, gray, sift, f2, render_wh, reproj,
+                    verbose=False, seed=(r1, t1), box=box)
+                if r2 is None or n2 < 0.8 * n:
+                    break
+                f, rvec, tvec, obj, img, n = f2, r2, t2, o2, i2, n2
+            return rvec, tvec, obj, img, n, f
+
+        anchor_focals = {}
+
         # Anchors run in order, each tracked as soon as it is located, so the
         # next one usually finds a pose already carried to its frame. Refining
         # from that skips the search - which from inside a space is hundreds
@@ -774,6 +920,13 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
         for ki in key_idxs:
             gray = cv2.imread(str(paths[ki]), cv2.IMREAD_GRAYSCALE)
             rvec, n = None, 0
+            # A zoom take starts each anchor at the focal tracking carried to
+            # it; the search fallback starts from the nearest anchor's.
+            if zoom:
+                focal = solved[ki][3] if ki in solved else (
+                    anchor_focals[min(anchor_focals, key=lambda k: abs(k - ki))]
+                    if anchor_focals else focal)
+                K = intrinsics(focal, width, height)
             if ki in solved:
                 rvec, tvec, obj, img, n = find_pose(
                     renderer, None, gray, sift, focal, render_wh, reproj,
@@ -791,6 +944,14 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
                 print(f"[loc] anchor {ki}: only {n} inliers "
                       f"(< {min_anchor}), skipping")
                 continue
+            if zoom:
+                f0 = focal
+                rvec, tvec, obj, img, n, focal = anchor_focal(
+                    gray, rvec, tvec, obj, img, n, focal)
+                K = intrinsics(focal, width, height)
+                anchor_focals[ki] = focal
+                print(f"[loc] anchor {ki}: focal {f0:.0f} -> {focal:.0f}px "
+                      f"({n} matched)")
             d_obj, d_img, d_n = densify(renderer, rvec, tvec, gray, focal,
                                         render_wh, K, reproj)
             if d_n > n:
@@ -803,10 +964,10 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
             # Each anchor votes for the frames it reaches; the one with the
             # most inliers on a given frame wins it.
             seg = track_and_solve(paths, ki, obj, img, K, reproj, reach=reach,
-                                  box=box)
-            for i, (r, t, n_inl) in seg.items():
+                                  box=box, zoom=zoom)
+            for i, (r, t, n_inl, f) in seg.items():
                 if i not in solved or n_inl > solved[i][2]:
-                    solved[i] = (r, t, n_inl)
+                    solved[i] = (r, t, n_inl, f)
     finally:
         renderer.release()
 
@@ -824,7 +985,7 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
 
     frames = []
     for i in sorted(solved):
-        r, t, n_inl = solved[i]
+        r, t, n_inl, f = solved[i]
         R, _ = cv2.Rodrigues(r)
         frames.append({
             "name": paths[i].name,
@@ -832,6 +993,7 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
             "qvec_xyzw": Rotation.from_matrix(R).as_quat().tolist(),
             "tvec": t.ravel().tolist(),
             "num_points": int(n_inl),
+            **({"focal": float(f)} if zoom else {}),
         })
 
     inl = [f["num_points"] for f in frames]
@@ -841,6 +1003,14 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
     if smooth > 1:
         frames = smooth_poses(frames, smooth)
         print(f"[loc] smoothed over a {smooth}-frame window")
+
+    if zoom:
+        fs = np.array([f["focal"] for f in frames])
+        # The nominal focal, for anything that reads one value.
+        focal = float(np.median(fs))
+        print(f"[loc] focal per frame: median {focal:.0f}px, "
+              f"range {fs.min():.0f}-{fs.max():.0f}px "
+              f"({fs.max() / fs.min():.2f}x)")
 
     data = {
         "source": work_dir.name,
@@ -852,6 +1022,8 @@ def localise(work_dir: Path, glb: Path, n_views: int, render_w: int,
             "cx": width / 2.0, "cy": height / 2.0,
             "params": {"fx": focal, "fy": focal,
                        "cx": width / 2.0, "cy": height / 2.0},
+            # Each frame carries its own "focal"; fx/fy are their median.
+            **({"dynamic_focal": True} if zoom else {}),
         },
         "frames": frames,
         "num_points": int(len(obj)),
@@ -902,11 +1074,14 @@ def main():
     ap.add_argument("--interior", action="store_true",
                     help="the camera stands inside the scan (a room, a "
                          "stairwell); search from within, not around it")
+    ap.add_argument("--zoom", action="store_true",
+                    help="the lens zooms during the take: fit a focal per "
+                         "frame (--focal, if given, is only the start)")
     args = ap.parse_args()
 
     localise(args.work_dir, args.glb, args.views, args.render_width,
              args.reproj, args.smooth, args.focal, args.keyframe,
-             args.anchors, args.min_anchor, args.interior)
+             args.anchors, args.min_anchor, args.interior, args.zoom)
 
 
 if __name__ == "__main__":

@@ -77,7 +77,10 @@ def render_track(work_dir: Path, glb: Path, indices, mode: str):
             rvec, _ = cv2.Rodrigues(R)
             tvec = np.asarray(p["tvec"], dtype=np.float64)
 
-            rgb, _, mask = renderer.render(gl_view_from_pose(rvec, tvec), proj)
+            # A zoom take carries its focal per frame.
+            fproj = perspective(p["focal"], width, height) if "focal" in p \
+                else proj
+            rgb, _, mask = renderer.render(gl_view_from_pose(rvec, tvec), fproj)
             frame = cv2.imread(str(work_dir / "frames" / f"{i:04d}.jpg"))
             out.append((i, overlay(frame, rgb, mask, mode)))
     finally:

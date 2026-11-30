@@ -14,11 +14,14 @@
 //   { id, symbol: 'τ', sub: '', set: 'text', params: { text },
 //     links: { text: { controller } } }  (a Text controller, or any switch:
 //     the words, or the name, of the state it is on)
+// whose words can show values in turn ({{θ:1}}, {{σ}}: another text
+// variable), worked out at the same moment; one that comes back to itself
+// shows ? there.
 
 import { linkValue } from './resolve';
 import { textAt } from './controllers';
 import {
-    compile, parse, symbolKey, symbolLabel,
+    compile, parse, symbolKey, symbolLabel, formatValue, TEMPLATE_SRC,
 } from './expr';
 import { solveSpline, splineReader } from './spline';
 
@@ -54,6 +57,20 @@ export function variableDef(v) {
 }
 
 export const isTextVariable = (v) => v?.set === 'text';
+
+/**
+ * The {{…}} expressions a text variable's words can show: in its own text,
+ * or in any of the states of the switch it follows ({{world.x}} aside, which
+ * is a text object's own to fill).
+ */
+export function textVariableSources(v, project) {
+    const id = v?.links?.text?.controller;
+    const ctrl = id && (project?.controllers || []).find((c) => c.id === id);
+    const words = ctrl ? (ctrl.type === 'logic' ? [] : (ctrl.states || [])) : [v?.params?.text];
+    const re = new RegExp(TEMPLATE_SRC, 'g');
+    return words.flatMap((w) => Array.from(String(w ?? '').matchAll(re), (m) => m[1]))
+        .filter((src) => !/^\s*world\.[xyz]\s*$/.test(src));
+}
 
 /** What a new variable of each kind starts with (makeVariable's `over`). */
 export const VARIABLE_KINDS = {
@@ -183,11 +200,35 @@ export function globalsOf(frame, project = frame?.project) {
     const V = new Float64Array(scope.varList.length);
     scope.varList.forEach((v, i) => { V[i] = variableValue(v, frame); });
     // Text variables' words now, read lazily (most frames show none).
+    // Their own {{…}} are filled in too: values, or other text variables.
     const T = new Map();
+    const filling = new Set();
+    let g = null;
     const textOf = (key) => {
         if (!scope.texts.has(key)) return undefined;
-        if (!T.has(key)) T.set(key, variableText(scope.textList[scope.texts.get(key)], frame));
-        return T.get(key);
+        // Only words worked out from the top are kept: one read inside
+        // another's may have met a loop, so the same words come out whatever
+        // reads them first.
+        const top = filling.size === 0;
+        if (top && T.has(key)) return T.get(key);
+        if (filling.has(key)) return '?'; // reads itself, however deep
+        filling.add(key);
+        // eslint-disable-next-line no-use-before-define
+        const words = fillNested(variableText(scope.textList[scope.texts.get(key)], frame));
+        filling.delete(key);
+        if (top) T.set(key, words);
+        return words;
+    };
+    const fillNested = (words) => {
+        if (!words.includes('{{')) return words;
+        return words.replace(new RegExp(TEMPLATE_SRC, 'g'), (all, src, digits) => {
+            // A text object's own position, filled where it is shown.
+            if (/^\s*world\.[xyz]\s*$/.test(src)) return all;
+            const v = g.evaluate(src.trim());
+            if (v === null || v === undefined) return '?';
+            if (typeof v === 'string') return v;
+            return formatValue(v, digits !== undefined ? parseInt(digits, 10) : g.digitsFor(src.trim()));
+        });
     };
     /** The words `src` names, if it is just a text variable (τ, τ_1). */
     const textSrc = (src) => {
@@ -244,7 +285,7 @@ export function globalsOf(frame, project = frame?.project) {
             at: (u) => splineState(i).reader?.at(u) || [NaN, NaN, NaN],
         };
     });
-    const g = {
+    g = {
         project,
         scope,
         V,

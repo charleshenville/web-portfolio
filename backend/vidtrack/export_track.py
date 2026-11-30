@@ -62,7 +62,12 @@ def build_track(work_dir: Path, fps: float) -> dict:
     ts = np.asarray(ali["translation"], dtype=np.float64)
 
     posed: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    # A zoom take's focal per frame (localize.py --zoom), in footage pixels.
+    zoom = bool(sfm["intrinsics"].get("dynamic_focal"))
+    focals: dict[int, float] = {}
     for fr in sfm["frames"]:
+        if zoom:
+            focals[fr["index"]] = float(fr["focal"])
         R = quat_xyzw_to_matrix(fr["qvec_xyzw"])      # world -> cam (CV)
         t = np.asarray(fr["tvec"], dtype=np.float64)
         centre = -R.T @ t                              # camera centre, SfM space
@@ -93,6 +98,7 @@ def build_track(work_dir: Path, fps: float) -> dict:
     positions = np.stack([posed[i][0] for i in solved])
     rots = Rotation.from_matrix(np.stack([posed[i][1] for i in solved]))
     slerp = Slerp(keys, rots)
+    log_f = np.log([focals[i] for i in solved]) if zoom else None
 
     frames = []
     for i in range(n_frames):
@@ -106,13 +112,21 @@ def build_track(work_dir: Path, fps: float) -> dict:
                             for c in range(3)])
             quat = slerp([clamped])[0].as_quat()
             solved_flag = False
-        frames.append({
+        entry = {
             "i": i,
             "t": round(i / fps, 6),
             "p": [round(float(v), 6) for v in pos],
             "q": [round(float(v), 6) for v in quat],  # xyzw
             "solved": solved_flag,
-        })
+        }
+        if zoom:
+            # fx = fy = f, principal point unchanged; gaps interpolate in log
+            # space, as a zoom is a ratio.
+            entry["f"] = round(float(
+                focals[i] if i in focals else
+                np.exp(np.interp(float(np.clip(i, keys[0], keys[-1])), keys,
+                                 log_f))), 3)
+        frames.append(entry)
 
     intr = sfm["intrinsics"]
     w, h = intr["width"], intr["height"]
@@ -134,6 +148,8 @@ def build_track(work_dir: Path, fps: float) -> dict:
             "fov_y_deg": float(np.degrees(2.0 * np.arctan(h / (2.0 * fy)))),
             "aspect": w / h,
             "undistorted": True,
+            # fx/fy are then the take's median; each frame's own is its "f".
+            **({"dynamic_focal": True} if zoom else {}),
         },
         "alignment": {
             "scale": scale,

@@ -18,15 +18,19 @@ export function makeFrame(project, t, analysis) {
     const cache = new Map();
     const tempo = projectTempo(project);
     const ctx = withTempo(analysis, tempo);
+    // Finds a controller by id, and carries the soundtrack for what reads it
+    // through a Logic (which can compare an Expression or the music).
+    const lookup = (id) => byId.get(id);
+    lookup.ctx = ctx;
     return {
         t,
         analysis,
         project,
         tempo,
-        controller: (id) => byId.get(id),
+        controller: lookup,
         value(id) {
             if (cache.has(id)) return cache.get(id);
-            const v = controllerValue(byId.get(id), t, ctx, (x) => byId.get(x));
+            const v = controllerValue(byId.get(id), t, ctx, lookup);
             cache.set(id, v);
             return v;
         },

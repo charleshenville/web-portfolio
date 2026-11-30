@@ -28,6 +28,8 @@ uniform sampler2D tMip3;
 uniform sampler2D tMip4;
 uniform sampler2D tHold;
 uniform float holdOn;
+uniform sampler2D tCover;
+uniform float coverOn;
 uniform float halo;
 uniform float bleed;
 uniform float reach;
@@ -77,6 +79,10 @@ void main() {
     // soft edges (motion blur) let the 3D partly through, but not the glow:
     // a strong Bleed through even half a matte reads as light on the object.
     float front = holdOn > 0.5 ? smoothstep(0.02, 0.35, texture2D(tHold, vUv).r) : 0.0;
+    // Whatever else stands in front of the points (the host's cover: the 3D
+    // nearer than the points around here, and 2D laid over the frame) stops
+    // their glow as a matte does.
+    if (coverOn > 0.5) front = max(front, texture2D(tCover, vUv).r);
     gl_FragColor = vec4(base.rgb + (glow * halo + lit) * (1.0 - front), base.a);
 }`;
 
@@ -98,6 +104,8 @@ export class PointGlowPass extends Pass {
                 tMip4: { value: null },
                 tHold: { value: null },
                 holdOn: { value: 0 },
+                tCover: { value: null },
+                coverOn: { value: 0 },
                 halo: { value: 1 },
                 bleed: { value: 0 },
                 reach: { value: 0.5 },
@@ -120,6 +128,9 @@ export class PointGlowPass extends Pass {
         this.drawSource = null;
         // And where held-out objects (mattes) stand in front, 0..1 in its red, or null.
         this.hold = null;
+        // Set by the host: draws and returns what else stands in front of the
+        // points (0..1 in its red), or null; called after the source is drawn.
+        this.drawCover = null;
         this.black = new THREE.Color(0, 0, 0);
         this.prevClear = new THREE.Color();
     }
@@ -137,6 +148,7 @@ export class PointGlowPass extends Pass {
         renderer.setClearColor(this.black, 1);
         renderer.clear();
         if (this.drawSource) this.drawSource(renderer);
+        const cover = this.drawCover ? this.drawCover(renderer) : null;
 
         // The bloom adds its result back into its input; that is the source
         // here, which nothing reads afterwards, so it is left to do so.
@@ -156,6 +168,8 @@ export class PointGlowPass extends Pass {
         u.reach.value = this.reach;
         u.tHold.value = this.hold;
         u.holdOn.value = this.hold ? 1 : 0;
+        u.tCover.value = cover;
+        u.coverOn.value = cover ? 1 : 0;
         u.aspect.value = readBuffer.width / Math.max(1, readBuffer.height);
         renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
         this.quad.render(renderer);

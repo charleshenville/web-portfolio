@@ -66,6 +66,22 @@ export function makeObject(type, sceneId, over = {}) {
     };
 }
 
+/**
+ * The output frame once a video `width`×`height` comes in: the video's own
+ * shape when it is the project's first picture (no video or take yet, other
+ * than the take a fresh session opens on, `seed`) and the frame was never
+ * sized by hand (`output.auto`), else as it was. Kept even (encoders need
+ * it), the long side at most 3840.
+ */
+export function outputForFirstVideo(project, width, height) {
+    const o = project.output;
+    if (!o?.auto || !(width > 0 && height > 0)) return o;
+    if ((project.media || []).some((m) => !m.seed && (m.kind === 'video' || m.kind === 'take'))) return o;
+    const s = Math.min(1, 3840 / Math.max(width, height));
+    const even = (x) => Math.max(16, Math.round((x * s) / 2) * 2);
+    return { ...o, width: even(width), height: even(height) };
+}
+
 export function createProject(name = 'Untitled') {
     return {
         format: PROJECT_FORMAT,

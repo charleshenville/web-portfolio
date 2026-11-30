@@ -45,24 +45,15 @@ import { MANIFOLD_FEATURES, MAX_KEYPOINTS } from './acoustics';
 import { MESH_SOURCES, MESH_PART_SOURCES } from './meshEdits';
 import { PALETTE_MENU } from '../engine/depthPalettes';
 import { METER_KINDS, METER_DEFAULTS, METER_PALETTES } from '../engine/meters';
+import { GRADE_FIELDS, GRADE_DEFAULTS, VIGNETTE_FIELD } from '../../../lib/gradeParams';
 import {
     COMPOSITOR_OBJECT_GROUPS as MANIFOLD_GROUPS, OBJECT_LINE_GROUPS as MANIFOLD_LINE_GROUPS,
     COMPOSITOR_OBJECT_DEFAULTS as MANIFOLD_DEFAULTS, EFFECT_LINE_GROUPS, EFFECT_LINE_DEFAULTS,
 } from '../../manifolds/params';
 
-// The colour grade's parameters (the track editor's, which this replaces).
-const GRADE_PARAMS = [
-    { key: 'exposure', label: 'Exposure', min: -3, max: 3, def: 0, step: 0.01 },
-    { key: 'contrast', label: 'Contrast', min: 0, max: 2, def: 1, step: 0.01 },
-    { key: 'gamma', label: 'Gamma', min: 0.2, max: 3, def: 1, step: 0.01 },
-    { key: 'saturation', label: 'Saturation', min: 0, max: 3, def: 1, step: 0.01 },
-    { key: 'temperature', label: 'Temperature', min: -1, max: 1, def: 0, step: 0.01 },
-    { key: 'tint', label: 'Tint', min: -1, max: 1, def: 0, step: 0.01 },
-    { key: 'hue', label: 'Hue', min: -180, max: 180, def: 0, step: 1 },
-    { key: 'lift', label: 'Lift', min: -0.5, max: 0.5, def: 0, step: 0.005 },
-    { key: 'vignette', label: 'Vignette', min: 0, max: 1, def: 0, step: 0.01 },
-];
-
+// The colour grade (lib/pictureGrade.js): the one grade the Grade effect,
+// the footage, video tracks and screens all use, shown by the Grade panel
+// (ui/GradePanel.js) wherever a group says `panel: 'grade'`.
 
 const num = (key, label, min, max, step, def, extra = {}) => ({ key, label, type: 'number', min, max, step, def, ...extra });
 const bool = (key, label, def, extra = {}) => ({ key, label, type: 'bool', def, ...extra });
@@ -75,17 +66,19 @@ const text = (key, label, def, extra = {}) => ({ key, label, type: 'text', def, 
 const graded = (p) => !!p.gradeOn;
 const PICTURE_GRADE = [
     bool('gradeOn', 'Grade', false),
-    bool('invert', 'Invert colours', false, { when: graded }),
-    ...GRADE_PARAMS.filter((g) => g.key !== 'vignette').map((g) => num(g.key, g.label, g.min, g.max, g.step, g.def, { when: graded })),
+    ...GRADE_FIELDS.map((f) => ({ ...f, when: graded })),
 ];
-const PICTURE_GRADE_DEFAULTS = Object.fromEntries(PICTURE_GRADE.map((d) => [d.key, d.def]));
+const PICTURE_GRADE_DEFAULTS = { gradeOn: false, ...GRADE_DEFAULTS };
 // The same grade on a screen's video (a prop's, a window's), before its
-// brightness: shown while `shown(p)`, its settings once it is on.
-const SCREEN_GRADE = (shown) => PICTURE_GRADE.map((d) => ({
-    ...d,
-    label: d.key === 'gradeOn' ? 'Grade the video' : d.label,
-    when: d.key === 'gradeOn' ? shown : (p) => shown(p) && graded(p),
-}));
+// brightness: its own group, shown while `shown(p)`.
+const SCREEN_GRADE_GROUP = (shown, extra = {}) => ({
+    title: 'Screen grade',
+    collapsed: true,
+    panel: 'grade',
+    when: shown,
+    ...extra,
+    params: PICTURE_GRADE.map((d) => (d.key === 'gradeOn' ? { ...d, label: 'Grade the video' } : d)),
+});
 const string = (key, label, def, extra = {}) => ({ key, label, type: 'string', def, ...extra });
 
 // A video across a patch, as prop screens show one.
@@ -103,7 +96,6 @@ const SCREEN_GROUP = (hint) => ({
         select('fit', 'Fit', [['cover', 'Cover'], ['contain', 'Contain'], ['stretch', 'Stretch']], 'cover', { when: (p) => p.screenOn }),
         select('rotate', 'Rotate', [[0, '0\u00b0'], [90, '90\u00b0'], [180, '180\u00b0'], [270, '270\u00b0']], 0, { when: (p) => p.screenOn }),
         bool('flipX', 'Mirror', false, { when: (p) => p.screenOn, rebuilds: true }),
-        ...SCREEN_GRADE((p) => p.screenOn),
     ],
 });
 
@@ -655,7 +647,7 @@ export const OBJECT_TYPES = {
         defaults: { visible: true, opacity: 1, ...PICTURE_GRADE_DEFAULTS },
         groups: [
             { title: 'Footage', params: [VISIBLE, OPACITY] },
-            { title: 'Grade', params: PICTURE_GRADE },
+            { title: 'Grade', panel: 'grade', params: PICTURE_GRADE },
         ],
     },
 
@@ -924,25 +916,27 @@ export const OBJECT_TYPES = {
         category: 'camera',
         gizmo: 'transform',
         defaults: {
-            posX: 0, posY: 0, posZ: 3, rotX: 0, rotY: 0, rotZ: 0, fov: 50, usePath: true,
+            source: 'own', posX: 0, posY: 0, posZ: 3, rotX: 0, rotY: 0, rotZ: 0, fov: 50, usePath: true,
             projection: 'perspective', orthoHeight: 4,
         },
         groups: [
             {
                 title: 'Camera',
-                hint: 'View height: how much fits top to bottom.',
+                hint: 'Pose from the take\u2019s solve: where the real camera was, frame by frame, through its lens (a zoom take\u2019s changing with it), as the take\u2019s own view films; so it can be blended with, switched to and seen like any camera. View height: how much fits top to bottom.',
                 params: [
-                    select('projection', 'Projection', [['perspective', 'Perspective'], ['orthographic', 'Orthographic']], 'perspective'),
-                    num('fov', 'Field of view', 5, 140, 0.5, 50, { when: (p) => p.projection !== 'orthographic' }),
-                    num('orthoHeight', 'View height', 0.01, 100, 0.01, 4, { when: (p) => p.projection === 'orthographic' }),
-                    bool('usePath', 'Follow recorded path', true),
+                    select('source', 'Pose from', [['own', 'Its own placement or path'], ['solve', 'The take\u2019s solve']], 'own'),
+                    select('projection', 'Projection', [['perspective', 'Perspective'], ['orthographic', 'Orthographic']], 'perspective', { when: (p) => p.source !== 'solve' }),
+                    num('fov', 'Field of view', 5, 140, 0.5, 50, { when: (p) => p.source !== 'solve' && p.projection !== 'orthographic' }),
+                    num('orthoHeight', 'View height', 0.01, 100, 0.01, 4, { when: (p) => p.source !== 'solve' && p.projection === 'orthographic' }),
+                    bool('usePath', 'Follow recorded path', true, { when: (p) => p.source !== 'solve' }),
                 ],
             },
-            { title: 'Path', custom: 'cameraPath' },
+            { title: 'Path', custom: 'cameraPath', when: (p) => p.source !== 'solve' },
             {
                 title: 'Placement',
                 hint: 'Used when there is no recorded path.',
                 collapsed: true,
+                when: (p) => p.source !== 'solve',
                 params: transform(20, 0.01).params.filter((p) => p.key !== 'scale'),
             },
         ],
@@ -1135,7 +1129,8 @@ export const OBJECT_TYPES = {
         label: 'Headphone cat',
         category: 'placed',
         gizmo: 'transform',
-        defaults: { ...CAT_DEFAULTS, ...MODEL_EXTRA_DEFAULTS, visible: true },
+        // The meowog cat's look (CAT_LOOK), which catches no glow.
+        defaults: { ...CAT_DEFAULTS, ...MODEL_EXTRA_DEFAULTS, glowCatch: 0, visible: true },
         groups: [
             {
                 ...transform(10, 0.005),
@@ -1145,8 +1140,8 @@ export const OBJECT_TYPES = {
                 ...VIEWS(150000, 0.02),
                 params: [
                     ...VIEWS(150000, 0.02).params,
-                    select('wireMode', 'Wire edges', [['all', 'All'], ['feature', 'Creases']], 'all', { when: (p) => p.viewWire }),
-                    num('wireAngle', 'Crease angle', 1, 90, 1, 25, { when: (p) => p.viewWire && p.wireMode === 'feature', rebuilds: true }),
+                    select('wireMode', 'Wire edges', [['all', 'All'], ['feature', 'Creases']], CAT_DEFAULTS.wireMode, { when: (p) => p.viewWire }),
+                    num('wireAngle', 'Crease angle', 1, 90, 1, CAT_DEFAULTS.wireAngle, { when: (p) => p.viewWire && p.wireMode === 'feature', rebuilds: true }),
                 ],
             },
             ...MODEL_FLOW,
@@ -1157,10 +1152,10 @@ export const OBJECT_TYPES = {
                     select('eyes', 'Eyes', Object.entries(CAT_EYES).map(([id, e]) => [id, e.name]), 'neutral'),
                     select('mouth', 'Mouth', Object.entries(CAT_MOUTHS).map(([id, e]) => [id, e.name]), 'cat'),
                     num('blush', 'Blush', 0, 1, 0.01, 1),
-                    bool('blinkOn', 'Blink', false),
-                    num('blinkEvery', 'Every (s)', 0.5, 15, 0.1, 3.5, { when: (p) => p.blinkOn }),
-                    num('faceEase', 'Ease (s)', 0, 1, 0.01, 0.07),
-                    select('faceMode', 'Drawn as', [['layers', 'Layers on his head'], ['paint', 'Painted on']], 'layers'),
+                    bool('blinkOn', 'Blink', CAT_DEFAULTS.blinkOn),
+                    num('blinkEvery', 'Every (s)', 0.5, 15, 0.1, CAT_DEFAULTS.blinkEvery, { when: (p) => p.blinkOn }),
+                    num('faceEase', 'Ease (s)', 0, 1, 0.01, CAT_DEFAULTS.faceEase),
+                    select('faceMode', 'Drawn as', [['layers', 'Layers on his head'], ['paint', 'Painted on']], CAT_DEFAULTS.faceMode),
                     select('facePixels', 'Paint pixels', [['1024', '1024'], ['2048', '2048'], ['4096', '4096']], '2048', { when: (p) => p.faceMode === 'paint' }),
                 ],
             },
@@ -1200,7 +1195,7 @@ export const OBJECT_TYPES = {
                     num('headPitch', 'Pitch (°)', -60, 60, 0.5, 0),
                     num('headYaw', 'Turn (°)', -90, 90, 0.5, 0),
                     num('headRoll', 'Tilt (°)', -60, 60, 0.5, 0),
-                    num('earL', 'Left ear (°)', -60, 60, 0.5, 0),
+                    num('earL', 'Left ear (°)', -60, 60, 0.5, CAT_DEFAULTS.earL),
                     num('earR', 'Right ear (°)', -60, 60, 0.5, 0),
                     num('earSpacing', 'Ear spacing', -0.3, 0.4, 0.005, 0),
                     num('earHeight', 'Ear height', -0.8, 1.5, 0.01, 0),
@@ -1224,7 +1219,7 @@ export const OBJECT_TYPES = {
                 title: 'Noise texture',
                 collapsed: true,
                 params: [
-                    bool('texOn', 'Noise', false),
+                    bool('texOn', 'Noise', CAT_DEFAULTS.texOn),
                     select('texParts', 'On', [['fur', 'Fur'], ['all', 'Fur, headphones & glasses']], 'fur', { when: (p) => p.texOn }),
                     // Strength and tile size are uniforms; the rest remake the texture.
                     ...CAT_TEXTURE_FIELDS.map(([key, label, min, max, step]) => num(key, label, min, max, step, CAT_DEFAULTS[key], {
@@ -1271,9 +1266,9 @@ export const OBJECT_TYPES = {
                     select('fit', 'Fit', [[null, 'Default'], ['cover', 'Cover'], ['contain', 'Contain'], ['stretch', 'Stretch']], null),
                     select('rotate', 'Rotate', [[0, '0°'], [90, '90°'], [180, '180°'], [270, '270°']], 0),
                     bool('flipX', 'Mirror', false, { rebuilds: true }),
-                    ...SCREEN_GRADE(() => true),
                 ],
             },
+            SCREEN_GRADE_GROUP(() => true, { screenOnly: true }),
         ],
     },
 
@@ -1391,6 +1386,7 @@ export const OBJECT_TYPES = {
                 ],
             },
             SCREEN_GROUP('Plays a video across the window, the way a prop screen does.'),
+            SCREEN_GRADE_GROUP((p) => p.screenOn),
             {
                 title: 'Window',
                 params: [
@@ -1472,6 +1468,7 @@ export const OBJECT_TYPES = {
             frameW: 0.5,
             frameH: 0.12,
             frameRot: 0,
+            // Its order among the 2D before there were Layers (model/stack.js reads it for those projects).
             frameZ: 0,
             ...PATCH_MOVE,
             textMode: 'plain',
@@ -1510,7 +1507,7 @@ export const OBJECT_TYPES = {
         groups: [
             {
                 title: 'Placement',
-                hint: 'In the frame: X and Y place its centre (0 to 1); width and height are fractions of the frame.',
+                hint: 'In the frame: X and Y place its centre (0 to 1); width and height are fractions of the frame. In the frame it is one of the Layers, with the effects: where it is among them (drag it there, or ] and [) says what is over it and what works on it.',
                 params: [
                     select('space', 'Placed in', [['scene', 'The scene (3D)'], ['frame', 'The frame (2D)']], 'scene'),
                     num('frameX', 'X', -0.5, 1.5, 0.001, 0.5, { when: (p) => p.space === 'frame' }),
@@ -1518,8 +1515,6 @@ export const OBJECT_TYPES = {
                     num('frameW', 'Width', 0.01, 2, 0.001, 0.5, { when: (p) => p.space === 'frame' }),
                     num('frameH', 'Height', 0.01, 2, 0.001, 0.12, { when: (p) => p.space === 'frame' }),
                     num('frameRot', 'Rotate', -180, 180, 0.5, 0, { when: (p) => p.space === 'frame' }),
-                    // Which 2D objects are in front: higher over lower (] and [ step it, shift: all the way).
-                    num('frameZ', 'Order', -1000, 1000, 1, 0, { when: (p) => p.space === 'frame' }),
                     bool('faceCamera', 'Face the camera', false, { rebuilds: true, when: (p) => p.space !== 'frame' }),
                 ],
             },
@@ -1958,14 +1953,11 @@ export const OBJECT_TYPES = {
     grade: {
         label: 'Grade',
         category: 'effect',
-        defaults: { visible: true, invert: false, ...Object.fromEntries(GRADE_PARAMS.map((p) => [p.key, p.def])) },
+        defaults: { visible: true, vignette: 0, ...GRADE_DEFAULTS },
         groups: [{
             title: 'Grade',
-            params: [
-                VISIBLE,
-                bool('invert', 'Invert colours', false),
-                ...GRADE_PARAMS.map((p) => num(p.key, p.label, p.min, p.max, p.step, p.def)),
-            ],
+            panel: 'grade',
+            params: [VISIBLE, VIGNETTE_FIELD, ...GRADE_FIELDS],
         }],
     },
 

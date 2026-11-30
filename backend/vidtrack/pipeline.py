@@ -36,6 +36,8 @@ WORK = HERE / "work"
 ASSETS = HERE / "assets"
 PUBLIC = HERE.parent.parent / "public" / "mv"
 PY = HERE.parent / "venv" / "bin" / "python"
+sys.path.insert(0, str(HERE.parent / "utils"))
+from runlog import attach, run_main  # noqa: E402  (the take monitor; backend/utils)
 GLB_TO_PLY = HERE.parent / "glb_to_ply" / "glb_to_ply.py"
 
 STAGES = ["frames", "cloud", "solve", "refine", "export", "verify", "publish", "roto"]
@@ -112,7 +114,8 @@ def stage_cloud(name: str, glb: Path, points: int | None,
 
 
 def stage_solve(name: str, glb: Path, views: int, focal: float | None,
-                keyframe: int | None, interior: bool = False) -> None:
+                keyframe: int | None, interior: bool = False,
+                zoom: bool = False, anchors: int = 0) -> None:
     """
     Solve intrinsics and a pose per frame against the scan itself.
 
@@ -127,6 +130,10 @@ def stage_solve(name: str, glb: Path, views: int, focal: float | None,
         cmd += ["--keyframe", keyframe]
     if interior:
         cmd += ["--interior"]
+    if zoom:
+        cmd += ["--zoom"]
+    if anchors:
+        cmd += ["--anchors", anchors]
     run(cmd, f"solve: {name}")
 
 
@@ -254,6 +261,13 @@ def main():
                     help="frame to locate first; defaults to the middle")
     ap.add_argument("--interior", action="store_true",
                     help="filmed from inside the scan, e.g. a room")
+    ap.add_argument("--anchors", type=int, default=0,
+                    help="independently located keyframes; 0 picks one per "
+                         "~70 frames. Raise it where tracking drifts between "
+                         "anchors (a close-up, a fast zoom)")
+    ap.add_argument("--zoom", action="store_true",
+                    help="the lens zooms during the take: solve a focal per "
+                         "frame (refine and export follow the solve)")
     ap.add_argument("--points", type=int, default=None,
                     help="points sampled for the cloud layer; by default "
                          f"{POINTS_PER_M2} per m^2 of surface, {POINTS_MIN}-{POINTS_MAX}")
@@ -279,6 +293,7 @@ def main():
         raise SystemExit(f"unknown stage(s): {bad}; choose from {STAGES}")
 
     (WORK / name).mkdir(parents=True, exist_ok=True)
+    attach(name, "scan", todo, STAGES, video=args.video, glb=args.glb, label=label)
     fps = probe_fps(args.video) if args.video else 30.0
     print(f"take '{name}' ({label}), fps={fps:g}, stages={todo}")
 
@@ -293,7 +308,7 @@ def main():
         stage_cloud(name, glb, args.points, args.points_per_m2)
     if "solve" in todo:
         stage_solve(name, ASSETS / f"{name}.glb", args.views, args.focal,
-                    args.keyframe, args.interior)
+                    args.keyframe, args.interior, args.zoom, args.anchors)
     if "refine" in todo:
         # A focal given on the command line is known, not estimated.
         stage_refine(name, ASSETS / f"{name}.glb", args.focal is None)
@@ -310,4 +325,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_main(main)

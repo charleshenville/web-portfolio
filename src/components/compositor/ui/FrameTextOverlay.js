@@ -29,7 +29,8 @@ export default function FrameTextOverlay({ obj, mount, engine }) {
     const [hidden, setHidden] = useState(hiddenNow);
     // Lens distortion moves where the text shows (in Preview and Orbit):
     // the box goes with it, redrawn as the distortion changes.
-    const lensNow = () => engine?.lensKey?.() || '';
+    // (Only the distortions under it in the Layers: one above it doesn't bend it.)
+    const lensNow = () => engine?.lensKey?.(obj.id) || '';
     const [lens, setLens] = useState(lensNow);
     useTick(() => {
         const h = hiddenNow();
@@ -64,7 +65,7 @@ export default function FrameTextOverlay({ obj, mount, engine }) {
     let sy = 1;
     if (lens && engine) {
         const at = (x, y) => {
-            const q = engine.lensToScreen(x / W, 1 - y / H);
+            const q = engine.lensToScreen(x / W, 1 - y / H, obj.id);
             return [q.x * W, (1 - q.y) * H];
         };
         const [cx, cy] = at(box.cx, box.cy);

@@ -409,6 +409,32 @@
     font-size: 10px;
 }
 
+/* The Layers list: a drop marks where the dragged row lands, above or below. */
+.olDropAbove {
+    box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.olDropBelow {
+    box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.olGrip {
+    flex: none;
+    display: inline-flex;
+    color: var(--faint);
+    cursor: grab;
+}
+
+/* The 3D picture, at the bottom of the layers: not a layer, everything is over it. */
+.olBase {
+    cursor: default;
+    color: var(--dim);
+}
+
+.olBase:hover {
+    background: none;
+}
+
 /* A tempo field's "follows the project" tag, and its button back to that. */
 .tempoTag {
     color: var(--faint);
@@ -1007,6 +1033,10 @@ button.tempoTag:hover {
     opacity: 0.55;
 }
 
+.clipWaveMuted {
+    opacity: 0.18;
+}
+
 .clipLoopMark {
     position: absolute;
     top: 0;
@@ -1548,4 +1578,221 @@ input.rotoBtn {
     background: var(--acc);
     border: 1px solid rgba(0, 0, 0, 0.6);
     cursor: grab;
+}
+
+/* ---- The Grade panel (ui/GradePanel.js) ---- */
+
+.gradeTabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin: 6px 0 8px;
+    border-bottom: 1px solid var(--line);
+}
+
+.gradeTab {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 6px;
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    color: var(--dim) !important;
+    cursor: pointer;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-size: 10px !important;
+}
+
+.gradeTab:hover {
+    color: var(--fg) !important;
+}
+
+.gradeTabOn {
+    color: var(--fg) !important;
+    border-bottom-color: var(--fg);
+}
+
+.gradeDot {
+    width: 5px;
+    height: 5px;
+    flex: none;
+    background: var(--acc);
+}
+
+.gradeLink {
+    background: none;
+    border: none;
+    padding: 4px 0;
+    color: var(--faint) !important;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.gradeLink:hover {
+    color: var(--fg) !important;
+}
+
+.wheels {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 4px;
+}
+
+.wheel {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 0;
+}
+
+.wheelName {
+    display: flex;
+    flex-direction: column;
+    color: var(--dim);
+    line-height: 1.2;
+}
+
+.wheelDisc {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    cursor: crosshair;
+    touch-action: none;
+    background:
+        radial-gradient(circle closest-side, rgb(128, 128, 128) 0%, rgba(128, 128, 128, 0.85) 30%, rgba(128, 128, 128, 0) 100%),
+        conic-gradient(from 0deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.wheelCross {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 7px;
+    height: 7px;
+    transform: translate(-50%, -50%);
+    border: 1px solid rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+}
+
+.wheelPuck {
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    transform: translate(-50%, -50%);
+    border: 2px solid #111;
+    box-shadow: 0 0 0 1px #fff;
+    border-radius: 50%;
+    pointer-events: none;
+}
+
+.wheelVal {
+    color: var(--faint);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.curveTabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-bottom: 6px;
+}
+
+.curveTab {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--dim) !important;
+    cursor: pointer;
+}
+
+.curveTabOn {
+    color: var(--fg) !important;
+    border-color: var(--ch);
+    box-shadow: inset 0 -2px 0 var(--ch);
+}
+
+.curveBox {
+    display: block;
+    width: 100%;
+    height: auto;
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid var(--line);
+    cursor: crosshair;
+    touch-action: none;
+    overflow: visible;
+    margin-bottom: 6px;
+}
+
+.curveGrid,
+.curveGrid line {
+    stroke: var(--line);
+    stroke-width: 1;
+}
+
+.curvePoint {
+    fill: var(--bg);
+    stroke-width: 1.6;
+    cursor: grab;
+}
+
+.hueBarWrap {
+    position: relative;
+    margin: 4px 0 8px;
+}
+
+.hueBar {
+    display: block;
+    width: 100%;
+    height: 16px;
+    cursor: ew-resize;
+    touch-action: none;
+    image-rendering: auto;
+    border: 1px solid var(--line);
+}
+
+.hueMark {
+    position: absolute;
+    top: -3px;
+    bottom: -3px;
+    width: 2px;
+    transform: translateX(-1px);
+    background: var(--fg);
+    pointer-events: none;
+}
+
+.isoTools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0 6px;
+    flex-wrap: wrap;
+}
+
+.isoTools .btn {
+    height: 24px;
+    border-color: var(--line);
+}
+
+.isoSwatch {
+    width: 22px;
+    height: 22px;
+    flex: none;
+    border: 1px solid var(--line-strong);
 }

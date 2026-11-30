@@ -75,7 +75,11 @@ export function shufflePoints(geo, seed = 0x2545f491) {
     });
 }
 
-/** Interpolated camera pose from a solve at `time` seconds into the take. */
+/**
+ * Interpolated camera pose from a solve at `time` seconds into the take. A
+ * zoom take (track.intrinsics.dynamic_focal) has a focal per frame, `f`,
+ * which comes back interpolated as `focal` (geometrically: a zoom is a ratio).
+ */
 export function poseAt(time, track) {
     const frames = track?.frames;
     if (!frames || !frames.length) return null;
@@ -87,11 +91,19 @@ export function poseAt(time, track) {
     const b = frames[i1];
     const pos = new THREE.Vector3(a.p[0], a.p[1], a.p[2]);
     const quat = new THREE.Quaternion(a.q[0], a.q[1], a.q[2], a.q[3]);
+    let focal = Number.isFinite(a.f) ? a.f : null;
     if (i1 !== i0 && f > 0) {
         pos.lerp(new THREE.Vector3(b.p[0], b.p[1], b.p[2]), f);
         quat.slerp(new THREE.Quaternion(b.q[0], b.q[1], b.q[2], b.q[3]), f);
+        if (focal != null && Number.isFinite(b.f)) focal = a.f * (b.f / a.f) ** f;
     }
-    return { pos, quat, solved: a.solved && b.solved };
+    return { pos, quat, focal, solved: a.solved && b.solved };
+}
+
+/** A take's intrinsics at a pose from poseAt: its own focal on a zoom take. */
+export function intrinsicsAt(intr, pose) {
+    if (!intr || !Number.isFinite(pose?.focal)) return intr;
+    return { ...intr, fx: pose.focal, fy: pose.focal };
 }
 
 /**

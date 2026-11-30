@@ -4,7 +4,9 @@
 
 import * as THREE from 'three';
 import { Pass, FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
-import { GRADE_GLSL, gradeMaterial, setPictureGrade } from '../../../lib/pictureGrade';
+import {
+    GRADE_GLSL, gradeMaterial, gradeUniforms, setGrade, setPictureGrade,
+} from '../../../lib/pictureGrade';
 
 // The grade itself (lib/pictureGrade.js), shared with the grade of footage,
 // video tracks and screens, so they grade alike.
@@ -14,16 +16,8 @@ export const GradeShader = {
     uniforms: {
         tDiffuse: { value: null },
         aspect: { value: 1 },
-        exposure: { value: 0 },
-        contrast: { value: 1 },
-        gamma: { value: 1 },
-        saturation: { value: 1 },
-        temperature: { value: 0 },
-        tint: { value: 0 },
-        hue: { value: 0 },
-        lift: { value: 0 },
         vignette: { value: 0 },
-        invert: { value: 0 },
+        ...gradeUniforms(),
     },
     vertexShader: `
         varying vec2 vUv;
@@ -33,12 +27,12 @@ export const GradeShader = {
         }`,
     fragmentShader: `
         uniform sampler2D tDiffuse;
-        uniform float aspect, exposure, contrast, gamma, saturation, temperature, tint, hue, lift, vignette, invert;
+        uniform float aspect, vignette;
         varying vec2 vUv;
         ${GRADE_GLSL}
         void main() {
             vec4 src = texture2D(tDiffuse, vUv);
-            vec3 c = gradeColor(src.rgb, exposure, contrast, gamma, saturation, temperature, tint, hue, lift, invert);
+            vec3 c = gradeColor(src.rgb);
             vec2 d = (vUv - 0.5) * vec2(aspect, 1.0);
             float r = length(d) / length(0.5 * vec2(aspect, 1.0));
             c *= 1.0 - vignette * smoothstep(0.3, 1.0, r);
@@ -46,7 +40,13 @@ export const GradeShader = {
         }`,
 };
 
-export const GRADE_KEYS = ['exposure', 'contrast', 'gamma', 'saturation', 'temperature', 'tint', 'hue', 'lift', 'vignette'];
+/** Set a Grade effect's pass from its params, for a frame `aspect` wide. */
+export function applyGradePass(pass, p, aspect) {
+    const u = pass.uniforms;
+    setGrade(u, p);
+    u.vignette.value = Number.isFinite(p.vignette) ? p.vignette : 0;
+    u.aspect.value = aspect;
+}
 
 // ---- Mattes on top of the glow --------------------------------------------------
 //

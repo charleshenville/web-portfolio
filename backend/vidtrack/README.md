@@ -219,6 +219,70 @@ about 25, or a solved-frame count well short of the total, means the pose is
 unreliable even though it technically solved — check `verify.py` before
 trusting it, and try more `--anchors` or a different `--keyframe`.
 
+## Zoom takes (`--zoom`)
+
+A camera with a zoom lens - the Toronto takes were a Lumix GH4 on a zoom -
+changes its focal through the take, and the solve above assumes one focal.
+Met with a zoom, a fixed-focal PnP moves the camera along its view instead,
+which lines up the middle of the frame and little else on anything with
+depth. `--zoom` solves a focal per frame:
+
+```
+../venv/bin/python pipeline.py --video thing.MOV --glb thing.glb --zoom
+```
+
+- **Sweep.** The focal grid runs on to 8.6x the frame width (a 14-140mm on
+  Micro Four Thirds is about 0.8x-8x in 1080p), swept on the first anchor
+  only. The plausible-camera box grows to 16 radii, since a long lens
+  films from further off.
+- **Anchors.** Each anchor fits its own focal with its pose on its SIFT
+  matches (`fit_pose_focal`, robust least squares), starting from the focal
+  tracking carried to it and rematching at the fitted value.
+- **Tracking.** Every frame fits pose and focal together on its tracked
+  points, RANSAC at the previous frame's focal with a wider gate, then
+  refit and re-gated at the new one. The focal is held loosely (2% a
+  frame) to its neighbour's.
+- **Refine.** Each frame refits its focal on its own dense flow
+  correspondences; there is no take-wide focal fit.
+- **Zoom or walk.** On a flat face filmed square-on, zooming in and walking
+  closer look the same, and a per-frame fit lets focal and distance drift
+  together: on Eyez (a graffiti wall) they wandered 15% while the wall's
+  size in frame held to 1%. `settle_zoom` in refine.py lets each frame
+  slide along that line, and chooses the slides together: the camera's
+  motion along its view costs, against what the frame's own off-plane
+  points say. Where the scene has depth the data decides; where it does
+  not, the camera stands still and the lens zooms. Moving a frame along
+  that line hardly shifts the overlay: the data term only lets it move
+  about a pixel rms.
+- **Output.** `sfm.json` frames carry `"focal"`, `track.json` frames carry
+  `"f"` (fx = fy, principal point fixed), and `intrinsics.dynamic_focal` is
+  set, with fx/fy the median. The compositor's tracked camera reads each
+  frame's `f` (`poseAt` interpolates it geometrically; `intrinsicsAt`);
+  takes without it are unchanged. `verify.py` renders through each frame's
+  own focal.
+
+Eyez: 285/285 frames, median 1171 inliers, flow residual 3-4 px; the focal
+settled at 1660-2160 px (the take is mostly a still framing, then a quick
+sideways move at the end, where frames 272-280 sit at ~15 px).
+
+## Batches and the take monitor
+
+Every run of `pipeline.py` or `depth_take.py` shows in the take monitor
+(`backend/utils/`, see its README): it starts by itself with the first run,
+at http://127.0.0.1:8790, and stops a minute after the last one ends. Each
+run's output also lands in `work/_runs/<run>.log`.
+
+`batch.py` runs a list of takes, scan or depth, one after another, and the
+monitor shows the whole queue:
+
+```
+../venv/bin/python batch.py jobs.json   # resumable; --retry, --redo NAME
+```
+
+A jobs file is a JSON list of `{"name", "kind": "scan" | "depth", "video",
+"glb", "args": [...], "only": "..."}` (kind defaults to scan; a depth take
+has no glb). `work/_batch/status.json` remembers which finished.
+
 ## Object mattes (roto)
 
 A matte says, frame by frame, where a real object is in the footage, so the
@@ -457,6 +521,7 @@ roto.py          object mattes: SAM 2 driving, masks, matte encoding (--only rot
 roto_server.py   the compositor's Roto mode back end (started by npm start)
 roto/<name>.json a take's roto session: objects, clicks, brush strokes
 pipeline.py      orchestrator
+batch.py         runs a list of takes (scan or depth) one after another
 depth_take.py    orchestrator for a take with no scan: per-frame depth instead
 depth.py         Video Depth Anything over a take -> raw.npy, the depth pack, a preview
 vda/             Video Depth Anything, vendored and trimmed (see vda/README.md)

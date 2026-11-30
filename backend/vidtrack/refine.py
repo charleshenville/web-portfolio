@@ -59,7 +59,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).parent))
-from localize import gl_view_from_pose, load_scan, smooth_poses  # noqa: E402
+from localize import (fit_pose_focal, gl_view_from_pose,  # noqa: E402
+                      load_scan, smooth_poses)
 from render import ScanRenderer, perspective  # noqa: E402
 
 # Flow runs at half resolution: plenty for a few-pixel correction, and it
@@ -80,6 +81,9 @@ MAX_FOCAL_RMS = 3.0
 # ...and land within this factor of the solve's focal.
 MAX_FOCAL_CHANGE = 1.25
 SOLVER_TAG = "+flow-refine"
+# A zoom take refits each frame's focal on its own flow correspondences,
+# held this loosely (log space) to the focal the solve gave it.
+ZOOM_FOCAL_SIGMA = 0.05
 
 
 class FlowMatcher:
@@ -160,37 +164,47 @@ def residuals(X, img, rvec, tvec, K) -> np.ndarray:
     return np.linalg.norm(proj.reshape(-1, 2) - img, axis=1)
 
 
-def refine_pose(matcher, frame_small, rvec, tvec, focal, iters):
+def refine_pose(matcher, frame_small, rvec, tvec, focal, iters, zoom=False):
     """
     Refine one frame's pose against flow, re-rendering each round.
 
+    Args:
+        zoom: refit this frame's focal along with its pose (a zoom take)
+
     Returns:
-        (rvec, tvec, residual before, residual after, points used); the pose
-        comes back unchanged if refining did not improve on it
+        (rvec, tvec, residual before, residual after, points used, focal);
+        the pose and focal come back unchanged if refining did not improve
+        on them
     """
-    K = intrinsics(focal, matcher.width, matcher.height)
+    W, H = matcher.width, matcher.height
+    K0 = intrinsics(focal, W, H)
     X, img = matcher.correspondences(rvec, tvec, focal, frame_small)
     if X is None or len(X) < MIN_POINTS:
-        return rvec, tvec, None, None, 0
-    before = float(np.median(residuals(X, img, rvec, tvec, K)))
-    r, t = rvec.copy(), tvec.copy()
+        return rvec, tvec, None, None, 0, focal
+    before = float(np.median(residuals(X, img, rvec, tvec, K0)))
+    r, t, f = rvec.copy(), tvec.copy(), focal
     used = 0
     for _ in range(iters):
+        K = intrinsics(f, W, H)
         e = residuals(X, img, r, t, K)
         # Generous on purpose: an area uniformly 20px off is the error being
         # corrected, not an outlier.
         keep = e < max(OUTLIER_FLOOR, 3.0 * float(np.median(e)))
         if keep.sum() < MIN_POINTS:
             break
-        r, t = cv2.solvePnPRefineLM(X[keep], img[keep], K, None, r, t)
+        if zoom:
+            r, t, f = fit_pose_focal(X[keep], img[keep], r, t, f, W, H,
+                                     prior=focal, sigma=ZOOM_FOCAL_SIGMA)
+        else:
+            r, t = cv2.solvePnPRefineLM(X[keep], img[keep], K, None, r, t)
         used = int(keep.sum())
-        X, img = matcher.correspondences(r, t, focal, frame_small)
+        X, img = matcher.correspondences(r, t, f, frame_small)
         if X is None or len(X) < MIN_POINTS:
-            return rvec, tvec, before, None, 0
-    after = float(np.median(residuals(X, img, r, t, K)))
+            return rvec, tvec, before, None, 0, focal
+    after = float(np.median(residuals(X, img, r, t, intrinsics(f, W, H))))
     if after >= before:
-        return rvec, tvec, before, before, 0
-    return r, t, before, after, used
+        return rvec, tvec, before, before, 0, focal
+    return r, t, before, after, used, f
 
 
 def fit_focal(matcher, frames_small, poses, focal):
@@ -236,6 +250,107 @@ def fit_focal(matcher, frames_small, poses, focal):
     return f2
 
 
+def settle_zoom(frames, renderer, W, H, rounds=3, sigma_px=2.0,
+                n_eff=10, step_frac=0.002, level_frac=0.5) -> list:
+    """
+    Choose between zooming and moving where the footage cannot tell them apart.
+
+    Zooming in and walking towards the subject look the same on a flat face
+    filmed square-on: each frame's data pins the subject's scale in the image,
+    f / distance, and barely anything else, so a per-frame fit lets the focal
+    and the distance drift together. On Eyez (a graffiti wall) they wandered
+    15% over the take with the on-screen scale holding to 1%; the overlay
+    still lined up, but anything placed off the wall slid as in a dolly zoom.
+
+    So each frame may slide along that line - the camera moved along its own
+    axis by d, the focal scaled to keep the scene's median depth the same
+    size - and the slides are chosen together: the camera's path held still
+    (its frame-to-frame motion costs, at `step_frac` of the distance per
+    frame), against what each frame's own scan points say. A point off the
+    median depth moves when the frame slides, and those moves are what the
+    data can see: on a scene with depth, they rule the slide out; on a flat
+    wall they are nothing, and the still path wins - the camera stood and the
+    lens zoomed, which is how a zoom lens is filmed with. The overall level
+    stays where the solve put it (`level_frac` of the distance, loosely).
+
+    Linearised per round, then applied exactly, `rounds` times.
+
+    Returns:
+        frames with tvec and focal moved (rotations are unchanged)
+    """
+    from scipy.sparse import diags, vstack as svstack
+    from scipy.sparse.linalg import lsqr
+
+    n = len(frames)
+    if n < 3:
+        return frames
+    Rs = [Rotation.from_quat(f["qvec_xyzw"]).as_matrix() for f in frames]
+    C = np.array([-R.T @ np.asarray(f["tvec"]) for R, f in
+                  zip(Rs, frames)])
+    fs = np.array([float(f["focal"]) for f in frames])
+    axis = np.array([R[2] for R in Rs])  # optical axis in world (CV +Z)
+    start_C, start_f = C.copy(), fs.copy()
+
+    for _ in range(rounds):
+        a = np.zeros(n)
+        zm = np.zeros(n)
+        for i in range(n):
+            R, t = Rs[i], -Rs[i] @ C[i]
+            rv, _ = cv2.Rodrigues(R)
+            # A small render (the projection only depends on f / W), read
+            # for which scan points the frame sees.
+            _, world, mask = renderer.render(
+                gl_view_from_pose(rv, t.reshape(3, 1)),
+                perspective(fs[i], W, H))
+            X = world[mask]
+            if len(X) > 4000:
+                X = X[np.linspace(0, len(X) - 1, 4000).astype(int)]
+            Xc = X @ R.T + t
+            z = Xc[:, 2]
+            ok = z > 1e-3
+            Xc, z = Xc[ok], z[ok]
+            if len(z) < 50:
+                a[i], zm[i] = 0.0, 1.0
+                continue
+            zm[i] = float(np.median(z))
+            # d(projection)/d(slide) at slide 0, per point, in pixels/metre.
+            g = fs[i] * (1.0 / z - 1.0 / zm[i])[:, None] * (Xc[:, :2] / z[:, None])
+            a[i] = n_eff * float(np.mean(np.sum(g * g, axis=1))) / sigma_px ** 2
+        dist = np.median(zm)
+        sv = step_frac * dist
+        sl = level_frac * dist
+        # Unknowns: d_i. Rows: data sqrt(a_i) d_i; level d_i / sl; and the
+        # path's step along the view, m . (C_i + d_i n_i - C_{i-1} -
+        # d_{i-1} n_{i-1}) / sv with m the two frames' mean axis. Only that
+        # component: sideways motion is real and well measured, and a pan
+        # would otherwise let slides along a turning axis cancel it.
+        m = axis[1:] + axis[:-1]
+        m /= np.linalg.norm(m, axis=1, keepdims=True)
+        rows = [diags(np.sqrt(a)), diags(np.full(n, 1.0 / sl))]
+        rhs = [np.zeros(n), np.zeros(n)]
+        D = diags([-np.sum(m * axis[:-1], 1), np.sum(m * axis[1:], 1)],
+                  [0, 1], shape=(n - 1, n))
+        rows.append(D / sv)
+        rhs.append(-np.sum(m * (C[1:] - C[:-1]), 1) / sv)
+        A = svstack(rows).tocsr()
+        b = np.concatenate(rhs)
+        d = lsqr(A, b, atol=1e-10, btol=1e-10)[0]
+        # Apply exactly: slide along the axis, rescale the focal so the
+        # median depth keeps its size.
+        d = np.clip(d, -0.5 * zm, 0.5 * zm)
+        C = C + d[:, None] * axis
+        fs = fs * (zm - d) / zm
+    moved = np.linalg.norm(C - start_C, axis=1)
+    print(f"[refine] zoom settled: camera slid median {np.median(moved):.3f}"
+          f", max {moved.max():.3f} (scene ~{dist:.2f} away); focal "
+          f"{start_f.min():.0f}-{start_f.max():.0f} -> "
+          f"{fs.min():.0f}-{fs.max():.0f}px")
+    out = []
+    for f, R, c, fo in zip(frames, Rs, C, fs):
+        out.append({**f, "tvec": (-R @ c).tolist(), "focal": float(fo)})
+    return out
+
+
 def band_medians(per_frame, height) -> list:
     """Median residual in each quarter of the frame, top to bottom."""
     bands = [[] for _ in range(4)]
@@ -263,7 +378,17 @@ def refine(work_dir: Path, glb: Path, iters: int, smooth: int,
     W, H = intr["width"], intr["height"]
     focal = float(intr["fy"])
     frames = data["frames"]
-    print(f"[refine] {len(frames)} solved frames at f={focal:.1f}px")
+    # A zoom take: every frame has its own focal, refitted here frame by
+    # frame, so there is no one focal to fit across the take.
+    zoom = bool(intr.get("dynamic_focal")) and all("focal" in f
+                                                    for f in frames)
+    if zoom:
+        fit = False
+        fs = [f["focal"] for f in frames]
+        print(f"[refine] {len(frames)} solved frames, focal per frame "
+              f"{min(fs):.0f}-{max(fs):.0f}px")
+    else:
+        print(f"[refine] {len(frames)} solved frames at f={focal:.1f}px")
 
     verts, faces, uv, tex = load_scan(glb)
     renderer = ScanRenderer(verts, faces, uv, tex, W, H)
@@ -289,32 +414,36 @@ def refine(work_dir: Path, glb: Path, iters: int, smooth: int,
             starts = []
             for f, small in zip(picks, smalls):
                 r, t = pose(f)
-                r, t, _, _, _ = refine_pose(matcher, small, r, t, focal, iters)
+                r, t, _, _, _, _ = refine_pose(matcher, small, r, t, focal,
+                                               iters)
                 starts.append((r, t))
             focal = fit_focal(matcher, smalls, starts, focal)
 
-        K = intrinsics(focal, W, H)
         out, before_px, after_px = [], [], []
         improved = kept = 0
         for n, f in enumerate(frames):
             small = load(f)
             r0, t0 = pose(f)
-            r, t, before, after, used = refine_pose(
-                matcher, small, r0, t0, focal, iters)
+            f0 = float(f["focal"]) if zoom else focal
+            r, t, before, after, used, f1 = refine_pose(
+                matcher, small, r0, t0, f0, iters, zoom)
             if after is not None and after < (before or 0):
                 improved += 1
             else:
                 kept += 1
             # For the before/after report, measure both poses on the same
             # correspondences: those of the final pose.
-            X, img = matcher.correspondences(r, t, focal, small)
+            X, img = matcher.correspondences(r, t, f1, small)
             if X is not None and len(X) >= MIN_POINTS:
-                before_px.append((img, residuals(X, img, r0, t0, K)))
-                after_px.append((img, residuals(X, img, r, t, K)))
+                before_px.append((img, residuals(X, img, r0, t0,
+                                                 intrinsics(f0, W, H))))
+                after_px.append((img, residuals(X, img, r, t,
+                                                intrinsics(f1, W, H))))
             Rm, _ = cv2.Rodrigues(r)
             out.append({**f, "qvec_xyzw": Rotation.from_matrix(Rm).as_quat().tolist(),
                         "tvec": t.ravel().tolist(),
-                        "num_points": max(int(f["num_points"]), used)})
+                        "num_points": max(int(f["num_points"]), used),
+                        **({"focal": float(f1)} if zoom else {})})
             if n % 50 == 0:
                 print(f"[refine]   frame {f['index']}: "
                       f"{before if before is None else round(before, 2)} -> "
@@ -327,12 +456,25 @@ def refine(work_dir: Path, glb: Path, iters: int, smooth: int,
     print(f"[refine] median flow residual by quarter of frame, top to bottom: "
           f"{band_medians(before_px, H)} -> {band_medians(after_px, H)}px")
 
+    if zoom:
+        renderer = ScanRenderer(verts, faces, uv, tex, 192,
+                                int(round(192 * H / W)))
+        try:
+            out = settle_zoom(out, renderer, W, H)
+        finally:
+            renderer.release()
+
     if smooth > 1:
         out = smooth_poses(out, smooth)
         print(f"[refine] smoothed over a {smooth}-frame window")
 
     data["frames"] = out
     data["solver"] = data.get("solver", "") + SOLVER_TAG
+    if zoom:
+        fs = np.array([f["focal"] for f in out])
+        focal = float(np.median(fs))
+        print(f"[refine] focal per frame: median {focal:.0f}px, range "
+              f"{fs.min():.0f}-{fs.max():.0f}px ({fs.max() / fs.min():.2f}x)")
     for k in ("fx", "fy"):
         data["intrinsics"][k] = focal
         data["intrinsics"]["params"][k] = focal

@@ -16,7 +16,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { ASSET_BASE, DEFAULT_SCREEN } from './library';
 import { MOD_DEFAULTS, modulate } from './modulate';
 import { ScreenVideo } from './screenVideo';
-import { gradeMaterial, setPictureGrade } from '../pictureGrade';
+import { gradeMaterial, setPictureGrade, GRADE_DEFAULTS } from '../pictureGrade';
 
 const D2R = Math.PI / 180;
 
@@ -53,15 +53,7 @@ export const PROP_DEFAULTS = {
     // The screen's own colour grade (see pictureGrade.js), on the video
     // before its brightness.
     gradeOn: false,
-    invert: false,
-    exposure: 0,
-    contrast: 1,
-    gamma: 1,
-    saturation: 1,
-    temperature: 0,
-    tint: 0,
-    hue: 0,
-    lift: 0,
+    ...GRADE_DEFAULTS,
 };
 
 /** A new placed prop or screen. */

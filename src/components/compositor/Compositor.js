@@ -26,6 +26,7 @@ import {
 } from './engine/media';
 import {
     createProject, ensureTakeScene, addStageScene, takeMedia, takeKind, makeObject, newId, pruneScenes, removeScenes as dropScenes, migrateSuns, migrateProjectOverlays,
+    outputForFirstVideo,
 } from './model/project';
 import { makeController, isCut } from './model/controllers';
 import { makeVariable, splineSymbol, isSplineObject } from './model/globals';
@@ -40,6 +41,9 @@ import {
     projectDuration, firstFit, clipEnd, is3D, clipSourceTime,
 } from './model/timeline';
 import { OBJECT_TYPES, SHAPE_KINDS, defaultParams, isPatchType } from './model/schema';
+import {
+    stackOf, restack as restack_, placeAbove, sameStack,
+} from './model/stack';
 import { METER_KINDS } from './engine/meters';
 
 import {
@@ -523,9 +527,13 @@ export default function Compositor() {
         return () => { alive = false; clearTimeout(timer); };
     }, [audioKey]);
 
-    // Waveforms for audio clips.
+    // Waveforms for clips: audio, and the sound of videos and takes (the same
+    // decode the program mix uses). Each is tried once; one with no sound
+    // track shows none.
+    const waveTried = useRef(new Set());
     useEffect(() => {
-        project.media.filter((m) => m.kind === 'audio' && !audioBuffers.has(m.id)).forEach(async (m) => {
+        project.media.filter((m) => (m.kind === 'audio' || m.kind === 'video' || m.kind === 'take') && !audioBuffers.has(m.id) && !waveTried.current.has(m.id)).forEach(async (m) => {
+            waveTried.current.add(m.id);
             const buf = await decodeUrl(await mediaUrl(m));
             if (buf) setAudioBuffers((prev) => new Map(prev).set(m.id, buf));
         });
@@ -721,12 +729,25 @@ export default function Compositor() {
     };
     const scanRadius = (sceneId) => engineRef.current?.rig(sceneId)?.sphere?.radius || 1;
 
-    const addObject = useCallback(function addObject(what, sceneId, meterAs = null) {
+    const addObject = useCallback(function addObject(what0, sceneId, meterAs = null, flat = false) {
+        // 'frame:text' is a Text laid over the frame (2D) rather than in the scene.
+        const inFrame = flat || what0.startsWith('frame:');
+        const what = what0.startsWith('frame:') ? what0.slice(6) : what0;
         // 'shape:sphere' is a Shape that starts as a sphere.
         const [type, shapeKind] = what.startsWith('shape:') ? ['shape', what.slice(6)] : [what, null];
         // 'meter:scope' is a Visualizer that starts as an oscilloscope, shaped for it.
         const [, meterKind] = type.startsWith('meter:') ? type.split(':') : [null, null];
-        if (meterKind) return addObject('meter', sceneId, meterKind);
+        if (meterKind) return addObject('meter', sceneId, meterKind, inFrame);
+        // 'camera:solve' is a Camera whose pose is the take's solve.
+        if (type === 'camera:solve') {
+            // No gizmo: moving it would change nothing, the solve places it.
+            const obj = makeObject('camera', sceneId, { params: { source: 'solve' }, gizmo: false });
+            const same = projRef.current.objects.filter((o) => o.type === 'camera' && o.sceneId === sceneId && o.params.source === 'solve').length;
+            obj.name = same ? `Solve camera ${same + 1}` : 'Solve camera';
+            apply((p) => ({ ...p, objects: [...p.objects, obj] }), true);
+            setSelection({ kind: 'object', id: obj.id });
+            return obj;
+        }
         let params = {};
         let extra;
         if (sceneId) {
@@ -811,13 +832,16 @@ export default function Compositor() {
             const out = projRef.current.output;
             if (meterAs === 'stereo' && out?.width && out?.height) params.frameW = Math.round(params.frameH * (out.height / out.width) * 1000) / 1000;
         }
+        if (inFrame && isPatchType(type)) params = { ...params, space: 'frame' };
         const obj = makeObject(type, sceneId, { params, extra });
         if (type === 'meter') obj.name = METER_KINDS.find(([v]) => v === obj.params.kind)?.[1] || obj.name;
         // A shape is named for what it starts as (Cube, Sphere 2…).
         const kind = type === 'shape' ? obj.params.shape : null;
         if (kind) obj.name = SHAPE_KINDS.find(([v]) => v === kind)?.[1] || obj.name;
         const same = projRef.current.objects.filter((o) => o.type === type && o.sceneId === sceneId && (!kind || o.params.shape === kind)
-            && (type !== 'meter' || o.params.kind === obj.params.kind)).length;
+            && (type !== 'meter' || o.params.kind === obj.params.kind)
+            // Solve cameras are named apart (Solve camera, Solve camera 2…).
+            && (type !== 'camera' || o.params.source !== 'solve')).length;
         if (same) obj.name = `${obj.name} ${same + 1}`;
         apply((p) => ({ ...p, objects: [...p.objects, obj] }), true);
         setSelection({ kind: 'object', id: obj.id });
@@ -825,36 +849,25 @@ export default function Compositor() {
     }, [apply]);
 
     /**
-     * A 2D object moved in the stack of its scene's 2D objects: 'forward' or
-     * 'backward' one, or to the 'front' or 'back'. They are numbered 0.. in
-     * their new order (their Order). False when it isn't a 2D object.
+     * Something in the program's stack (model/stack.js: a 2D object, an
+     * effect, the video tracks) moved: `by` places up (toward the front, +1)
+     * or down, or to just `where` ('above' / 'below') `ref`, or 'front' /
+     * 'back' (`to`). False when it isn't in the stack.
      */
-    const restack2D = useCallback((id, how) => {
+    const restack = useCallback((id, how = {}) => {
         const p = projRef.current;
+        const now = stackOf(p);
+        const at = now.indexOf(id);
+        if (at < 0) return false;
+        let next;
+        if (how.to === 'front') next = restack_(p, id, { by: now.length });
+        else if (how.to === 'back') next = restack_(p, id, { by: -now.length });
+        else next = restack_(p, id, how);
+        if (sameStack(next, now) && sameStack(p.stack, now)) return true;
+        apply((q) => ({ ...q, stack: next }), true);
         const obj = p.objects.find((o) => o.id === id);
-        if (!obj || !isPatchType(obj.type) || obj.params.space !== 'frame') return false;
-        const stack = p.objects
-            .map((o, i) => ({ o, i }))
-            .filter(({ o }) => o.sceneId === obj.sceneId && isPatchType(o.type) && o.params.space === 'frame')
-            .sort((a, b) => (a.o.params.frameZ || 0) - (b.o.params.frameZ || 0) || a.i - b.i)
-            .map(({ o }) => o.id);
-        const at = stack.indexOf(id);
-        const to = {
-            forward: Math.min(stack.length - 1, at + 1), backward: Math.max(0, at - 1), front: stack.length - 1, back: 0,
-        }[how];
-        if (to === undefined) return false;
-        if (to !== at) {
-            stack.splice(at, 1);
-            stack.splice(to, 0, id);
-        }
-        const rank = new Map(stack.map((x, r) => [x, r]));
-        if (stack.every((x) => (p.objects.find((o) => o.id === x).params.frameZ || 0) === rank.get(x))) return true;
-        apply((q) => ({
-            ...q,
-            objects: q.objects.map((o) => (rank.has(o.id) ? { ...o, params: { ...o.params, frameZ: rank.get(o.id) } } : o)),
-        }), true);
-        const names = { forward: 'forward', backward: 'back one', front: 'to the front', back: 'to the back' };
-        setStatus(`${obj.name}: ${names[how]} (${stack.length - to} of ${stack.length} from the front)`);
+        const pos = next.length - next.indexOf(id);
+        setStatus(`${obj ? obj.name : 'Video tracks'}: ${pos === 1 ? 'on top' : `${pos} of ${next.length} from the top`} of the layers`);
         return true;
     }, [apply]);
 
@@ -870,7 +883,15 @@ export default function Compositor() {
         apply((p) => ({
             ...p,
             objects: p.objects.filter((o) => o.id !== id),
-            clips: p.clips.map((c) => (c.camera === id ? { ...c, camera: undefined } : c)),
+            clips: p.clips.map((c) => {
+                let out = c.camera === id ? { ...c, camera: undefined } : c;
+                // A blend's end that was this camera falls back to the take's view.
+                const bl = out.cameraBlend;
+                if (bl && (bl.from === id || bl.to === id)) {
+                    out = { ...out, cameraBlend: { ...bl, from: bl.from === id ? 'solve' : bl.from, to: bl.to === id ? 'solve' : bl.to } };
+                }
+                return out;
+            }),
         }), true);
         setSelection(null);
     }, [apply]);
@@ -939,7 +960,9 @@ export default function Compositor() {
             const i = p.objects.findIndex((o) => o.id === id);
             const objects = [...p.objects];
             objects.splice(i + 1, 0, copy);
-            return { ...p, objects };
+            const next = { ...p, objects };
+            // In the layers (2D, an effect): just above what it copies.
+            return stackOf(p).includes(id) ? { ...next, stack: placeAbove(next, copy.id, id) } : next;
         }, true);
         setSelection({ kind: 'object', id: copy.id });
     }, [apply]);
@@ -1120,14 +1143,8 @@ export default function Compositor() {
         };
     }, [copySelection, pasteObjects, removeSelection]);
 
-    const moveEffect = useCallback((id, dir) => apply((p) => {
-        const fx = p.objects.filter((o) => !o.sceneId);
-        const i = fx.findIndex((o) => o.id === id);
-        const j = i + dir;
-        if (i < 0 || j < 0 || j >= fx.length) return p;
-        [fx[i], fx[j]] = [fx[j], fx[i]];
-        return { ...p, objects: [...p.objects.filter((o) => o.sceneId), ...fx] };
-    }, true), [apply]);
+    // An effect earlier (-1: lower in the layers) or later in the chain.
+    const moveEffect = useCallback((id, dir) => restack(id, { by: dir }), [restack]);
 
     // ---- Timeline edits ---------------------------------------------------------------------
 
@@ -1286,7 +1303,8 @@ export default function Compositor() {
         const media = {
             id: newId('med'), kind: 'video', name: v.name, src: { type: 'public', path }, duration: info?.duration || 0, width: info?.width, height: info?.height,
         };
-        apply((p) => ({ ...p, media: [...p.media, media] }), true);
+        // The first video sets the frame's shape.
+        apply((p) => ({ ...p, output: outputForFirstVideo(p, info?.width, info?.height), media: [...p.media, media] }), true);
         placeMedia(media.id);
         setDialog(null);
     }, [apply, placeMedia]);
@@ -1304,7 +1322,12 @@ export default function Compositor() {
             const media = {
                 id: newId('med'), kind, name: file.name, src, duration: info?.duration || 0, width: info?.width, height: info?.height,
             };
-            apply((p) => ({ ...p, media: [...p.media, media] }), true);
+            // The first video sets the frame's shape.
+            apply((p) => ({
+                ...p,
+                output: kind === 'video' ? outputForFirstVideo(p, info?.width, info?.height) : p.output,
+                media: [...p.media, media],
+            }), true);
             placeMedia(media.id);
         }
         setStatus('');
@@ -1333,6 +1356,7 @@ export default function Compositor() {
         URL.revokeObjectURL(url);
         engineRef.current?.pool.drop(id);
         apply((p) => ({ ...p, media: p.media.map((x) => (x.id === id ? { ...x, src, duration: info?.duration || x.duration } : x)) }), true);
+        waveTried.current.delete(id);
         setAudioBuffers((prev) => { const n = new Map(prev); n.delete(id); return n; });
         setStatus(`Relocated ${file.name}`);
     }, [apply]);
@@ -1422,7 +1446,7 @@ export default function Compositor() {
         const engine = engineRef.current;
         const o = projRef.current.objects.find((x) => x.id === id);
         if (!engine || !o) return;
-        const pose = cameraPoseAt(o, o.params, transportRef.current.now());
+        const pose = cameraPoseAt(o, o.params, transportRef.current.now(), engine.lastSolve);
         engine.freeCamera.position.copy(pose.pos);
         engine.freeCamera.quaternion.copy(pose.quat);
         const fwd = engine.freeCamera.getWorldDirection(pose.pos.clone());
@@ -1531,11 +1555,13 @@ export default function Compositor() {
         if (seeded.current || !takes.length || projRef.current.clips.length) return;
         seeded.current = true;
         addMedia(`take:${takes[0].id}`).then(() => {
+            // Not imported by anyone, so the first video brought in still sets the frame.
+            apply((p) => ({ ...p, media: p.media.map((m) => (m.kind === 'take' ? { ...m, seed: true } : m)) }));
             history.current.past = [];
             savedRef.current = projRef.current;
             setRev((r) => r + 1);
         });
-    }, [takes, addMedia]);
+    }, [takes, addMedia, apply]);
 
     // ---- Keys --------------------------------------------------------------------------
 
@@ -1571,12 +1597,12 @@ export default function Compositor() {
                 setTimeout(() => { if (!pasted.current && clipboard.current) pasteObjects(clipboard.current); }, 60);
                 return;
             }
-            // [ and ]: a 2D object back or forward one (as in Figma: ⌘ too);
-            // shift, or ⌥⌘: all the way to the back or front.
+            // [ and ]: a 2D object or an effect down or up one in the layers
+            // (as in Figma: ⌘ too); shift, or ⌥⌘: all the way to the bottom or top.
             if ((e.code === 'BracketLeft' || e.code === 'BracketRight') && sel?.kind === 'object') {
                 const up = e.code === 'BracketRight';
                 const all = e.shiftKey || (mod && e.altKey);
-                if (restack2D(sel.id, all ? (up ? 'front' : 'back') : (up ? 'forward' : 'backward'))) e.preventDefault();
+                if (restack(sel.id, all ? { to: up ? 'front' : 'back' } : { by: up ? 1 : -1 })) e.preventDefault();
                 return;
             }
             if (mod) return;
@@ -1627,7 +1653,7 @@ export default function Compositor() {
         // Capture phase, ahead of the engine's fly keys.
         window.addEventListener('keydown', onKey, true);
         return () => window.removeEventListener('keydown', onKey, true);
-    }, [undo, redo, save, togglePlay, playStop, restack2D, seek, removeClip, removeObject, removeVariable, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, pasteObjects]);
+    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, pasteObjects]);
 
     // ---- Timeline splitter ----------------------------------------------------------------------
 
@@ -1709,6 +1735,12 @@ export default function Compositor() {
         removeVariable,
         setVariableLink,
         moveEffect,
+        restack,
+        // The colour on the frame at a point, with `owner`'s grade left out (a grade's eyedropper).
+        pickColor: (x, y, owner) => engineRef.current?.pickColor(x, y, owner) || null,
+        engineCanvas: () => engineRef.current?.renderer?.domElement || null,
+        // The scene shown now (the program's at the playhead, or the selection's while editing), for new 2D objects.
+        activeScene: () => engineRef.current?.activeSceneId || projRef.current.scenes[0]?.id || null,
         addController,
         updateController,
         removeController,
@@ -1828,7 +1860,7 @@ export default function Compositor() {
                             {anyMissing ? `${missingMedia.size} media file${missingMedia.size > 1 ? 's' : ''} need relocating` : status}
                         </span>
                     )}
-                    <button type="button" className={styles.btn} title="Export MP4" disabled={!project.clips.length} onClick={() => setDialog('export')}>
+                    <button type="button" className={styles.btn} title="Export an MP4, or one frame as a PNG" disabled={!project.clips.length} onClick={() => setDialog('export')}>
                         <Film size={14} />
                         <span className={styles.btnLabel}>Export</span>
                     </button>

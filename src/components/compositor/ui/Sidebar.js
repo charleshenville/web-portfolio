@@ -9,7 +9,7 @@ import {
     ChevronDown, ChevronRight, Spline, PersonStanding, Square, Monitor, AlertTriangle, Clapperboard,
     Circle, Layers, ArrowUp, ArrowDown, Shapes, Frame, Type, LayoutGrid, ArrowDownWideNarrow, ScanSearch,
     SquareFunction, Waypoints, Variable, CircleDot, Orbit, Cuboid, Ghost, Cat,
-    SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain, Tornado, PenLine,
+    SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain, Tornado, PenLine, GripVertical,
     Image as ImageIcon,
     AudioLines,
 } from 'lucide-react';
@@ -25,6 +25,9 @@ import {
 } from '../model/globals';
 import { formatValue } from '../model/expr';
 import { unusedScenes } from '../model/project';
+import {
+    stackOf, TRACKS, is2D, effectTarget,
+} from '../model/stack';
 import { projectTempo } from '../model/tempo';
 import Inspector from './Inspector';
 import styles from '../compositor.module.css';
@@ -192,7 +195,9 @@ function AddButton({ label, items, onPick }) {
     );
 }
 
-function ObjectRow({ obj, depth = 1, kids = 0, folded = false, onFold = null }) {
+function ObjectRow({
+    obj, depth = 1, kids = 0, folded = false, onFold = null, tag = null, grip = false, drop = null, rowProps = {},
+}) {
     const comp = useComp();
     // An invisible stand-in shape shows as one.
     const Icon = obj.type === 'shape' && obj.params.role === 'occluder' ? Ghost : (ICONS[obj.type] || Box);
@@ -203,10 +208,12 @@ function ObjectRow({ obj, depth = 1, kids = 0, folded = false, onFold = null }) 
     const hasVisible = paramDefs(obj.type).has('visible');
     return (
         <div
-            className={`${styles.olRow} ${on ? styles.olRowOn : ''}`}
+            className={`${styles.olRow} ${on ? styles.olRowOn : ''} ${drop === 'above' ? styles.olDropAbove : drop === 'below' ? styles.olDropBelow : ''}`}
             style={{ '--depth': depth }}
             onClick={() => comp.select({ kind: 'object', id: obj.id })}
+            {...rowProps}
         >
+            {grip && <span className={styles.olGrip}><GripVertical size={11} /></span>}
             {kids > 0 && (
                 <button
                     type="button"
@@ -219,6 +226,7 @@ function ObjectRow({ obj, depth = 1, kids = 0, folded = false, onFold = null }) 
             )}
             <span className={styles.olIcon}><Icon size={12} /></span>
             <span className={styles.olName}>{obj.name}</span>
+            {tag && <span className={styles.olTag}>{tag}</span>}
             {kids > 0 && folded && <span className={styles.olTag}>{`+${kids}`}</span>}
             {Object.keys(obj.links || {}).length > 0 && <span className={styles.olTag} title="Has controller links">⌁</span>}
             {hasGizmo && (
@@ -274,11 +282,119 @@ function VariableRow({ v }) {
     );
 }
 
+/**
+ * The program's layers (model/stack.js), top first as they are seen: the 2D
+ * objects (text, images and visualizers laid over the frame), the effects
+ * and the video tracks, in one order, over the 3D picture. Each effect works
+ * on everything below it. Dragged to reorder (or ↑ ↓ in the inspector, [ and ]).
+ */
+function LayersSection({ folds }) {
+    const comp = useComp();
+    const { project } = comp;
+    const [drag, setDrag] = useState(null); // { id, over, where }
+    const ids = stackOf(project);
+    const byId = new Map(project.objects.map((o) => [o.id, o]));
+    const sceneName = new Map(project.scenes.map((sc) => [sc.id, sc.name]));
+    const manyScenes = project.scenes.length > 1;
+    const tracks = project.tracks.filter((t) => t.kind === 'video');
+    const rows = [...ids].reverse();
+    const items = useMemo(() => [
+        { id: 'frame:text', label: 'Text (2D)' },
+        { id: 'frame:image', label: 'Image (2D)' },
+        { id: 'frameMeters', label: 'Visualizer (2D)', children: METER_KINDS.map(([k, label]) => ({ id: `frame:meter:${k}`, label })) },
+        ...ADDABLE.effect.map((t) => ({ id: t, label: OBJECT_TYPES[t].label })),
+    ], []);
+    const add = (what) => {
+        if (!what.startsWith('frame:')) { comp.addObject(what, null); return; }
+        const sc = comp.activeScene();
+        if (!sc) { comp.setStatus('Add a take or a stage first: 2D objects belong to a scene'); return; }
+        comp.addObject(what, sc);
+    };
+    // Dragging a row: where it would land, by which half of the row it is over.
+    const dnd = (id) => ({
+        draggable: true,
+        onDragStart: (e) => {
+            e.dataTransfer.setData('application/x-compositor-layer', id);
+            e.dataTransfer.effectAllowed = 'move';
+            setDrag({ id, over: null, where: null });
+        },
+        onDragOver: (e) => {
+            if (!drag || drag.id === id) return;
+            e.preventDefault();
+            const r = e.currentTarget.getBoundingClientRect();
+            const where = e.clientY < r.top + r.height / 2 ? 'above' : 'below';
+            if (drag.over !== id || drag.where !== where) setDrag({ ...drag, over: id, where });
+        },
+        onDrop: (e) => {
+            e.preventDefault();
+            if (drag && drag.id !== id) comp.restack(drag.id, { ref: id, where: drag.where === 'below' ? 'below' : 'above' });
+            setDrag(null);
+        },
+        onDragEnd: () => setDrag(null),
+    });
+    const dropAt = (id) => (drag && drag.over === id ? drag.where : null);
+    const tagOf = (o) => {
+        if (is2D(o)) return manyScenes ? `2D · ${sceneName.get(o.sceneId) || ''}` : '2D';
+        const target = effectTarget(o);
+        if (target !== 'program') return `on ${project.tracks.find((t) => t.id === target)?.name || 'a track'}`;
+        return null;
+    };
+    return (
+        <Section
+            id="effects"
+            folds={folds}
+            title="Layers"
+            actions={<AddButton label="Add to the layers" items={items} onPick={add} />}
+        >
+            {rows.map((id) => {
+                if (id === TRACKS) {
+                    return (
+                        <div
+                            key={id}
+                            className={`${styles.olRow} ${dropAt(id) === 'above' ? styles.olDropAbove : dropAt(id) === 'below' ? styles.olDropBelow : ''}`}
+                            style={{ '--depth': 1 }}
+                            title="The plain video tracks over the 3D picture (the timeline's, top track in front)"
+                            {...dnd(id)}
+                        >
+                            <span className={styles.olGrip}><GripVertical size={11} /></span>
+                            <span className={styles.olIcon}><Film size={12} /></span>
+                            <span className={styles.olName}>Video tracks</span>
+                            <span className={styles.olTag}>{tracks.map((t) => t.name).join(' ')}</span>
+                        </div>
+                    );
+                }
+                const o = byId.get(id);
+                if (!o) return null;
+                return <ObjectRow key={id} obj={o} tag={tagOf(o)} grip drop={dropAt(id)} rowProps={dnd(id)} />;
+            })}
+            <div
+                className={`${styles.olRow} ${styles.olBase} ${dropAt('@base') ? styles.olDropAbove : ''}`}
+                style={{ '--depth': 1 }}
+                title="The 3D picture: the footage, the scene and its windows. Everything above is laid over it, in order."
+                onDragOver={(e) => {
+                    if (!drag) return;
+                    e.preventDefault();
+                    if (drag.over !== '@base') setDrag({ ...drag, over: '@base', where: 'above' });
+                }}
+                onDrop={(e) => {
+                    e.preventDefault();
+                    if (drag) comp.restack(drag.id, { to: 'back' });
+                    setDrag(null);
+                }}
+            >
+                <span className={styles.olIcon}><Layers size={12} /></span>
+                <span className={styles.olName}>3D picture</span>
+                <span className={styles.olTag}>footage, scene</span>
+            </div>
+            <div className={styles.empty}>Top is in front. Each effect works on everything below it; drag to reorder ([ and ] move the selection).</div>
+        </Section>
+    );
+}
+
 function Outliner() {
     const comp = useComp();
     const { project } = comp;
     const folds = useFolds();
-    const effects = project.objects.filter((o) => !o.sceneId);
     const missing = comp.missingMedia;
     // Scenes no clip plays, which can be deleted.
     const unused = unusedScenes(project);
@@ -312,6 +428,7 @@ function Outliner() {
             return [{ id: t, label: OBJECT_TYPES[t].label }];
         }),
         { id: 'camera', label: 'Camera' },
+        { id: 'camera:solve', label: 'Solve camera', take: true },
     ], []);
 
     return (
@@ -375,7 +492,8 @@ function Outliner() {
                 </div>
             )}
             {project.scenes.map((sc) => {
-                const objs = project.objects.filter((o) => o.sceneId === sc.id);
+                // (Its 2D objects are in the Layers, with the effects they go between.)
+                const objs = project.objects.filter((o) => o.sceneId === sc.id && !is2D(o));
                 const isClosed = !folds.isOpen(sc.id);
                 const isUnused = unusedIds.has(sc.id);
                 return (
@@ -396,7 +514,7 @@ function Outliner() {
                                     <Trash2 size={12} />
                                 </button>
                             )}
-                            <AddButton label={`Add to ${sc.name}`} items={addItems} onPick={(type) => comp.addObject(type, sc.id)} />
+                            <AddButton label={`Add to ${sc.name}`} items={sc.take ? addItems : addItems.filter((it) => !it.take)} onPick={(type) => comp.addObject(type, sc.id)} />
                         </div>
                         {!isClosed && (() => {
                             // Children (a spline's labels) under their parent.
@@ -415,22 +533,7 @@ function Outliner() {
                 );
             })}
 
-            <Section
-                id="effects"
-                folds={folds}
-                title="Effects"
-                open={effects.length > 0}
-                actions={(
-                    <AddButton
-                        label="Add effect"
-                        items={ADDABLE.effect.map((t) => ({ id: t, label: OBJECT_TYPES[t].label }))}
-                        onPick={(type) => comp.addObject(type, null)}
-                    />
-                )}
-            >
-                {effects.length === 0 && <div className={styles.empty}>Glow, haze, grade, lens effects, grain and quad trees go here, applied in order.</div>}
-                {effects.map((o) => <ObjectRow key={o.id} obj={o} />)}
-            </Section>
+            <LayersSection folds={folds} />
 
             <Section
                 id="variables"
