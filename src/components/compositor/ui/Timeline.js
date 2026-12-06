@@ -8,15 +8,18 @@ import React, {
 } from 'react';
 import {
     Eye, EyeOff, Plus, ZoomIn, ZoomOut, Scissors, Magnet, Activity, LocateFixed,
+    ChevronDown, ChevronRight, FolderPlus, Ungroup, ChevronsDownUp, ChevronsUpDown,
 } from 'lucide-react';
 import { Film, Music } from './icons';
 import { clipEnd, fits, sourceSpan } from '../model/timeline';
 import {
-    CONTROLLER_TYPES, controllerEnvelope, traceHz, kickTimes, logicCuts, isCut,
+    CONTROLLER_TYPES, controllerEnvelope, traceHz, kickTimes, logicCuts, isCut, musicFor, stateColor, exprFree,
 } from '../model/controllers';
 import { createPortal } from 'react-dom';
 import { useComp, useTick } from './context';
 import { projectTempo, withTempo } from '../model/tempo';
+import { controllerRows, groupsOf, groupOf } from '../model/controllerGroups';
+import BreakdownLanes from './BreakdownLanes';
 import {
     EASES, BEZIER_PRESETS, DEFAULT_BEZIER, ease, segmentEase, paramsBezier,
 } from '../model/easing';
@@ -25,10 +28,6 @@ import EaseCurve from './EaseCurve';
 import styles from '../compositor.module.css';
 
 const HEAD_W = 132;
-// A state's colour in its lane, from its index alone, so adding a state (a
-// text) never recolours the cuts already there. State 1 keeps the On colour;
-// the rest step round by the golden angle so neighbours stay apart.
-const stateColor = (i) => `hsl(${i === 0 ? 200 : (20 + (i - 1) * 137.508) % 360}, 55%, ${i === 0 ? 30 : 62}%)`;
 
 // Whether the view follows the playhead: the viewer's own choice, kept in the browser.
 const FOLLOW_KEY = 'compositor.followPlayhead';
@@ -82,8 +81,10 @@ function TraceSvg({
     // A tempo LFO with no tempo of its own runs at the project's.
     const tempo = projectTempo(useComp().project);
     const rate = traceRate(pps);
-    const { line, area, hits } = useMemo(() => {
-        if (!analysis?.music && (ctrl.type === 'kick' || ctrl.type === 'band')) return { line: '', area: '', hits: [] };
+    const {
+        line, area, hits, guides,
+    } = useMemo(() => {
+        if (!musicFor(ctrl, analysis) && (ctrl.type === 'kick' || ctrl.type === 'band')) return { line: '', area: '', hits: [], guides: [] };
         const lookup = (id) => reads?.find((c) => c.id === id);
         // (A Logic it reads may compare the music.)
         lookup.ctx = withTempo(analysis, tempo);
@@ -93,20 +94,28 @@ function TraceSvg({
         // (Held to a million looks a lane, for an Expression that also reads the music.)
         const sub = hz > 0 ? Math.max(1, Math.min(64, Math.ceil((TRACE_PER_CYCLE * hz * seconds) / n), Math.floor(1e6 / n))) : 1;
         const env = controllerEnvelope(ctrl, 0, seconds, n, sub, withTempo(analysis, tempo), lookup);
+        // An unclipped Expression's lane spans 0..1 and as far past it as it goes.
+        let lo = 0;
+        let hi = 1;
+        if (exprFree(ctrl)) for (let i = 1; i < env.length; i += 2) { lo = Math.min(lo, env[i]); hi = Math.max(hi, env[i]); }
+        const y = (v) => (hi - v) / (hi - lo);
         const pts = [];
-        for (let i = 0; i < env.length; i += 2) pts.push(`${env[i].toFixed(4)},${(1 - env[i + 1]).toFixed(4)}`);
+        for (let i = 0; i < env.length; i += 2) pts.push(`${env[i].toFixed(4)},${y(env[i + 1]).toFixed(4)}`);
         const l = pts.join(' ');
+        const base = y(0).toFixed(4);
         return {
             line: l,
-            area: `0,1 ${l} ${seconds},1`,
-            hits: ctrl.type === 'kick' && analysis?.music ? kickTimes(ctrl, analysis.music).filter((t) => t <= seconds) : [],
+            area: `0,${base} ${l} ${seconds},${base}`,
+            guides: lo < 0 || hi > 1 ? [y(0), y(1)] : [],
+            hits: ctrl.type === 'kick' && musicFor(ctrl, analysis) ? kickTimes(ctrl, musicFor(ctrl, analysis)).filter((t) => t <= seconds) : [],
         };
     }, [ctrl, seconds, analysis, reads, tempo, rate]);
     return (
         <svg className={styles.trace} width={width} height={height} viewBox={`0 -0.06 ${seconds} 1.1`} preserveAspectRatio="none">
+            {guides.map((g) => <line key={g} x1={0} x2={seconds} y1={g} y2={g} stroke={ctrl.color} strokeOpacity="0.45" strokeDasharray="3 3" strokeWidth="1" vectorEffect="non-scaling-stroke" />)}
             <polygon points={area} fill={ctrl.color} fillOpacity="0.3" />
             <polyline points={line} fill="none" stroke={ctrl.color} strokeWidth="1" vectorEffect="non-scaling-stroke" />
-            {hits.map((t) => <line key={t} x1={t} x2={t} y1={-0.06} y2={0.08} stroke="#ecebe6" strokeWidth="1" vectorEffect="non-scaling-stroke" />)}
+            {hits.map((t) => <line key={t} x1={t} x2={t} y1={-0.06} y2={0.08} stroke="#e9f2fb" strokeWidth="1" vectorEffect="non-scaling-stroke" />)}
         </svg>
     );
 }
@@ -245,7 +254,21 @@ export default function Timeline() {
     const [drop, setDrop] = useState(null);
     // A key's transition menu (right-click on a key): { x, y, ctrl, key }.
     const [easeMenu, setEaseMenu] = useState(null);
+    // Controller lanes dragged by their heads: into a group, or to a new place.
+    const dragCtl = useRef(null);
+    const [ctlDrop, setCtlDrop] = useState(null); // { id, after } a lane, or { group } a group's head
+    const [renaming, setRenaming] = useState(null); // a group's id
     const scrollRef = useRef(null);
+    // How wide the lanes' window is, for a breakdown's originals (drawn across it, not in time).
+    const [viewW, setViewW] = useState(800);
+    useEffect(() => {
+        const sc = scrollRef.current;
+        if (!sc) return undefined;
+        const ro = new ResizeObserver(() => setViewW(sc.clientWidth));
+        ro.observe(sc);
+        setViewW(sc.clientWidth);
+        return () => ro.disconnect();
+    }, []);
     const playheadRef = useRef(null);
     const timeRef = useRef(0);
     const duration = comp.duration;
@@ -452,6 +475,10 @@ export default function Timeline() {
     const selectedSwitch = comp.selection?.kind === 'controller'
         ? project.controllers.find((c) => c.id === comp.selection.id && isCut(c)) : null;
 
+    const selCtrl = comp.selection?.kind === 'controller' ? project.controllers.find((c) => c.id === comp.selection.id) : null;
+    const groups = groupsOf(project);
+    const anyOpen = groups.some((g) => comp.controllerGroupOpen(g.id));
+
     const step = niceStep(pps);
     const ticks = [];
     for (let t = 0; t < width / pps; t += step) ticks.push(t);
@@ -527,8 +554,112 @@ export default function Timeline() {
         );
     };
 
-    const controllerRow = (ctrl) => {
+    // ---- Controller lanes: dragged by their heads, grouped
+    const CTL_MIME = 'application/x-compositor-controller';
+    const ctlDragStart = (e, ctrl) => {
+        dragCtl.current = ctrl.id;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData(CTL_MIME, ctrl.id);
+    };
+    const ctlDragEnd = () => { dragCtl.current = null; setCtlDrop(null); };
+    const ctlDragOver = (e, target) => {
+        if (!dragCtl.current || !e.dataTransfer.types.includes(CTL_MIME)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        let next;
+        if (target.group) next = { group: target.group.id };
+        else {
+            const r = e.currentTarget.getBoundingClientRect();
+            next = { id: target.ctrl.id, after: e.clientY > r.top + r.height / 2 };
+        }
+        if (next.group !== ctlDrop?.group || next.id !== ctlDrop?.id || next.after !== ctlDrop?.after) setCtlDrop(next);
+    };
+    const ctlDropOn = (e, target) => {
+        const id = dragCtl.current;
+        ctlDragEnd();
+        if (!id || !e.dataTransfer.types.includes(CTL_MIME)) return;
+        e.preventDefault();
+        if (target.group) {
+            comp.moveControllerTo(id, target.group.id);
+            comp.setControllerGroupOpen(target.group.id, true);
+            return;
+        }
+        const r = e.currentTarget.getBoundingClientRect();
+        const after = e.clientY > r.top + r.height / 2;
+        // It takes the group of the lane it lands by.
+        comp.moveControllerTo(id, groupOf(project, target.ctrl)?.id || null, after ? { after: target.ctrl.id } : { before: target.ctrl.id });
+    };
+
+    /** Marks where each member of a folded group has a key or a cut. */
+    const groupMarks = (members) => {
+        const marks = [];
+        members.forEach((c) => {
+            const ts = c.type === 'keys' ? (c.keys || []).map((k) => k.t)
+                : isCut(c) ? (c.cuts || []).slice(1).map((k) => k.t) : [];
+            ts.slice(0, 400).forEach((t, i) => marks.push(<span key={`${c.id}:${i}`} className={styles.groupMark} style={{ left: t * pps, background: c.color }} />));
+        });
+        return marks;
+    };
+
+    const groupRows = ({ group, members }) => {
+        const open = comp.controllerGroupOpen(group.id);
+        const target = ctlDrop?.group === group.id;
+        const head = (
+            <div
+                key={`g${group.id}`}
+                className={`${styles.lane} ${styles.laneGroup}`}
+                onDragOver={(e) => ctlDragOver(e, { group })}
+                onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setCtlDrop(null); }}
+                onDrop={(e) => ctlDropOn(e, { group })}
+            >
+                <div
+                    className={`${styles.laneHead} ${styles.laneHeadGroup} ${target ? styles.laneDropInto : ''}`}
+                    onClick={() => comp.setControllerGroupOpen(group.id, !open)}
+                    title={open ? 'Fold the group' : 'Unfold the group'}
+                >
+                    <span className={styles.olIcon}>{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
+                    {renaming === group.id ? (
+                        <input
+                            className={styles.groupNameInput}
+                            defaultValue={group.name}
+                            autoFocus
+                            onFocus={(e) => e.target.select()}
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') e.target.blur();
+                                if (e.key === 'Escape') { e.target.value = group.name; e.target.blur(); }
+                            }}
+                            onBlur={(e) => {
+                                const name = e.target.value.trim();
+                                if (name && name !== group.name) comp.renameControllerGroup(group.id, name);
+                                setRenaming(null);
+                            }}
+                        />
+                    ) : (
+                        <span className={styles.laneName} onDoubleClick={(e) => { e.stopPropagation(); setRenaming(group.id); }} title="Double-click to rename">{group.name}</span>
+                    )}
+                    {!open && members.map((c) => <span key={c.id} className={styles.swatch} style={{ background: c.color, width: 6, height: 6 }} />)}
+                    <span className={styles.olTag}>{members.length}</span>
+                    <button
+                        type="button"
+                        className={styles.olToggle}
+                        title="Ungroup (its controllers stay)"
+                        onClick={(e) => { e.stopPropagation(); comp.ungroupControllers(group.id); }}
+                    >
+                        <Ungroup size={11} />
+                    </button>
+                </div>
+                <div className={`${styles.laneBody} ${styles.laneGroupBody}`} style={{ width }} onPointerDown={(e) => { if (e.target === e.currentTarget) scrub(e); }}>
+                    {!open && groupMarks(members)}
+                </div>
+            </div>
+        );
+        return [head, ...(open ? members.map((c) => controllerRow(c, true)) : [])];
+    };
+
+    const controllerRow = (ctrl, inGroup = false) => {
         const on = comp.selection?.kind === 'controller' && comp.selection.id === ctrl.id;
+        const dropHere = ctlDrop?.id === ctrl.id ? (ctlDrop.after ? styles.laneDropAfter : styles.laneDropBefore) : '';
         const type = CONTROLLER_TYPES[ctrl.type];
         let body;
         if (isCut(ctrl)) {
@@ -623,13 +754,25 @@ export default function Timeline() {
             body = <TraceSvg ctrl={ctrl} seconds={width / pps} width={width} height={40} analysis={comp.analysis} controllers={project.controllers} pps={pps} />;
         }
         return (
-            <div key={ctrl.id} className={styles.lane}>
-                {laneHead(ctrl.id, ctrl.name, on, () => comp.select({ kind: 'controller', id: ctrl.id }), (
-                    <>
-                        <span className={styles.swatch} style={{ background: ctrl.color }} />
-                        <span className={styles.olIcon} title={type.label}><Activity size={11} /></span>
-                    </>
-                ))}
+            <div
+                key={ctrl.id}
+                className={`${styles.lane} ${dropHere}`}
+                onDragOver={(e) => ctlDragOver(e, { ctrl })}
+                onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setCtlDrop(null); }}
+                onDrop={(e) => ctlDropOn(e, { ctrl })}
+            >
+                <div
+                    className={`${styles.laneHead} ${on ? styles.laneHeadOn : ''} ${inGroup ? styles.laneHeadIn : ''}`}
+                    onClick={() => comp.select({ kind: 'controller', id: ctrl.id })}
+                    draggable
+                    onDragStart={(e) => ctlDragStart(e, ctrl)}
+                    onDragEnd={ctlDragEnd}
+                    title="Drag onto a group, or between lanes, to move it"
+                >
+                    <span className={styles.swatch} style={{ background: ctrl.color }} />
+                    <span className={styles.olIcon} title={type.label}><Activity size={11} /></span>
+                    <span className={styles.laneName}>{ctrl.name}</span>
+                </div>
                 <div
                     className={`${styles.laneBody} ${ctrl.type === 'keys' ? styles.laneBodyKeys : ''} ${on ? styles.laneBodyOn : ''}`}
                     style={{ width }}
@@ -691,6 +834,29 @@ export default function Timeline() {
                 </button>
                 <button type="button" className={`${styles.btn} ${snap ? styles.btnOn : ''}`} title="Snap to edges and the playhead" onClick={() => setSnap(!snap)}><Magnet size={12} /></button>
                 <button type="button" className={`${styles.btn} ${follow ? styles.btnOn : ''}`} title={follow ? 'Following the playhead while playing (click to stop)' : 'Follow the playhead while playing'} aria-pressed={follow} onClick={() => setFollow(!follow)}><LocateFixed size={12} /></button>
+                <span className={styles.barSep} />
+                <button
+                    type="button"
+                    className={styles.btn}
+                    title={selCtrl ? `New controller group, with ${selCtrl.name} in it` : 'New controller group (drag lanes onto it)'}
+                    onClick={() => {
+                        const g = comp.addControllerGroup(selCtrl?.id || null);
+                        comp.setControllerGroupOpen(g.id, true);
+                        setRenaming(g.id);
+                    }}
+                >
+                    <FolderPlus size={12} /> Group
+                </button>
+                {groups.length > 0 && (
+                    <button
+                        type="button"
+                        className={styles.btn}
+                        title={anyOpen ? 'Fold every controller group' : 'Unfold every controller group'}
+                        onClick={() => comp.setControllerGroupOpen(groups.map((g) => g.id), !anyOpen)}
+                    >
+                        {anyOpen ? <ChevronsDownUp size={12} /> : <ChevronsUpDown size={12} />}
+                    </button>
+                )}
                 <span className={styles.spacer} />
                 <span className={styles.olTag}>ctrl + wheel to zoom</span>
                 <button type="button" className={styles.btn} title="Zoom out" onClick={() => setPps(Math.max(4, pps / 1.5))}><ZoomOut size={12} /></button>
@@ -706,7 +872,10 @@ export default function Timeline() {
                     </div>
                     {videoTracks.map(trackRow)}
                     {audioTracks.map(trackRow)}
-                    {project.controllers.map(controllerRow)}
+                    {project.media.filter((m) => m.breakdown && project.clips.some((c) => c.mediaId === m.id)).map((m) => (
+                        <BreakdownLanes key={m.id} media={m} pps={pps} width={width} headW={HEAD_W} viewW={viewW} />
+                    ))}
+                    {controllerRows(project).flatMap((row) => (row.group ? groupRows(row) : [controllerRow(row.ctrl)]))}
                     <div ref={cueRef} className={styles.cue} style={{ left: 0 }} title="Where play starts, and stop goes back to" />
                     <div ref={playheadRef} className={styles.playhead} style={{ left: 0 }}>
                         <span className={styles.playheadKnob} />

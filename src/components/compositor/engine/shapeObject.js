@@ -1,7 +1,8 @@
 // Shapes: a cube, sphere, cylinder… placed in a scene, as one of two things.
 //
-//   solid     a real object: lit (or flat, or normals), casting and taking
-//             shadows, in front of the footage or behind it
+//   solid     a real object: lit (or flat, or normals, or glass: what is
+//             behind it seen through it, engine/glass.js), casting and
+//             taking shadows, in front of the footage or behind it
 //   occluder  an invisible stand-in for the scan where its mesh is wrong or
 //             missing: depth only, so whatever is behind it is hidden, as
 //             the scan's own depth-only copy hides it (takeRig.js). It can
@@ -17,6 +18,7 @@
 import * as THREE from 'three';
 import { cutByWindows, LAYER } from '../../../lib/scanAssets/windows';
 import { makeGlowCatcher, catchOnce, CATCH_BIT } from './emission';
+import { glassMaterial, setGlass } from './glass';
 
 const D2R = Math.PI / 180;
 
@@ -132,7 +134,8 @@ export default class ShapeAdapter {
             const side = THREE.DoubleSide;
             this.mats[kind] = kind === 'normal' ? new THREE.MeshNormalMaterial({ side })
                 : kind === 'flat' ? new THREE.MeshBasicMaterial({ side })
-                    : new THREE.MeshStandardMaterial({ side, metalness: 0 });
+                    : kind === 'glass' ? glassMaterial()
+                        : new THREE.MeshStandardMaterial({ side, metalness: 0 });
         }
         return this.mats[kind];
     }
@@ -169,21 +172,30 @@ export default class ShapeAdapter {
         this.mesh.visible = solid;
         this.occ.visible = !solid;
         if (solid) {
-            const kind = p.shading === 'flat' || p.shading === 'normal' ? p.shading : 'lit';
+            const kind = ['flat', 'normal', 'glass'].includes(p.shading) ? p.shading : 'lit';
             const m = this.material(kind);
             if (this.mesh.material !== m) this.mesh.material = m;
-            if (m.color) m.color.set(p.color || '#d8d8d8');
-            if (m.roughness !== undefined) m.roughness = Math.max(0, Math.min(1, p.roughness ?? 0.6));
+            // Glass is drawn in a pass of its own, over the rest (Engine.drawGlass).
+            this.mesh.userData.glass = kind === 'glass';
             m.wireframe = !!p.wireframe;
-            const op = Math.max(0, Math.min(1, p.opacity ?? 1));
-            const tr = op < 1;
-            if (m.transparent !== tr) { m.transparent = tr; m.needsUpdate = true; }
-            m.opacity = op;
-            m.depthWrite = !tr;
-            this.mesh.castShadow = p.castShadow !== false;
-            this.mesh.receiveShadow = kind === 'lit' && p.receiveShadow !== false;
+            if (kind === 'glass') {
+                setGlass(m, p);
+                this.mesh.castShadow = false;
+                this.mesh.receiveShadow = false;
+            } else {
+                if (m.color) m.color.set(p.color || '#d8d8d8');
+                if (m.roughness !== undefined) m.roughness = Math.max(0, Math.min(1, p.roughness ?? 0.6));
+                const op = Math.max(0, Math.min(1, p.opacity ?? 1));
+                const tr = op < 1;
+                if (m.transparent !== tr) { m.transparent = tr; m.needsUpdate = true; }
+                m.opacity = op;
+                m.depthWrite = !tr;
+                this.mesh.castShadow = p.castShadow !== false;
+                this.mesh.receiveShadow = kind === 'lit' && p.receiveShadow !== false;
+            }
         } else {
             this.mesh.castShadow = false;
+            this.mesh.userData.glass = false;
             const cut = this.windowCut ? 'cut' : 'plain';
             this.occ.material = this.occMats[cut];
             this.catcher.material = this.catchMats[cut];

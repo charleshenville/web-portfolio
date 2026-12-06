@@ -12,7 +12,9 @@
 // What it reflects: its own sky (studio, sky, bands, room), or the scene
 // around it: a cube map captured from its middle every frame, of the take's
 // scan (the unlit copy on ENV_LAYER, the one the models reflect) and the 3D
-// in front of the footage, over its own sky where the scene has nothing.
+// in front of the footage, over the Background's world (a sky, an HDRI:
+// engine/backdrop.js, graded as it shows) or else its own sky where the
+// scene has nothing.
 // three prefilters that capture for the rough metal by itself.
 //
 // Its defining points are edited through the engine's corner handles:
@@ -138,7 +140,8 @@ export default class ManifoldAdapter {
         const prevBg = scene.background;
         const prevAuto = r.autoClear;
         const prevTarget = r.getRenderTarget();
-        scene.background = this.manifold.envs ? this.manifold.envs.get(p).texture : null;
+        // Where the scene has nothing: the take's (or stage's) Background world, graded as it shows, else its own sky.
+        scene.background = f.backdropCube?.() || (this.manifold.envs ? this.manifold.envs.get(p).texture : null);
         r.autoClear = true;
         this.cubeCam.update(r, scene);
         scene.background = prevBg;

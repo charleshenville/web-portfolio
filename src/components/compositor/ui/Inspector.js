@@ -8,15 +8,16 @@ import {
     ChevronDown, ChevronRight, Copy, Trash2, ArrowUp, ArrowDown, Circle, Square, Scissors,
 } from 'lucide-react';
 import {
-    OBJECT_TYPES, paramDefs, TRACK_PARAMS, AUDIO_TRACK_PARAMS,
+    OBJECT_TYPES, paramDefs, TRACK_PARAMS, TRACK_GROUPS, AUDIO_TRACK_PARAMS,
 } from '../model/schema';
 import { stackOf } from '../model/stack';
 import {
-    CONTROLLER_TYPES, CONTROLLER_COLORS, controllerValue, switchAt, isSwitch, isCut, dependsOn, exprInput,
-    isNumberInput, LOGIC_CMPS, LOGIC_TOL,
+    CONTROLLER_TYPES, CONTROLLER_COLORS, controllerValue, switchAt, isSwitch, isCut, dependsOn, exprInput, exprRange, musicFor, TRACK_LISTENERS,
+    isNumberInput, LOGIC_CMPS, LOGIC_TOL, withStates,
 } from '../model/controllers';
 import { LOOP_MODES, clipEnd } from '../model/timeline';
 import { linksTo } from '../model/project';
+import { groupOf, groupsOf } from '../model/controllerGroups';
 import { assignStates, kickCutTimes, gridCutTimes, mergeCuts } from '../model/cuts';
 import { POSES, JOINTS } from '../../../lib/protagonist/poser';
 import { SACKBOY_POSES, SACKBOY_JOINT_MENU } from '../../../lib/scanAssets/sackboy';
@@ -33,15 +34,19 @@ import {
 } from '../../../lib/scanAssets/takeLooks';
 import { PUBLIC_VIDEOS } from '../../../lib/scanAssets/screenVideo';
 import { loadPicture, PICTURE_EXT, PICTURE_ACCEPT } from '../engine/pictures';
+import { BACKDROP_EXT, BACKDROP_ACCEPT } from '../engine/backdrop';
+import { MODEL_EXT, uploadName } from '../engine/modelFormats';
 import { listPresets, loadPreset, readPresetFile } from '../../quadtree/presets';
 import { presetToParams } from '../../quadtree/fxParams';
-import { ParamRow, NumberBox } from './Params';
+import { ParamRow, NumberBox, StatePicker } from './Params';
 import {
     EquationEditor, SplineEditor, TextDynamic, CurveConvert, UsedVariables, VariableInspector, SplinePointList, PointOf,
 } from './Maths';
 import SoundSplineEditor from './SoundSpline';
 import ManifoldPanel from './ManifoldPanel';
 import GradePanel from './GradePanel';
+import BreakdownPanel from './BreakdownPanel';
+import { SOCIAL_UIS } from './SocialOverlay';
 import EaseCurve from './EaseCurve';
 import { paramsBezier } from '../model/easing';
 import { variableLabel } from '../model/globals';
@@ -292,6 +297,108 @@ function ImageSource({ obj }) {
                 }}
             />
         </>
+    );
+}
+
+/** A take's or stage's 360° Background picture (engine/backdrop.js): chosen from the uploads, or uploaded (a picture or an HDRI). */
+function BackdropImage({ obj }) {
+    const comp = useComp();
+    const fileRef = useRef(null);
+    const p = obj.params;
+    if (p.bgMode !== 'env' || p.bgEnv !== 'image') return null;
+    const choose = (id) => comp.setParam(obj.id, 'bgImage', id || null, true);
+    const pictures = comp.uploads.filter((u) => BACKDROP_EXT.test(u.name));
+    return (
+        <>
+            <Field label="Picture">
+                <select className={styles.select} value={p.bgImage || ''} onChange={(e) => choose(e.target.value)}>
+                    <option value="">None</option>
+                    {p.bgImage && !pictures.some((u) => u.id === p.bgImage) && <option value={p.bgImage}>{p.bgImage.replace(/^upload:/, '').split('|')[0]}</option>}
+                    {pictures.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                </select>
+            </Field>
+            <p className={styles.hint}>An equirectangular panorama (twice as wide as it is tall): a JPEG, PNG or WebP, or an HDRI (.hdr), kept in this browser with the project&apos;s other uploads.</p>
+            <div className={styles.wideRow}>
+                <button type="button" className={styles.btn} onClick={() => fileRef.current.click()}>Upload 360° picture or HDRI…</button>
+            </div>
+            <input
+                ref={fileRef}
+                type="file"
+                accept={BACKDROP_ACCEPT}
+                style={{ display: 'none' }}
+                onChange={async (e) => {
+                    const f = e.target.files[0];
+                    e.target.value = '';
+                    if (f) choose(await comp.uploadScreenVideo(f));
+                }}
+            />
+        </>
+    );
+}
+
+/** An imported model's adapter, re-rendering as it loads (or fails). */
+function useModelState(id) {
+    const comp = useComp();
+    const [, setKey] = useState('');
+    useTick(() => {
+        const m = comp.modelOf(id);
+        const k = `${m?.status}|${m?.key}|${m?.info ? 1 : 0}`;
+        setKey((was) => (was === k ? was : k));
+    });
+    return comp.modelOf(id);
+}
+
+/** An imported model's file: which, whether it has loaded, what is in it; another picked in its place. */
+function ModelFile({ obj }) {
+    const comp = useComp();
+    const p = obj.params;
+    const a = useModelState(obj.id);
+    const models = comp.uploads.filter((u) => MODEL_EXT.test(u.name));
+    const choose = (id) => comp.setParam(obj.id, 'src', id || null, true);
+    const side = Object.keys(p.files || {});
+    let note = 'No file yet: pick one, or upload one.';
+    if (p.src && a) {
+        if (a.status === 'loading') note = 'Loading…';
+        else if (a.status === 'failed') note = `Could not open it: ${a.error}`;
+        else if (a.info) {
+            const { tris, meshes, clips } = a.info;
+            note = `${tris.toLocaleString()} triangle${tris === 1 ? '' : 's'} in ${meshes} mesh${meshes === 1 ? '' : 'es'}${clips.length ? `, ${clips.length} animation${clips.length === 1 ? '' : 's'}` : ''}.`;
+        }
+    }
+    return (
+        <>
+            <Field label="File">
+                <select className={styles.select} value={p.src || ''} onChange={(e) => choose(e.target.value)}>
+                    <option value="">None</option>
+                    {p.src && !models.some((u) => u.id === p.src) && <option value={p.src}>{uploadName(p.src)}</option>}
+                    {models.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                </select>
+            </Field>
+            <p className={styles.hint}>
+                {note}
+                {side.length ? ` With ${side.join(', ')}.` : ''}
+            </p>
+            <div className={styles.wideRow}>
+                <button type="button" className={styles.btn} onClick={() => comp.pickModel({ replace: obj.id })}>Upload a model…</button>
+            </div>
+            <p className={styles.hint}>GLB or glTF, FBX, OBJ, STL, PLY, USDZ, Collada (.dae), 3MF or 3DS, kept in this browser with the project&apos;s other uploads. Pick the files it refers to with it (a glTF&apos;s .bin, an OBJ&apos;s .mtl, their textures).</p>
+        </>
+    );
+}
+
+/** Which of an imported model's animations plays. */
+function ModelAnim({ obj }) {
+    const comp = useComp();
+    const a = useModelState(obj.id);
+    const clips = a?.info?.clips || [];
+    if (!clips.length) return <p className={styles.hint}>{a?.status === 'ready' ? 'This model has no animation.' : 'Its animations show once it has loaded.'}</p>;
+    if (obj.params.animOn === false) return null;
+    return (
+        <Field label="Animation">
+            <select className={styles.select} value={obj.params.anim || clips[0]} onChange={(e) => comp.setParam(obj.id, 'anim', e.target.value, true)}>
+                {clips.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+        </Field>
     );
 }
 
@@ -689,13 +796,65 @@ function DepthRange({ obj }) {
     );
 }
 
+/**
+ * A Sample breakdown visualizer's breakdown and its rows: each original
+ * shown here or not (the breakdown's own hidden ones aren't offered), or
+ * soloed (only the soloed show).
+ */
+function BreakdownRows({ obj }) {
+    const comp = useComp();
+    const p = obj.params;
+    const all = comp.project.media.filter((m) => m.breakdown);
+    const media = all.find((m) => m.id === p.bdMedia) || all[0];
+    if (!media) return <p className={styles.hint}>No sample breakdown in the project yet: add one from Media (Sample breakdown).</p>;
+    const bd = media.breakdown;
+    const hide = new Set(Array.isArray(p.bdHide) ? p.bdHide : []);
+    const solo = new Set(Array.isArray(p.bdSolo) ? p.bdSolo : []);
+    const setList = (key, set) => comp.setParam(obj.id, key, [...set], true);
+    return (
+        <>
+            <Field label="Breakdown">
+                <select className={styles.select} value={media.id} onChange={(e) => comp.setParam(obj.id, 'bdMedia', e.target.value, true)}>
+                    {all.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+                </select>
+                <button type="button" className={styles.btn} onClick={() => comp.select({ kind: 'media', id: media.id })}>Edit</button>
+            </Field>
+            {bd.sources.filter((s) => s.show !== false).map((s) => (
+                <div key={s.id} className={styles.row} style={{ gridTemplateColumns: 'auto auto minmax(0, 1fr) auto', gap: 6, alignItems: 'center' }}>
+                    <input
+                        type="checkbox"
+                        checked={!hide.has(s.id)}
+                        title="Show this row here"
+                        onChange={() => { const n = new Set(hide); if (n.has(s.id)) n.delete(s.id); else n.add(s.id); setList('bdHide', n); }}
+                    />
+                    <span className={styles.swatch} style={{ background: s.color }} />
+                    <span className={styles.olName} title={s.name} style={{ opacity: hide.has(s.id) ? 0.45 : 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.name}</span>
+                    <button
+                        type="button"
+                        className={`${styles.btn} ${solo.has(s.id) ? styles.btnOn : ''}`}
+                        style={{ padding: '0 6px' }}
+                        title="Isolate: show only the rows soloed"
+                        onClick={() => { const n = new Set(solo); if (n.has(s.id)) n.delete(s.id); else n.add(s.id); setList('bdSolo', n); }}
+                    >
+                        S
+                    </button>
+                </div>
+            ))}
+        </>
+    );
+}
+
 const CUSTOM = {
+    breakdownRows: BreakdownRows,
     depthLens: DepthLens,
     depthRange: DepthRange,
     cameraPath: CameraPath,
     pose: PoseEditor,
     screenSource: ScreenSource,
     imageSource: ImageSource,
+    backdropImage: BackdropImage,
+    modelFile: ModelFile,
+    modelAnim: ModelAnim,
     windowMatte: WindowMatte,
     roto: RotoSection,
     meshEdit: MeshEditPanel,
@@ -822,11 +981,12 @@ function SwitchTools({ ctrl }) {
     const fill = () => {
         const end = comp.duration;
         const [t0, t1] = range === 'all' ? [0, end] : [comp.now(), end];
-        const music = comp.analysis?.music;
         let times;
         if (src === 'grid') times = gridCutTimes({ bpm, offset, beats, t0, t1 });
         else {
             const kick = project.controllers.find((c) => c.id === src);
+            // What that kick hears: its track's own sound, or the mix.
+            const music = musicFor(kick, comp.analysis);
             if (!kick || !music) { comp.setStatus('Fill from kicks needs a kick controller and audio on the timeline'); return; }
             times = kickCutTimes(kick, music, { every, t0, t1 });
         }
@@ -1033,14 +1193,13 @@ function LogicTools({ ctrl }) {
                                     <NumberBox value={Number.isFinite(inp.value) ? inp.value : 0.5} step={0.01} onCommit={(v) => setInput(i, { value: v })} />
                                 </span>
                             ) : (
-                                <select
-                                    className={styles.select}
-                                    value={inp.state ?? onState(c)}
-                                    onChange={(e) => setInput(i, { state: parseInt(e.target.value, 10) })}
-                                    title="The state it has to be in"
-                                >
-                                    {(c?.states || []).map((s, k) => <option key={s + k} value={k}>is {s}</option>)}
-                                </select>
+                                <StatePicker
+                                    names={c?.states || []}
+                                    value={inp}
+                                    dflt={onState(c)}
+                                    // Any of the states picked counts (click one to add or take it away).
+                                    onChange={(list) => setInputs((all) => all.map((x, j) => (j === i ? withStates(x, list) : x)))}
+                                />
                             )}
                             <button type="button" className={styles.olToggle} title="Remove input" onClick={() => setInputs((list) => list.filter((_, j) => j !== i))}><Trash2 size={12} /></button>
                         </div>
@@ -1067,8 +1226,24 @@ function LogicTools({ ctrl }) {
 /**
  * An Expression's two inputs: each another controller (any kind, but none
  * that reads this one), or a constant. A switch input gives its On value in
- * the state it is set to and its Off value otherwise (1 and 0 at first).
+ * the states it is set to (one or several) and its Off value otherwise (1
+ * and 0 at first).
  */
+/** What an Expression does with its inputs, and the range it can reach. */
+function exprHint(ctrl, lookup) {
+    const p = ctrl.params || {};
+    if (p.clip !== false) return 'Combined as chosen above, then scaled, offset and clipped to 0\u20131.';
+    const r = exprRange(ctrl, lookup);
+    const fmt = (v) => String(Math.round(v * 1000) / 1000);
+    const reach = r ? `it can reach ${fmt(r[0])} to ${fmt(r[1])}` : 'its range has no bound (B can be 0)';
+    if (p.normalize) {
+        return r && r[1] - r[0] > 1e-9
+            ? `Combined as chosen above, then scaled and offset: ${reach}, stretched onto 0\u20131.`
+            : `Combined as chosen above, then scaled and offset: ${reach}, so there is nothing to stretch and it is clipped to 0\u20131.`;
+    }
+    return `Combined as chosen above, then scaled and offset, and left unclipped: ${reach}. A link carries on past its two values in step.`;
+}
+
 function ExprTools({ ctrl }) {
     const comp = useComp();
     const all = comp.project.controllers;
@@ -1088,7 +1263,7 @@ function ExprTools({ ctrl }) {
     );
     return (
         <Group owner={ctrl.id} title="Inputs">
-            <p className={styles.hint}>Combined as chosen above, then scaled, offset and held to 0–1. A switch gives its On value in the state picked and its Off value otherwise.</p>
+            <p className={styles.hint}>{exprHint(ctrl, lookup)} A switch gives its On value in the state picked and its Off value otherwise.</p>
             {inputs.map((inp, i) => {
                 const c = inp.controller ? lookup(inp.controller) : null;
                 const sw = isSwitch(c);
@@ -1114,13 +1289,16 @@ function ExprTools({ ctrl }) {
                         {sw && (
                             <>
                                 <Field label="On when">
-                                    <select
-                                        className={styles.select}
-                                        value={inp.state ?? onState(c)}
-                                        onChange={(e) => setInput(i, { state: parseInt(e.target.value, 10) })}
-                                    >
-                                        {(c.type === 'logic' ? ['Off', 'On'] : (c.states || [])).map((s, k) => <option key={s + k} value={k}>is {s}</option>)}
-                                    </select>
+                                    <StatePicker
+                                        names={c.type === 'logic' ? ['Off', 'On'] : (c.states || [])}
+                                        value={inp}
+                                        dflt={onState(c)}
+                                        onChange={(states) => comp.updateController(ctrl.id, (cc) => {
+                                            const list = [0, 1].map((j) => cc.inputs?.[j] || inputs[j]);
+                                            list[i] = withStates(list[i], states);
+                                            return { ...cc, inputs: list };
+                                        }, true)}
+                                    />
                                 </Field>
                                 <Field label="On / Off">
                                     {num(i, 'on')}
@@ -1146,6 +1324,7 @@ function ControllerInspector({ ctrl }) {
                 <span className={styles.swatch} style={{ background: ctrl.color, width: 10, height: 10 }} />
                 <input className={styles.insName} value={ctrl.name} onChange={(e) => comp.updateController(ctrl.id, (c) => ({ ...c, name: e.target.value }), false, `cname:${ctrl.id}`)} onBlur={comp.commit} />
                 <span className={styles.insKind}>{type.label}</span>
+                <button type="button" className={styles.olToggle} title="Duplicate, linked to nothing (⌘D; or ⌘C, ⌘V)" onClick={() => comp.duplicateController(ctrl.id)}><Copy size={12} /></button>
                 <button type="button" className={styles.olToggle} title="Delete" onClick={() => comp.removeController(ctrl.id)}><Trash2 size={12} /></button>
             </div>
             <div className={styles.groupBody} style={{ paddingTop: 8 }}>
@@ -1161,11 +1340,30 @@ function ControllerInspector({ ctrl }) {
                         />
                     ))}
                 </div>
+                <div className={styles.row} style={{ marginTop: 8 }}>
+                    <span className={styles.rowLabel}>Group</span>
+                    <select
+                        className={styles.select}
+                        value={groupOf(comp.project, ctrl)?.id || ''}
+                        onChange={(e) => {
+                            const v = e.target.value;
+                            if (v === '+') {
+                                const g = comp.addControllerGroup(ctrl.id);
+                                comp.setControllerGroupOpen(g.id, true);
+                            } else comp.moveControllerTo(ctrl.id, v || null);
+                        }}
+                    >
+                        <option value="">None</option>
+                        {groupsOf(comp.project).map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                        <option value="+">New group…</option>
+                    </select>
+                </div>
             </div>
             {params.length > 0 && (
                 <Group owner={ctrl.id} title="Signal">
-                    {(ctrl.type === 'kick' || ctrl.type === 'band') && !comp.analysis?.music && (
-                        <p className={styles.hint}>Put music on an audio track.</p>
+                    {(ctrl.type === 'kick' || ctrl.type === 'band') && <ListensTo ctrl={ctrl} />}
+                    {(ctrl.type === 'kick' || ctrl.type === 'band') && !musicFor(ctrl, comp.analysis) && (
+                        <p className={styles.hint}>{ctrl.track ? 'Its track has no audio on it (or is gone).' : 'Put music on an audio track.'}</p>
                     )}
                     {params.map((d) => (
                         <ParamRow
@@ -1452,7 +1650,83 @@ function ClipInspector({ clip }) {
                     </div>
                 )}
             </div>
+            {/* A sample breakdown's clip is its playhead; its settings are right here. */}
+            {media?.breakdown && <BreakdownPanel media={media} />}
         </>
+    );
+}
+
+/**
+ * An audio track's own controllers (kick, bands: model/controllers.js
+ * TRACK_LISTENERS), listening to it alone, in its group: which it has, and
+ * any of the rest made on asking.
+ */
+function TrackListeners({ track }) {
+    const comp = useComp();
+    const mine = comp.project.controllers.filter((c) => c.track === track.id);
+    const has = (l) => mine.some((c) => c.type === l.type && c.name.replace(/ \d+$/, '') === l.label);
+    const missing = TRACK_LISTENERS.filter((l) => !has(l));
+    // Which of those it hasn't got are ticked (all, to begin with).
+    const [unpicked, setUnpicked] = useState(() => new Set());
+    const pick = missing.map((l) => l.key).filter((k) => !unpicked.has(k));
+    const setPick = (key, on) => setUnpicked((u) => {
+        const n = new Set(u);
+        if (on) n.delete(key); else n.add(key);
+        return n;
+    });
+    return (
+        <Group title="Controllers" id="listeners" owner={track.id} hint={`Controllers that listen to ${track.name} alone (at its Visualizer gain), grouped under its name.`}>
+            {mine.length > 0 && (
+                <p className={styles.hint}>{`Listening to it: ${mine.map((c) => c.name).join(', ')}.`}</p>
+            )}
+            {missing.length > 0 && (
+                <>
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', margin: '4px 0 8px' }}>
+                        {missing.map((l) => (
+                            <label key={l.key} style={{ display: 'flex', gap: 4, alignItems: 'center', cursor: 'pointer' }}>
+                                <input
+                                    type="checkbox"
+                                    checked={pick.includes(l.key)}
+                                    onChange={(e) => setPick(l.key, e.target.checked)}
+                                />
+                                <span className={styles.swatch} style={{ background: l.color, width: 8, height: 8 }} />
+                                {l.label}
+                            </label>
+                        ))}
+                    </div>
+                    <div className={styles.wideRow}>
+                        <button type="button" className={styles.btn} disabled={!pick.length} onClick={() => comp.addTrackControllers(track.id, pick)}>
+                            {`Add ${pick.length ? TRACK_LISTENERS.filter((l) => pick.includes(l.key)).map((l) => l.label).join(', ') : 'controllers'} for ${track.name}`}
+                        </button>
+                    </div>
+                </>
+            )}
+        </Group>
+    );
+}
+
+/** What an audio controller hears: one audio track alone, or them all mixed. */
+function ListensTo({ ctrl }) {
+    const comp = useComp();
+    const audio = comp.project.tracks.filter((t) => t.kind === 'audio');
+    return (
+        <div className={styles.row}>
+            <span className={styles.rowLabel}>Listens to</span>
+            <select
+                className={styles.select}
+                style={{ gridColumn: '2 / 4' }}
+                value={ctrl.track || ''}
+                onChange={(e) => comp.updateController(ctrl.id, (c) => {
+                    const next = { ...c };
+                    if (e.target.value) next.track = e.target.value; else delete next.track;
+                    return next;
+                }, true)}
+            >
+                <option value="">Every audio track (mixed)</option>
+                {audio.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                {ctrl.track && !audio.some((t) => t.id === ctrl.track) && <option value={ctrl.track}>(a deleted track)</option>}
+            </select>
+        </div>
     );
 }
 
@@ -1475,7 +1749,7 @@ function TrackInspector({ track }) {
     return (
         <>
             <div className={styles.insHead}>
-                <input className={styles.insName} value={track.name} onChange={(e) => comp.updateTrack(track.id, (t) => ({ ...t, name: e.target.value }), false, `tname:${track.id}`)} onBlur={comp.commit} />
+                <input className={styles.insName} value={track.name} onChange={(e) => comp.renameTrack(track.id, e.target.value)} onBlur={comp.commit} />
                 <span className={styles.insKind}>{track.kind} track</span>
                 <button type="button" className={styles.olToggle} title="Delete track and its clips" onClick={() => comp.removeTrack(track.id)}><Trash2 size={12} /></button>
             </div>
@@ -1484,7 +1758,14 @@ function TrackInspector({ track }) {
                     <p className={styles.hint}>Link Visible to a Switch to cut between tracks.</p>
                 )}
                 {defs.filter((d) => !d.group).map(row)}
+                {track.kind === 'audio' && <p className={styles.hint}>Gain is what you hear (and export); Visualizer gain is what the controllers and visualizers hear of it.</p>}
             </div>
+            {track.kind === 'audio' && <TrackListeners key={track.id} track={track} />}
+            {track.kind === 'video' && TRACK_GROUPS.map((g) => (
+                <Group key={g.id} title={g.title} id={g.id} owner={track.id} hint={g.hint}>
+                    {defs.filter((d) => d.group === g.id && (!d.when || d.when(params))).map(row)}
+                </Group>
+            ))}
             {grade.length > 0 && (
                 <Group title="Grade" id="grade" owner={track.id}>
                     <GradePanel
@@ -1523,7 +1804,7 @@ function MediaInspector({ media }) {
                         File not found. Relocate it.
                     </p>
                 )}
-                <Field label="Source"><span style={{ overflowWrap: 'anywhere', color: 'var(--dim)' }}>{where}</span></Field>
+                {!media.breakdown && <Field label="Source"><span style={{ overflowWrap: 'anywhere', color: 'var(--dim)' }}>{where}</span></Field>}
                 {Number.isFinite(media.duration) && <Field label="Length">{`${media.duration.toFixed(2)}s`}</Field>}
                 <div className={styles.wideRow}>
                     <button type="button" className={styles.btn} onClick={() => comp.placeMedia(media.id)}>Add at playhead</button>
@@ -1539,18 +1820,20 @@ function MediaInspector({ media }) {
                     onChange={(e) => { const f = e.target.files[0]; e.target.value = ''; if (f) comp.relocateMedia(media.id, f); }}
                 />
             </div>
+            {media.breakdown && <BreakdownPanel media={media} />}
         </>
     );
 }
 
 const OUTPUT_PRESETS = [
     ['720p', 1280, 720], ['1080p', 1920, 1080], ['1440p', 2560, 1440], ['4K', 3840, 2160],
-    ['Square', 1080, 1080], ['Vertical', 1080, 1920], ['4:3', 1440, 1080],
+    ['Square', 1080, 1080], ['Reels / TikTok', 1080, 1920], ['Feed 4:5', 1080, 1350], ['4:3', 1440, 1080],
 ];
 
 function OutputInspector() {
     const comp = useComp();
     const o = comp.project.output;
+    const { social, setSocial } = comp;
     const take = comp.project.media.find((m) => m.kind === 'take' && m.width);
     // Or, with no take, the first video's own size.
     const video = !take && comp.project.media.find((m) => m.kind === 'video' && m.width > 0 && m.height > 0);
@@ -1584,6 +1867,21 @@ function OutputInspector() {
                     )}
                 </div>
             </div>
+            <Group owner="output" id="social" title="Phone app over the frame">
+                <p className={styles.hint}>What a vertical video app lays over a post, shown over the frame while you edit (the phone button above the view turns it on and off). Never in an export or a still.</p>
+                <Field label="App">
+                    <select className={styles.select} value={social.kind} onChange={(e) => setSocial({ kind: e.target.value, on: true })}>
+                        {SOCIAL_UIS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                    </select>
+                </Field>
+                <Field label="Shown">
+                    <input type="checkbox" checked={!!social.on} onChange={() => setSocial({ on: !social.on })} />
+                </Field>
+                <Field label="Area left clear">
+                    <input type="checkbox" checked={social.safe !== false} onChange={() => setSocial({ safe: social.safe === false })} />
+                </Field>
+                {o.width / o.height > 0.7 && <p className={`${styles.hint} ${styles.warn}`}>The frame isn&apos;t vertical: Reels / TikTok above makes it 1080×1920.</p>}
+            </Group>
         </>
     );
 }

@@ -26,12 +26,15 @@ import { metalEnvironment } from '../../../lib/protagonist/rig';
 import { kickEnvelope, kickHits, kickLevelAt } from '../../../lib/protagonist/kicks';
 import { SackboyModel, makeSackboyItem } from '../../../lib/scanAssets/sackboy';
 import { CatModel, makeCatItem } from '../../../lib/scanAssets/headphoneCat/model';
-import { PropModel } from '../../../lib/scanAssets/props';
+import { SleepZs } from './sleepZs';
+import { PropModel, quadAspect } from '../../../lib/scanAssets/props';
 import { WindowModel } from '../../../lib/scanAssets/windows';
 import { ENV_LAYER } from './takeRig';
 import { hookGlowCatch } from './emission';
 import PatchScreen from './patchScreen';
 import { loadPicture } from './pictures';
+import { breakdownVersion } from './breakdownAudio';
+import { breakdownTimeAt } from '../model/breakdown';
 import TextObject from './textObject';
 import CurveAdapter, {
     Dots, knotAngle, SHAPES, FLAT_SHAPES,
@@ -39,6 +42,7 @@ import CurveAdapter, {
 import Wisps from './wisps';
 import ParticleFlow from './particleFlow';
 import ShapeAdapter from './shapeObject';
+import ImportedModel from './modelObject';
 import ManifoldAdapter from './manifoldAdapter';
 import { isTemplate, fillTemplate, formatValue } from '../model/expr';
 
@@ -309,11 +313,26 @@ class ModelAdapter {
         this.hookGlow();
         this.glow.value = this.glowOn ? Math.max(0, op.glowCatch ?? 1) : 0;
         this.updateFlow(op, f.time);
+        this.updateZs(op, f.time ?? m.clock);
+    }
+
+    /** The cat's sleep Z's, floating off the middle of his head (made when first on). */
+    updateZs(op, t) {
+        const m = this.model;
+        if (!this.zzz && !op.zzzOn) return;
+        if (!m.ready || !m.rig?.head) return;
+        if (!this.zzz) this.zzz = new SleepZs(this.object);
+        if (!op.zzzOn) { this.zzz.update(op, t, null, 0, 0); return; }
+        this.object.updateMatrixWorld(true);
+        const head = new THREE.Vector3(0, m.rig.head.up, 0).applyMatrix4(m.rig.bone.head.matrixWorld);
+        const unit = (op.height || 0) * this.object.getWorldScale(new THREE.Vector3()).x;
+        this.zzz.update(op, t, head, unit, (this.vis ?? 1) * (op.opacity ?? 1));
     }
 
     reset() { this.model.reset?.(); }
 
     dispose() {
+        this.zzz?.dispose();
         this.model.dispose();
         this.object.removeFromParent();
     }
@@ -415,6 +434,34 @@ class WindowAdapter {
 
 // ---- Text ------------------------------------------------------------------------
 
+/**
+ * Text (a picture, a visualizer) in the scene, stretched (Stretch across,
+ * up): its corners pulled about their middle along its own width and
+ * height, the drawing laid out as in the box they make unstretched, so the
+ * letters stretch with it rather than re-flowing.
+ */
+function stretchCorners(q, p) {
+    const kx = Number.isFinite(p.frameStretchX) && p.frameStretchX > 0 ? p.frameStretchX : 1;
+    const ky = Number.isFinite(p.frameStretchY) && p.frameStretchY > 0 ? p.frameStretchY : 1;
+    if ((kx === 1 && ky === 1) || !Array.isArray(q.corners) || q.corners.length !== 4) return q;
+    const C = q.corners.map((c) => new THREE.Vector3().fromArray(c));
+    const mid = C.reduce((s, c) => s.add(c), new THREE.Vector3()).multiplyScalar(0.25);
+    // Across (top-left to top-right) and up (bottom-left to top-left), each averaged over its two edges.
+    const u = C[1].clone().sub(C[0]).add(C[2].clone().sub(C[3]));
+    const v = C[0].clone().sub(C[3]).add(C[1].clone().sub(C[2]));
+    if (u.lengthSq() < 1e-12 || v.lengthSq() < 1e-12) return q;
+    u.normalize();
+    v.addScaledVector(u, -v.dot(u)).normalize();
+    const corners = C.map((c) => {
+        const d = c.clone().sub(mid);
+        const a = d.dot(u);
+        const b = d.dot(v);
+        return d.addScaledVector(u, a * (kx - 1)).addScaledVector(v, b * (ky - 1)).add(mid).toArray();
+    });
+    const aspect = Number.isFinite(q.drawAspect) && q.drawAspect > 0 ? q.drawAspect : quadAspect(q.corners);
+    return { ...q, corners, drawAspect: aspect };
+}
+
 class TextAdapter {
     constructor(obj, parent) {
         this.text = new TextObject();
@@ -436,14 +483,26 @@ class TextAdapter {
             const ds = f?.drawSize;
             const A = Math.max(1e-3, ((p.frameW ?? 0.5) * (ds ? ds.x : 16)) / Math.max(1e-6, (p.frameH ?? 0.1) * (ds ? ds.y : 9)));
             const r = (v) => Math.round(v * 1e5) / 1e5;
+            // Stretched (what it draws, not its box: the letters with it) and
+            // warped (each corner moved on its own, in box heights), as
+            // ui/FrameTextOverlay.js edits them.
+            const kx = Number.isFinite(p.frameStretchX) ? p.frameStretchX : 1;
+            const ky = Number.isFinite(p.frameStretchY) ? p.frameStretchY : 1;
+            const warp = Array.isArray(p.frameWarp) && p.frameWarp.length === 4 ? p.frameWarp : null;
+            const warped = !!warp && warp.some((w) => w && (w[0] || w[1]));
+            const corner = (i, x, y) => [r(x * kx + (warped ? +warp[i][0] || 0 : 0)), r(y * ky + (warped ? +warp[i][1] || 0 : 0)), 0];
             q = {
                 ...q,
-                corners: [[r(-A / 2), 0.5, 0], [r(A / 2), 0.5, 0], [r(A / 2), -0.5, 0], [r(-A / 2), -0.5, 0]],
+                corners: [corner(0, -A / 2, 0.5), corner(1, A / 2, 0.5), corner(2, A / 2, -0.5), corner(3, -A / 2, -0.5)],
+                // Finer, warped: its quad is no longer flat-shaped, so its drawing bends smoothly across it.
+                patchSegs: warped ? 24 : 4,
+                // Laid out in its box as it was: the stretch and warp pull that drawing, not re-flow it.
+                drawAspect: A,
                 lit: false,
                 castShadow: false,
                 hideBehindScan: false,
             };
-        }
+        } else q = stretchCorners(q, p);
         // The scan's mesh and its textures, for text laid onto it.
         if (f?.scanSurface) q = { ...q, surface: f.scanSurface };
         this.text.sync(q);
@@ -458,6 +517,7 @@ class TextAdapter {
         if (this.model.op.space === 'frame') this.text.place2D(f.camera, this.model.op);
         else if (this.model.op.faceCamera) this.text.face(f.camera, !!this.anchor || !!this.aboutOrigin);
         this.text.fit(f.camera, f.drawSize, f.renderer);
+        this.text.layout(f.camera, f.drawSize);
         this.text.setTime(f.time);
     }
 
@@ -486,8 +546,30 @@ class ImageAdapter extends TextAdapter {
  */
 class MeterAdapter extends TextAdapter {
     sync(obj, p, f) {
-        super.sync(obj, { ...p, text: '', textMode: 'plain', meter: { music: f?.music || null, time: f?.time ?? 0 } }, f);
+        const meter = { music: f?.music || null, time: f?.time ?? 0 };
+        if (p.kind === 'breakdown') meter.bd = breakdownNow(p, f);
+        super.sync(obj, { ...p, text: '', textMode: 'plain', meter }, f);
     }
+}
+
+const bdRevs = new WeakMap();
+let bdRev = 1;
+
+/**
+ * What a Sample breakdown visualizer shows now: its breakdown (the one it
+ * names, or the project's first) and the time in what that plays: where
+ * its clip is on the timeline, or, with the clock set by hand, its Time
+ * (which a controller can drive); and its offset added.
+ */
+function breakdownNow(p, f) {
+    const project = f?.frame?.project;
+    const media = project?.media.find((m) => m.breakdown && (!p.bdMedia || m.id === p.bdMedia));
+    if (!media) return null;
+    const bd = media.breakdown;
+    if (!bdRevs.has(bd)) bdRevs.set(bd, bdRev++);
+    let T = p.bdClock === 'manual' ? p.bdTime : breakdownTimeAt(project, media.id, f.time ?? 0);
+    if (T != null) T += p.bdOffset || 0;
+    return { bd, T, key: `${bdRevs.get(bd)}|${breakdownVersion()}|${T == null ? '-' : Math.round(T * 1e4)}` };
 }
 
 // ---- A spline's point -------------------------------------------------------------------
@@ -604,6 +686,7 @@ export function makeAdapter(obj, parent, ctx) {
         case 'cat': return new ModelAdapter(obj, parent, CatModel);
         case 'prop': return new PropAdapter(obj, parent, ctx.library);
         case 'shape': return new ShapeAdapter(obj, parent);
+        case 'model': return new ImportedModel(obj, parent, ctx);
         case 'window': return new WindowAdapter(obj, parent);
         case 'text': return new TextAdapter(obj, parent);
         case 'image': return new ImageAdapter(obj, parent);

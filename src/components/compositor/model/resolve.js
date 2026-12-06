@@ -3,7 +3,7 @@
 // all agree on what a linked parameter is at any time.
 
 import {
-    controllerValue, switchAt, isSwitch, textAt,
+    controllerValue, switchAt, isSwitch, textAt, statesOf,
 } from './controllers';
 import { applyMap, mixColor } from './maps';
 import { paramDefs, trackDefs } from './schema';
@@ -45,7 +45,7 @@ const optionValues = (def) => (def.options || []).map(([v]) => v);
  * linked: a number swings between `from` and `to`, a colour mixes them, and
  * a toggle, a choice or a piece of text is one or the other (a choice also
  * steps through the options between them as the signal rises). A Switch
- * picks `to` in its chosen state and `from` otherwise; text linked to a
+ * picks `to` in its chosen states (one or several) and `from` otherwise; text linked to a
  * Text controller shows its words.
  */
 export function linkValue(def, link, frame) {
@@ -54,7 +54,8 @@ export function linkValue(def, link, frame) {
     const words = def.type === 'text' || def.type === 'string';
     if (words && c.type === 'text' && !Number.isInteger(link.state)) return textAt(c, frame.t, frame.controller);
     if (isSwitch(c) && Number.isInteger(link.state)) {
-        let on = switchAt(c, frame.t, frame.controller) === link.state;
+        // On in any of the states it is set to (one, or several).
+        let on = statesOf(link).includes(switchAt(c, frame.t, frame.controller));
         if (link.map === 'inverted') on = !on;
         if (def.type === 'bool') return on;
         return on ? link.to : link.from;
@@ -68,7 +69,7 @@ export function linkValue(def, link, frame) {
         const a = opts.indexOf(link.from);
         const b = opts.indexOf(link.to);
         if (a < 0 || b < 0) return x >= 0.5 ? link.to : link.from;
-        return opts[Math.round(a + (b - a) * x)];
+        return opts[Math.max(0, Math.min(opts.length - 1, Math.round(a + (b - a) * x)))];
     }
     const from = Number.isFinite(link.from) ? link.from : 0;
     const to = Number.isFinite(link.to) ? link.to : 1;

@@ -17,7 +17,8 @@
 // (backend/vidtrack/roto_server.py: SAM 2, kept loaded on 127.0.0.1), and
 // starts that server the first time it is asked for, so `npm start` is all
 // the Roto panel needs. Like the library endpoint it answers only this
-// machine, and none of it exists in the build.
+// machine, and none of it exists in the build. So do the sample breakdowns'
+// routes (their audio kept and served, matches found).
 
 const fs = require('fs');
 const http = require('http');
@@ -334,7 +335,138 @@ function meshEditsRoute(req, res) {
     });
 }
 
+// ---- Sample breakdowns ---------------------------------------------------------------
+//
+// A breakdown's audio files kept in compositor-audio/ at the repo root
+// (gitignored, like compositor-projects/), so a project opens with them in
+// any browser on this machine; audio files served from where they are on
+// this machine; and match jobs: the audio sent as PCM (backend/samples/
+// match.py's job format), run in the background, their progress polled the
+// way the Roto panel's propagation is.
+
+const SAMPLES_PY = path.join(BACKEND, 'samples');
+const AUDIO_DIR = path.join(__dirname, '..', 'compositor-audio');
+const DISK_ROUTE = '/__compositor/disk';
+const AUDIO_ROUTE = '/__compositor/audio';
+const MATCH_ROUTE = '/__compositor/samplematch';
+const AUDIO_EXT = /\.(wav|mp3|flac|aiff?|ogg|m4a|aac|opus|webm)$/i;
+const AUDIO_MAX = 512 * 1024 * 1024;
+const MATCH_MAX = 1024 * 1024 * 1024;
+const TMP = path.join(require('os').tmpdir(), 'compositor-samples');
+
+const readBody = (req, max) => new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+        size += c.length;
+        if (size > max) { reject(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); return; }
+        chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+});
+
+function diskRoute(req, res) {
+    if (!isLocal(req)) { res.status(403).end(); return; }
+    const file = String(req.query.path || '');
+    if (!path.isAbsolute(file) || !AUDIO_EXT.test(file) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+        res.status(404).json({ error: 'no such audio file' });
+        return;
+    }
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(file);
+}
+
+/** POST ?name=: an audio file kept in compositor-audio/ (once, by its contents); its path back. */
+async function audioRoute(req, res) {
+    if (!isLocal(req)) { res.status(403).end(); return; }
+    res.set('Cache-Control', 'no-store');
+    if (req.method !== 'POST') { res.status(405).end(); return; }
+    try {
+        const body = await readBody(req, AUDIO_MAX);
+        if (!body.length) { res.status(400).json({ error: 'empty file' }); return; }
+        const name = String(req.query.name || 'audio.wav');
+        const ext = (AUDIO_EXT.exec(name)?.[0] || '.wav').toLowerCase();
+        const base = path.basename(name, path.extname(name)).replace(/[^a-zA-Z0-9 _.-]+/g, '-').slice(0, 60) || 'audio';
+        const hash = require('crypto').createHash('sha1').update(body).digest('hex').slice(0, 10);
+        const file = path.join(AUDIO_DIR, `${base}-${hash}${ext}`);
+        if (!fs.existsSync(file)) {
+            fs.mkdirSync(AUDIO_DIR, { recursive: true });
+            const tmp = `${file}.tmp`;
+            fs.writeFileSync(tmp, body);
+            fs.renameSync(tmp, file);
+        }
+        res.json({ path: file });
+    } catch (e) {
+        res.status(e.status || 500).json({ error: e.message });
+    }
+}
+
+const matchJobs = new Map(); // id -> { proc, status, progress, message, result, error, file }
+
+async function matchRoute(req, res) {
+    if (!isLocal(req)) { res.status(403).end(); return; }
+    res.set('Cache-Control', 'no-store');
+    const id = decodeURIComponent((req.path || '/').slice(1));
+    if (req.method === 'GET') {
+        const job = matchJobs.get(id);
+        if (!job) { res.status(404).json({ error: 'no such job' }); return; }
+        const { proc, file, ...rest } = job;
+        res.json(rest);
+        return;
+    }
+    if (req.method === 'DELETE') {
+        const job = matchJobs.get(id);
+        if (job?.proc) job.proc.kill();
+        matchJobs.delete(id);
+        res.json({ ok: true });
+        return;
+    }
+    if (req.method !== 'POST') { res.status(405).end(); return; }
+    let body;
+    try { body = await readBody(req, MATCH_MAX); } catch (e) { res.status(e.status || 500).json({ error: e.message }); return; }
+    if (!fs.existsSync(ROTO_PY)) { res.status(500).json({ error: `no Python at ${ROTO_PY}` }); return; }
+    fs.mkdirSync(TMP, { recursive: true });
+    const jobId = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const file = path.join(TMP, `${jobId}.bin`);
+    fs.writeFileSync(file, body);
+    const proc = spawn(ROTO_PY, [path.join(SAMPLES_PY, 'match.py'), file], { cwd: SAMPLES_PY, env: { ...process.env, PYTHONUNBUFFERED: '1' } });
+    const job = { status: 'running', progress: 0, message: 'Starting', result: null, error: null, proc, file };
+    matchJobs.set(jobId, job);
+    const out = [];
+    let errTail = '';
+    proc.stdout.on('data', (c) => out.push(c));
+    proc.stderr.on('data', (c) => {
+        const text = c.toString('utf8');
+        errTail = (errTail + text).slice(-4000);
+        text.split('\n').forEach((line) => {
+            const m = /^PROGRESS ([\d.]+) ?(.*)$/.exec(line.trim());
+            if (m) { job.progress = Number(m[1]); job.message = m[2]; }
+        });
+    });
+    proc.on('close', (code) => {
+        job.proc = null;
+        fs.unlink(file, () => {});
+        try {
+            job.result = JSON.parse(Buffer.concat(out).toString('utf8'));
+            job.status = job.result.error ? 'error' : 'done';
+            job.error = job.result.error || null;
+        } catch (e) {
+            job.status = 'error';
+            job.error = errTail.trim().split('\n').filter((l) => !l.startsWith('PROGRESS')).pop() || `the matcher exited ${code}`;
+        }
+        // Forgotten after a while, collected or not.
+        setTimeout(() => matchJobs.delete(jobId), 30 * 60 * 1000);
+    });
+    res.json({ id: jobId });
+}
+
+process.on('exit', () => { matchJobs.forEach((j) => j.proc?.kill()); });
+
 module.exports = function compositorDevServer(app) {
+    app.use(DISK_ROUTE, diskRoute);
+    app.use(AUDIO_ROUTE, audioRoute);
+    app.use(MATCH_ROUTE, matchRoute);
     app.use(LOOKS_ROUTE, looksRoute);
     app.use(MESH_EDITS_ROUTE, meshEditsRoute);
     app.use(ROTO_ROUTE, rotoProxy);

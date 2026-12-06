@@ -77,8 +77,48 @@ def frames_dir(take: str) -> Path:
     return WORK / take / "frames"
 
 
+_frames_lock = threading.Lock()
+
+
 def frame_paths(take: str) -> list[Path]:
-    return sorted(frames_dir(take).glob("*.jpg"))
+    """The take's frames, made again from its published video if they are gone (restore_frames)."""
+    paths = sorted(frames_dir(take).glob("*.jpg"))
+    if not paths:
+        with _frames_lock:
+            paths = sorted(frames_dir(take).glob("*.jpg"))
+            if not paths and restore_frames(take):
+                paths = sorted(frames_dir(take).glob("*.jpg"))
+    return paths
+
+
+def restore_frames(take: str) -> bool:
+    """
+    Split the take's published video (public/mv/<take>/<take>.mp4: the
+    footage the compositor shows, frame for frame with its track) into
+    work/<take>/frames, as the pipeline's frames stage would from the
+    original. For when work/ has been lost: the original isn't needed.
+    Written to a scratch folder and renamed in whole, so a half-made set is
+    never read. Returns whether it made them.
+    """
+    video = PUBLIC / take / f"{take}.mp4"
+    if not video.exists():
+        return False
+    out = frames_dir(take)
+    tmp = out.with_name("frames.partial")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    print(f"[roto] {take}: no frames; making them from {video}", flush=True)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-q:v", "2",
+                        "-start_number", "0", str(tmp / "%04d.jpg"), "-y"],
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0 or not any(tmp.glob("*.jpg")):
+        print(f"[roto] {take}: ffmpeg failed: {r.stderr.strip()[-400:]}", flush=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return False
+    shutil.rmtree(out, ignore_errors=True)
+    tmp.rename(out)
+    print(f"[roto] {take}: {len(list(out.glob('*.jpg')))} frames", flush=True)
+    return True
 
 
 def probe_frames(path: Path) -> int | None:
@@ -108,7 +148,7 @@ def take_fps(take: str) -> float:
 def new_session(take: str) -> dict:
     paths = frame_paths(take)
     if not paths:
-        raise FileNotFoundError(f"no frames in {frames_dir(take)}; run the pipeline's frames stage")
+        raise FileNotFoundError(f"no frames in {frames_dir(take)}, and no public/mv/{take}/{take}.mp4 to make them from; run the pipeline's frames stage")
     h, w = cv2.imread(str(paths[0]), cv2.IMREAD_REDUCED_GRAYSCALE_2).shape[:2]
     return {
         "version": 1,

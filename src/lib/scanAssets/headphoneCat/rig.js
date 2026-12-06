@@ -142,6 +142,20 @@ function sweep(path, closed, bin, center, hu, hv, seg) {
         if (nr.dot(path[i].clone().sub(center)) < 0) nr.negate();
         for (const [u, v] of prof) { const q = path[i].clone().addScaledVector(nr, u).addScaledVector(bin, v); P_.push(q.x, q.y, q.z); }
     }
+    // An open tube is capped at both ends (its own vertices, so the caps
+    // shade flat), else its ends show through to the inside.
+    const caps = [];
+    if (!closed) {
+        for (const [i, dir] of [[0, path[0].clone().sub(path[1])], [n - 1, path[n - 1].clone().sub(path[n - 2])]]) {
+            const c = P_.length / 3; const q = new V3();
+            for (let j = 0; j < seg; j++) q.add(new V3().fromArray(P_, (i * seg + j) * 3));
+            q.multiplyScalar(1 / seg); P_.push(q.x, q.y, q.z);
+            for (let j = 0; j < seg; j++) P_.push(P_[(i * seg + j) * 3], P_[(i * seg + j) * 3 + 1], P_[(i * seg + j) * 3 + 2]);
+            const r0 = new V3().fromArray(P_, (c + 1) * 3).sub(q); const r1 = new V3().fromArray(P_, (c + 2) * 3).sub(q);
+            const out = r0.cross(r1).dot(dir) > 0;
+            for (let j = 0; j < seg; j++) { const a = c + 1 + j; const b = c + 1 + ((j + 1) % seg); caps.push(...(out ? [c, a, b] : [c, b, a])); }
+        }
+    }
     const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(P_, 3));
     const build = (flip) => {
         const id = [];
@@ -151,7 +165,7 @@ function sweep(path, closed, bin, center, hu, hv, seg) {
                 if (flip) id.push(a, c, b, a, d, c); else id.push(a, b, c, a, c, d);
             }
         }
-        g.setIndex(id); g.computeVertexNormals();
+        g.setIndex(id.concat(caps)); g.computeVertexNormals();
     };
     build(false);
     const n0 = new V3().fromBufferAttribute(g.attributes.normal, 0); const p0 = new V3().fromBufferAttribute(g.attributes.position, 0);
@@ -607,7 +621,10 @@ export function buildCatRig(P, M) {
     const pad = 0.04 * Math.max(fb[2] - fb[0], fb[3] - fb[1]);
     const face = { features: faceFeatures, box: { x0: fb[0] - pad, y0: fb[1] - pad, w: fb[2] - fb[0] + 2 * pad, h: fb[3] - fb[1] + 2 * pad } };
 
-    return { model, mesh, geo, bones, bone, skeleton, headphones, glasses, height, hipsY, ears, face };
+    // The middle of his head, above its bone, and its half-height (for what floats off it).
+    const head = { up: CY - at.head[1], r: HB };
+
+    return { model, mesh, geo, bones, bone, skeleton, headphones, glasses, height, hipsY, ears, face, head };
 }
 
 /**

@@ -19,8 +19,11 @@
 // missing media is flagged and can be relocated.
 
 import { defaultParams, OBJECT_TYPES, PULSE_KEYS } from './schema';
-import { stockControllers, makeController, CONTROLLER_TYPES, defaultsFor } from './controllers';
+import {
+    stockControllers, makeController, CONTROLLER_TYPES, defaultsFor, trackControllers, paletteColor,
+} from './controllers';
 import { DEFAULT_TEMPO, projectTempo } from './tempo';
+import { normalizeBreakdown } from './breakdown';
 
 export const PROJECT_FORMAT = 'compositor-project';
 // v2: the sound-driven spline 'manifold' became 'soundSpline' (a Manifold is the Manifolds tool's object now).
@@ -83,6 +86,9 @@ export function outputForFirstVideo(project, width, height) {
 }
 
 export function createProject(name = 'Untitled') {
+    // Its audio track, and that track's own controllers (kick and bands) in a group of its own.
+    const a1 = { id: newId('trk'), kind: 'audio', name: 'A1', params: { visible: true, gain: 1, vizGain: 1 }, links: {} };
+    const g1 = { id: newId('cgp'), name: a1.name, track: a1.id };
     return {
         format: PROJECT_FORMAT,
         version: PROJECT_VERSION,
@@ -93,12 +99,13 @@ export function createProject(name = 'Untitled') {
         tracks: [
             { id: newId('trk'), kind: 'video', name: 'V2', params: { visible: true, opacity: 1 }, links: {} },
             { id: newId('trk'), kind: 'video', name: 'V1', params: { visible: true, opacity: 1 }, links: {} },
-            { id: newId('trk'), kind: 'audio', name: 'A1', params: { visible: true, gain: 1 }, links: {} },
+            a1,
         ],
         clips: [],
         scenes: [],
         objects: [],
-        controllers: stockControllers(() => newId('ctl')),
+        controllers: [...trackControllers(() => newId('ctl'), a1, undefined, g1.id), ...stockControllers(() => newId('ctl'))],
+        controllerGroups: [g1],
         variables: [],
     };
 }
@@ -345,9 +352,29 @@ export function parseProject(text) {
         links: o.links || {},
         gizmo: o.gizmo !== false,
     }));
+    // Every controller in the palette's colours (model/controllers.js paletteColor).
     const controllers = (data.controllers || []).filter((c) => c && CONTROLLER_TYPES[c.type]).map((c) => makeController(c.id, c.type, {
-        ...c, params: { ...defaultsFor(c.type), ...(c.params || {}) },
+        ...c, color: paletteColor(c.color), params: { ...defaultsFor(c.type), ...(c.params || {}) },
     }));
+    const tracks = (data.tracks || base.tracks).map((t) => ({ params: {}, links: {}, ...t }));
+    let controllerGroups = (data.controllerGroups || []).filter((g) => g && g.id).map((g) => ({ name: 'Group', ...g }));
+    // Kicks and bands from before they listened to one track (in no group,
+    // hearing every audio track): with one audio track, they are its own, in
+    // its group; with several, they go in a group of their own, still hearing them all.
+    const loose = controllers.filter((c) => (c.type === 'kick' || c.type === 'band') && !c.track && !controllerGroups.some((g) => g.id === c.group));
+    const audio = tracks.filter((t) => t.kind === 'audio');
+    if (loose.length && audio.length) {
+        const one = audio.length === 1 ? audio[0] : null;
+        let g = one ? controllerGroups.find((x) => x.track === one.id) : controllerGroups.find((x) => x.allAudio);
+        if (!g) {
+            g = one ? { id: newId('cgp'), name: one.name, track: one.id } : { id: newId('cgp'), name: 'All audio', allAudio: true };
+            controllerGroups = [...controllerGroups, g];
+        }
+        loose.forEach((c) => {
+            c.group = g.id;
+            if (one) c.track = one.id;
+        });
+    }
     // Stages made before they had settings of their own get them.
     (data.scenes || []).forEach((sc) => {
         if (!sc.take && !objects.some((o) => o.sceneId === sc.id && o.type === 'stage')) {
@@ -355,17 +382,27 @@ export function parseProject(text) {
             objects.splice(Math.max(0, i), 0, makeObject('stage', sc.id, { name: 'Stage' }));
         }
     });
+    // Sample breakdowns brought up to date; ones made from FL projects
+    // (no longer read) are dropped, with their clips.
+    const dropped = new Set();
+    const keptMedia = (data.media || []).flatMap((m) => {
+        if (!m?.breakdown) return [m];
+        const breakdown = normalizeBreakdown(m.breakdown);
+        if (!breakdown) { dropped.add(m.id); return []; }
+        return [{ ...m, breakdown }];
+    });
     return pruneScenes({
         ...base,
         ...data,
         output: { ...base.output, ...(data.output || {}) },
         tempo: projectTempo(data),
-        media: (data.media || []).map((m) => ({ ...m, duration: m.kind === 'stage' ? Infinity : finite(m.duration, 0) })),
-        tracks: (data.tracks || base.tracks).map((t) => ({ params: {}, links: {}, ...t })),
-        clips: (data.clips || []).map((c) => ({ rate: 1, loop: 'off', in: 0, ...c })),
+        media: keptMedia.map((m) => ({ ...m, duration: m.kind === 'stage' ? Infinity : finite(m.duration, 0) })),
+        tracks,
+        clips: (data.clips || []).filter((c) => !dropped.has(c.mediaId)).map((c) => ({ rate: 1, loop: 'off', in: 0, ...c })),
         scenes: data.scenes || [],
         objects,
         controllers,
+        controllerGroups,
         variables: (data.variables || []).filter((v) => v && v.symbol).map((v) => ({
             sub: '', set: 'real', min: -10, max: 10, step: 0.01, ...v, params: { value: 0, ...(v.params || {}) }, links: v.links || {},
         })),

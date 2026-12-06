@@ -15,20 +15,26 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
     Play, Pause, SkipBack, Eye, Orbit, Pencil, PanelRight, Undo2, Redo2, Save, FolderOpen,
     Download, Upload, FilePlus, Move3d, Rotate3d, Scale3d, Volume2, VolumeX, Repeat, Copy, Trash2,
-    Video, Ghost, Pyramid, Square,
+    Video, Ghost, Pyramid, Square, Smartphone, Magnet, RectangleVertical,
 } from 'lucide-react';
 import { Film } from './ui/icons';
 import Engine, { cameraPoseAt } from './engine/Engine';
 import Logo from '../Logo';
 import Transport from './engine/transport';
 import {
-    mixProject, analyse, importFile, probe, mediaUrl, decodeUrl,
+    mixProject, analyse, importFile, probe, mediaBuffer,
 } from './engine/media';
+import { breakdownSoundKey } from './engine/breakdownAudio';
+import useBreakdowns from './ui/useBreakdowns';
+import { PairDialog } from './ui/BreakdownPanel';
+import SocialOverlay, { SOCIAL_UIS } from './ui/SocialOverlay';
 import {
     createProject, ensureTakeScene, addStageScene, takeMedia, takeKind, makeObject, newId, pruneScenes, removeScenes as dropScenes, migrateSuns, migrateProjectOverlays,
     outputForFirstVideo,
 } from './model/project';
-import { makeController, isCut } from './model/controllers';
+import {
+    makeController, isCut, nthColor, trackControllers,
+} from './model/controllers';
 import { makeVariable, splineSymbol, isSplineObject } from './model/globals';
 import { VARIABLE_LETTERS, SPLINE_LETTERS } from './model/expr';
 import { CURVE_FORMULAS } from './model/curvePresets';
@@ -37,6 +43,10 @@ import {
     syncSplineLabels, editSplinePoints, removePoint, resetLabel, isPointOf,
 } from './model/splineLabels';
 import { copyClip as clipPayload, pasteClip as pasteClipInto, CLIP_COPY_FORMAT } from './model/stageCopy';
+import { copyControllers, pasteControllers as pasteControllersInto, CONTROLLER_COPY_FORMAT } from './model/controllerCopy';
+import {
+    addGroup, ungroup, renameGroup, moveController, nextGroupName, groupFoldKey, groupsOf,
+} from './model/controllerGroups';
 import {
     projectDuration, firstFit, clipEnd, is3D, clipSourceTime,
 } from './model/timeline';
@@ -58,6 +68,7 @@ import {
 } from '../../lib/scanAssets/takeLooks';
 import { loadMeshEdits, saveMeshEdits } from '../../lib/scanAssets/meshEdits';
 import { listUploads, storeUpload, PUBLIC_VIDEOS } from '../../lib/scanAssets/screenVideo';
+import { MODEL_EXT, MODEL_SIDE_EXT, MODEL_ACCEPT } from './engine/modelFormats';
 import { makeModelItem } from '../../lib/protagonist/poser';
 import { makeSackboyItem } from '../../lib/scanAssets/sackboy';
 import { makeCatItem } from '../../lib/scanAssets/headphoneCat/model';
@@ -65,6 +76,7 @@ import { Ctx, makeTicker } from './ui/context';
 import Sidebar from './ui/Sidebar';
 import Timeline from './ui/Timeline';
 import FrameTextOverlay from './ui/FrameTextOverlay';
+import TrackFrameOverlay from './ui/TrackFrameOverlay';
 import ExportDialog from './ui/ExportDialog';
 import styles from './compositor.module.css';
 
@@ -76,6 +88,8 @@ const METER_PRESETS = {
     levels: { frameW: 0.05, frameH: 0.3, color2: '#ff7a9a', dbMin: -60 },
     scope: { color2: '#ff7a9a' },
     loudness: { histMode: 'loudness' },
+    // The whole frame's width, rows stacked: as a sample breakdown is shown.
+    breakdown: { frameX: 0.5, frameY: 0.38, frameW: 0.92, frameH: 0.5, padding: 0.02 },
 };
 
 const MANIFEST_URL = `${process.env.PUBLIC_URL}/mv/manifest.json`;
@@ -153,9 +167,28 @@ export default function Compositor() {
     const [uploads, setUploads] = useState([]);
     const [recordingId, setRecordingId] = useState(null);
     const [gizmoMode, setGizmoMode] = useState('translate');
+    // The frame's boxes (2D text, a track's picture) snap to the frame's middle, sides and corners (kept in this browser).
+    const [snap, setSnap] = useState(() => {
+        try { return window.localStorage.getItem('compositor.snapCentre') === '1'; } catch (e) { return false; }
+    });
+    useEffect(() => {
+        try { window.localStorage.setItem('compositor.snapCentre', snap ? '1' : '0'); } catch (e) { /* storage unavailable */ }
+    }, [snap]);
     const [editView, setEditView] = useState(loadEditView);
     const [tlHeight, setTlHeight] = useState(280);
     const [dialog, setDialog] = useState(null); // 'open' | 'export'
+    // The sample breakdown match being edited: { mediaId, matchId }.
+    const [bdFocus, setBdFocus] = useState(null);
+    // A phone app's UI over the frame while editing (never rendered): kept in
+    // this browser, as a way of looking rather than part of the project.
+    const [social, setSocialState] = useState(() => {
+        try { return { kind: 'reels', on: false, safe: true, ...JSON.parse(window.localStorage.getItem('compositor.socialUi') || '{}') }; } catch (e) { return { kind: 'reels', on: false, safe: true }; }
+    });
+    const setSocial = useCallback((patch) => setSocialState((s) => {
+        const next = { ...s, ...patch };
+        try { window.localStorage.setItem('compositor.socialUi', JSON.stringify(next)); } catch (e) { /* not kept */ }
+        return next;
+    }), []);
     const [repoProjects, setRepoProjects] = useState(null);
     const [, setTick] = useState(0);
     const [audioBuffers, setAudioBuffers] = useState(() => new Map());
@@ -242,7 +275,7 @@ export default function Compositor() {
     const withUi = (p) => {
         const owners = new Set([...p.objects, ...p.controllers, ...(p.variables || [])].map((o) => o.id));
         const open = Array.from(openGroups.current).filter((k) => owners.has(k.slice(0, k.indexOf(':'))));
-        const folds = new Set([...p.scenes, ...p.objects].map((o) => o.id));
+        const folds = new Set([...p.scenes, ...p.objects].map((o) => o.id).concat(groupsOf(p).map((g) => groupFoldKey(g.id))));
         const outlineKept = Object.fromEntries(Array.from(outline.current).filter(([k]) => k.startsWith('section:') || folds.has(k)));
         return { ...p, ui: { ...(p.ui || {}), openGroups: open, outline: outlineKept } };
     };
@@ -501,24 +534,32 @@ export default function Compositor() {
 
     const audioKey = useMemo(() => JSON.stringify({
         c: project.clips.map((c) => [c.trackId, c.mediaId, c.start, c.in, c.dur, c.rate, c.loop, c.withAudio]),
-        t: project.tracks.map((t) => [t.id, t.kind, t.params?.visible, t.params?.gain]),
-        m: project.media.map((m) => [m.id, m.src && JSON.stringify(m.src)]),
+        t: project.tracks.map((t) => [t.id, t.kind, t.params?.visible, t.params?.gain, t.params?.vizGain]),
+        m: project.media.map((m) => [m.id, m.src && JSON.stringify(m.src), m.breakdown ? breakdownSoundKey(m.breakdown) : null]),
     }), [project.clips, project.tracks, project.media]);
 
     useEffect(() => {
         let alive = true;
         const timer = setTimeout(async () => {
             try {
-                const [program, music] = await Promise.all([
-                    mixProject(projRef.current),
-                    mixProject(projRef.current, { music: true }),
+                // What is heard; what the controllers and visualizers hear (every
+                // audio track, at its Visualizer gain); and each audio track's own,
+                // for the controllers that listen to one.
+                const P0 = projRef.current;
+                const audioTracks = P0.tracks.filter((t) => t.kind === 'audio');
+                const [program, music, ...own] = await Promise.all([
+                    mixProject(P0),
+                    mixProject(P0, { music: true }),
+                    ...audioTracks.map((t) => mixProject(P0, { music: true, trackId: t.id })),
                 ]);
                 if (!alive) return;
                 transportRef.current.setBuffer(program);
                 setStatus(music ? 'Analysing audio…' : '');
                 await new Promise((r) => setTimeout(r, 0));
                 if (!alive) return;
-                setAnalysis(music ? analyse(music) : null);
+                const tracks = new Map();
+                audioTracks.forEach((t, i) => { if (own[i]) tracks.set(t.id, own[i]); });
+                setAnalysis(music ? analyse(music, tracks) : null);
                 setStatus('');
             } catch (e) {
                 if (alive) setStatus(`Audio: ${e.message}`);
@@ -530,12 +571,20 @@ export default function Compositor() {
     // Waveforms for clips: audio, and the sound of videos and takes (the same
     // decode the program mix uses). Each is tried once; one with no sound
     // track shows none.
-    const waveTried = useRef(new Set());
+    // A sample breakdown's is what it plays now, so it is tried again when that changes.
+    const waveTried = useRef(new Map());
     useEffect(() => {
-        project.media.filter((m) => (m.kind === 'audio' || m.kind === 'video' || m.kind === 'take') && !audioBuffers.has(m.id) && !waveTried.current.has(m.id)).forEach(async (m) => {
-            waveTried.current.add(m.id);
-            const buf = await decodeUrl(await mediaUrl(m));
-            if (buf) setAudioBuffers((prev) => new Map(prev).set(m.id, buf));
+        project.media.filter((m) => m.kind === 'audio' || m.kind === 'video' || m.kind === 'take').forEach(async (m) => {
+            const key = m.breakdown ? breakdownSoundKey(m.breakdown) : 'file';
+            if (waveTried.current.get(m.id) === key) return;
+            waveTried.current.set(m.id, key);
+            const buf = await mediaBuffer(m);
+            if (waveTried.current.get(m.id) !== key) return;
+            setAudioBuffers((prev) => {
+                const next = new Map(prev);
+                if (buf) next.set(m.id, buf); else next.delete(m.id);
+                return next;
+            });
         });
     }, [project.media, audioBuffers]);
 
@@ -628,9 +677,8 @@ export default function Compositor() {
     }), done, coalesce), [apply]);
 
     const addController = useCallback((type) => {
-        const n = projRef.current.controllers.length;
-        const colors = ['#ecebe6', '#e8553d', '#e8c547', '#6fd3ff', '#9b7bff', '#5fd39a', '#ff7bd0', '#ffb347'];
-        const c = makeController(newId('ctl'), type, { color: colors[n % colors.length] });
+        // Its colour the palette's next (model/controllers.js CONTROLLER_COLORS).
+        const c = makeController(newId('ctl'), type, { color: nthColor(projRef.current.controllers.length) });
         const same = projRef.current.controllers.filter((x) => x.type === type).length;
         if (same) c.name = `${c.name} ${same + 1}`;
         apply((p) => ({ ...p, controllers: [...p.controllers, c] }), true);
@@ -655,6 +703,29 @@ export default function Compositor() {
         }), true);
         setSelection(null);
     }, [apply]);
+
+    // ---- Controller groups (model/controllerGroups.js) -------------------------------
+
+    /** A new group, holding controller `ctrlId` if given. */
+    const addControllerGroup = useCallback((ctrlId = null) => {
+        const g = { id: newId('cgp'), name: nextGroupName(projRef.current) };
+        apply((p) => addGroup(p, g, ctrlId), true);
+        return g;
+    }, [apply]);
+
+    const ungroupControllers = useCallback((id) => apply((p) => ungroup(p, id), true), [apply]);
+
+    const renameControllerGroup = useCallback((id, name) => apply((p) => renameGroup(p, id, name), true), [apply]);
+
+    /** Controller `id` into `group` (or none), `{ before }` or `{ after }` a controller (or after the group's last). */
+    const moveControllerTo = useCallback((id, group, at = {}) => apply((p) => moveController(p, id, group, at), true), [apply]);
+
+    // Open or folded: UI state, not history (as the outliner's folds are).
+    const controllerGroupOpen = useCallback((id) => outlineOpen(groupFoldKey(id), true), [outlineOpen]);
+    const setControllerGroupOpen = useCallback((id, on) => {
+        (Array.isArray(id) ? id : [id]).forEach((g) => setOutlineOpen(groupFoldKey(g), on));
+        setRev((r) => r + 1);
+    }, [setOutlineOpen]);
 
     // ---- Variables: the names equations, splines and text read ---------------------
 
@@ -729,7 +800,7 @@ export default function Compositor() {
     };
     const scanRadius = (sceneId) => engineRef.current?.rig(sceneId)?.sphere?.radius || 1;
 
-    const addObject = useCallback(function addObject(what0, sceneId, meterAs = null, flat = false) {
+    const addObject = useCallback(function addObject(what0, sceneId, meterAs = null, flat = false, given = null) {
         // 'frame:text' is a Text laid over the frame (2D) rather than in the scene.
         const inFrame = flat || what0.startsWith('frame:');
         const what = what0.startsWith('frame:') ? what0.slice(6) : what0;
@@ -751,7 +822,7 @@ export default function Compositor() {
         let params = {};
         let extra;
         if (sceneId) {
-            const grounded = ['protagonist', 'sackboy', 'cat', 'prop'].includes(type);
+            const grounded = ['protagonist', 'sackboy', 'cat', 'prop', 'model'].includes(type);
             const at = scanCentre(sceneId, grounded);
             const r = scanRadius(sceneId);
             if (type === 'cloud') params = { ...at, radius: r * 1.4, pointSize: Math.max(0.0015, r * 0.004), maxPoints: 40000, samples: 20000 };
@@ -785,6 +856,8 @@ export default function Compositor() {
             }
             // A model's nod keeps the project's tempo (its lib's own default is a number).
             if (['protagonist', 'sackboy', 'cat'].includes(type)) params.bpm = null;
+            // A model stands at the scan's middle, a little under half its size (a stage's: a unit high at the origin).
+            if (type === 'model' && engineRef.current?.rig(sceneId)?.sphere) params = { ...at, size: Math.round(r * 0.4 * 1000) / 1000 || 1 };
             if (type === 'prop') {
                 const first = libraryRef.current.assets.find((a) => a.category !== 'screen') || libraryRef.current.assets[0];
                 params = { ...at, assetId: first?.id || '' };
@@ -833,7 +906,9 @@ export default function Compositor() {
             if (meterAs === 'stereo' && out?.width && out?.height) params.frameW = Math.round(params.frameH * (out.height / out.width) * 1000) / 1000;
         }
         if (inFrame && isPatchType(type)) params = { ...params, space: 'frame' };
+        if (given) params = { ...params, ...given.params };
         const obj = makeObject(type, sceneId, { params, extra });
+        if (given?.name) obj.name = given.name;
         if (type === 'meter') obj.name = METER_KINDS.find(([v]) => v === obj.params.kind)?.[1] || obj.name;
         // A shape is named for what it starts as (Cube, Sphere 2…).
         const kind = type === 'shape' ? obj.params.shape : null;
@@ -842,7 +917,7 @@ export default function Compositor() {
             && (type !== 'meter' || o.params.kind === obj.params.kind)
             // Solve cameras are named apart (Solve camera, Solve camera 2…).
             && (type !== 'camera' || o.params.source !== 'solve')).length;
-        if (same) obj.name = `${obj.name} ${same + 1}`;
+        if (same && !given?.name) obj.name = `${obj.name} ${same + 1}`;
         apply((p) => ({ ...p, objects: [...p.objects, obj] }), true);
         setSelection({ kind: 'object', id: obj.id });
         return obj;
@@ -1023,6 +1098,34 @@ export default function Compositor() {
         return true;
     }, [apply]);
 
+    /**
+     * A controller on the clipboard: its settings, keys, cuts and inputs. The
+     * paste is a new controller nothing is linked to yet.
+     */
+    const copyController = useCallback((id) => {
+        const payload = copyControllers(projRef.current, [id]);
+        if (!payload) return null;
+        clipboard.current = payload;
+        setStatus(`Copied ${payload.controllers[0].name}`);
+        return payload;
+    }, []);
+
+    const pasteController = useCallback((payload) => {
+        const r = pasteControllersInto(projRef.current, payload);
+        if (!r) { setStatus('Nothing to paste'); return false; }
+        apply(() => r.project, true);
+        const last = r.controllers[r.controllers.length - 1];
+        if (last) setSelection({ kind: 'controller', id: last.id });
+        const extra = r.project.controllers.length - projRef.current.controllers.length - r.controllers.length;
+        setStatus(`Pasted ${r.controllers.map((c) => c.name).join(', ')}${extra > 0 ? ` (and ${extra} it reads)` : ''}, linked to nothing yet`);
+        return true;
+    }, [apply]);
+
+    const duplicateController = useCallback((id) => {
+        const payload = copyControllers(projRef.current, [id]);
+        if (payload) pasteController(payload);
+    }, [pasteController]);
+
     /** A copy of a clip just after it (for a stage, with a stage of its own). */
     const duplicateClip = useCallback((id) => {
         const c = projRef.current.clips.find((x) => x.id === id);
@@ -1032,6 +1135,7 @@ export default function Compositor() {
 
     const pasteObjects = useCallback((payload) => {
         if (payload?.format === CLIP_COPY_FORMAT) return pasteClip(payload);
+        if (payload?.format === CONTROLLER_COPY_FORMAT) return pasteController(payload);
         if (!payload || payload.format !== CLIP_FORMAT || !Array.isArray(payload.objects)) return false;
         const p0 = projRef.current;
         const sel = selectionRef.current;
@@ -1096,19 +1200,21 @@ export default function Compositor() {
         setStatus(`Pasted ${made.map((o) => o.name).join(', ')}${sc ? ` into ${sc.name}` : ''}`);
         return true;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [apply, pasteClip]);
+    }, [apply, pasteClip, pasteController]);
 
-    /** What is selected, on the clipboard: an object or a clip. */
+    /** What is selected, on the clipboard: an object, a clip or a controller. */
     const copySelection = useCallback((sel) => {
         if (sel?.kind === 'object') return copyObject(sel.id);
         if (sel?.kind === 'clip') return copyClip(sel.id);
+        if (sel?.kind === 'controller') return copyController(sel.id);
         return null;
-    }, [copyObject, copyClip]);
+    }, [copyObject, copyClip, copyController]);
 
     const removeSelection = useCallback((sel) => {
         if (sel?.kind === 'object') removeObject(sel.id);
         else if (sel?.kind === 'clip') removeClip(sel.id);
-    }, [removeObject, removeClip]);
+        else if (sel?.kind === 'controller') removeController(sel.id);
+    }, [removeObject, removeClip, removeController]);
 
     // The browser's own copy / paste events carry the system clipboard.
     useEffect(() => {
@@ -1127,7 +1233,7 @@ export default function Compositor() {
             if (inField(e.target)) return;
             let payload = null;
             try { payload = JSON.parse(e.clipboardData?.getData('text/plain') || 'null'); } catch (err) { payload = null; }
-            if (payload?.format !== CLIP_FORMAT && payload?.format !== CLIP_COPY_FORMAT) payload = clipboard.current;
+            if (![CLIP_FORMAT, CLIP_COPY_FORMAT, CONTROLLER_COPY_FORMAT].includes(payload?.format)) payload = clipboard.current;
             if (!payload) return;
             pasted.current = true;
             e.preventDefault();
@@ -1177,15 +1283,39 @@ export default function Compositor() {
         return { ...t, links };
     }, true), [updateTrack]);
 
-    const addTrack = useCallback((kind) => apply((p) => {
-        const n = p.tracks.filter((t) => t.kind === kind).length + 1;
+    const addTrack = useCallback((kind) => {
+        const n = projRef.current.tracks.filter((t) => t.kind === kind).length + 1;
         const t = {
             id: newId('trk'), kind, name: `${kind === 'video' ? 'V' : 'A'}${n}`,
-            params: kind === 'video' ? { visible: true, opacity: 1 } : { visible: true, gain: 1 }, links: {},
+            params: kind === 'video' ? { visible: true, opacity: 1 } : { visible: true, gain: 1, vizGain: 1 }, links: {},
         };
         // New video tracks go on top; audio at the bottom.
-        return { ...p, tracks: kind === 'video' ? [t, ...p.tracks] : [...p.tracks, t] };
-    }, true), [apply]);
+        apply((p) => ({ ...p, tracks: kind === 'video' ? [t, ...p.tracks] : [...p.tracks, t] }), true);
+        // A new audio track is shown, where its own controllers (kick, bands) can be made, or not.
+        if (kind === 'audio') setSelection({ kind: 'track', id: t.id });
+        return t;
+    }, [apply]);
+
+    /** Audio track `trackId`'s own controllers (TRACK_LISTENERS `keys`), listening to it alone, in its group (made if it has none). */
+    const addTrackControllers = useCallback((trackId, keys) => {
+        const tr = projRef.current.tracks.find((t) => t.id === trackId && t.kind === 'audio');
+        if (!tr || !keys?.length) return;
+        apply((p) => {
+            let g = (p.controllerGroups || []).find((x) => x.track === tr.id);
+            const groups = g ? p.controllerGroups : [...(p.controllerGroups || []), (g = { id: newId('cgp'), name: tr.name, track: tr.id })];
+            return { ...p, controllerGroups: groups, controllers: [...p.controllers, ...trackControllers(() => newId('ctl'), tr, keys, g.id)] };
+        }, true);
+    }, [apply]);
+
+    /** Rename track `id`: its controllers' group (named after it) with it. */
+    const renameTrack = useCallback((id, name) => apply((p) => {
+        const old = p.tracks.find((t) => t.id === id)?.name;
+        return {
+            ...p,
+            tracks: p.tracks.map((t) => (t.id === id ? { ...t, name } : t)),
+            controllerGroups: (p.controllerGroups || []).map((g) => (g.track === id && g.name === old ? { ...g, name } : g)),
+        };
+    }, false, `tname:${id}`), [apply]);
 
     const removeTrack = useCallback((id) => {
         apply((p) => ({ ...p, tracks: p.tracks.filter((t) => t.id !== id), clips: p.clips.filter((c) => c.trackId !== id) }), true);
@@ -1268,6 +1398,62 @@ export default function Compositor() {
         return created;
     }, [apply, takes]);
 
+    // ---- 3D models (engine/modelObject.js) ---------------------------------------------------
+
+    /**
+     * Keep model files (and what they refer to: a glTF's .bin, an OBJ's .mtl,
+     * their pictures) in this browser: each model's { name, src, files }.
+     */
+    const storeModels = useCallback(async (list) => {
+        const models = list.filter((f) => MODEL_EXT.test(f.name));
+        if (!models.length) { setStatus('No model among those files (GLB, glTF, FBX, OBJ, STL, PLY, USDZ, DAE, 3MF or 3DS).'); return []; }
+        setStatus(`Importing ${models.map((f) => f.name).join(', ')}…`);
+        const side = {};
+        for (const f of list.filter((x) => !MODEL_EXT.test(x.name))) {
+            // eslint-disable-next-line no-await-in-loop
+            side[f.name] = await storeUpload(f);
+        }
+        const out = [];
+        for (const f of models) {
+            // eslint-disable-next-line no-await-in-loop
+            out.push({ name: f.name.replace(/\.[^.]+$/, ''), src: await storeUpload(f), files: side });
+        }
+        setUploads(await listUploads());
+        setStatus('');
+        return out;
+    }, []);
+
+    /** Import model files into scene `sceneId`, or (null) each as a stage of its own, placed on the timeline. */
+    const importModels = useCallback(async (list, sceneId = null) => {
+        const models = await storeModels(Array.from(list));
+        models.forEach((m) => {
+            const params = { src: m.src, files: m.files };
+            if (sceneId) {
+                addObject('model', sceneId, null, false, { name: m.name, params });
+                return;
+            }
+            let made;
+            apply((p) => { made = addStageScene(p, m.name); return made.project; }, true);
+            addObject('model', made.scene.id, null, false, { name: m.name, params });
+            placeMedia(made.media.id);
+        });
+    }, [storeModels, addObject, apply, placeMedia]);
+
+    /** Swap model object `id`'s file (and what it refers to) for these. */
+    const replaceModel = useCallback(async (id, list) => {
+        const [m] = await storeModels(Array.from(list));
+        if (!m) return;
+        apply((p) => ({ ...p, objects: p.objects.map((o) => (o.id === id ? { ...o, params: { ...o.params, src: m.src, files: m.files } } : o)) }), true);
+    }, [storeModels, apply]);
+
+    // The model picker: where what is picked goes (a scene's id, null for stages of their own, or { replace: id }).
+    const modelRef = useRef(null);
+    const modelTarget = useRef(null);
+    const pickModel = useCallback((target = null) => {
+        modelTarget.current = target;
+        modelRef.current?.click();
+    }, []);
+
     const addMedia = useCallback(async (what) => {
         if (what === 'file') { fileRef.current.click(); return; }
         if (what === 'stage') {
@@ -1276,13 +1462,15 @@ export default function Compositor() {
             placeMedia(media.id);
             return;
         }
+        if (what === 'modelStage') { pickModel(null); return; }
         if (what === 'bundled') { setDialog('music'); return; }
+        if (what === 'pair') { setDialog(what); return; }
         if (what === 'bundledVideo') { setDialog('video'); return; }
         if (what.startsWith('take:')) {
             const m = await addTake(what.slice(5));
             if (m) placeMedia(m.id);
         }
-    }, [apply, addTake, placeMedia]);
+    }, [apply, addTake, placeMedia, pickModel]);
 
     const addBundledMusic = useCallback(async (id) => {
         const a = MUSIC_ASSETS.find((x) => x.id === id);
@@ -1309,7 +1497,15 @@ export default function Compositor() {
         setDialog(null);
     }, [apply, placeMedia]);
 
-    const importFiles = useCallback(async (files) => {
+    const breakdowns = useBreakdowns({
+        apply, project, projRef, placeMedia, addObject, setStatus, setSelection, engineRef,
+    });
+
+    const importFiles = useCallback(async (all) => {
+        // Models (and the files they refer to) each become a stage of their own.
+        const isModel = (f) => MODEL_EXT.test(f.name) || (MODEL_SIDE_EXT.test(f.name) && !/^(audio|video)\//.test(f.type) && all.some((x) => MODEL_EXT.test(x.name)));
+        const files = all.filter((f) => !isModel(f));
+        if (files.length < all.length) await importModels(all.filter(isModel), null);
         for (const file of files) {
             const kind = file.type.startsWith('audio') || /\.(mp3|wav|m4a|ogg|flac|aac)$/i.test(file.name) ? 'audio' : 'video';
             setStatus(`Importing ${file.name}…`);
@@ -1332,7 +1528,7 @@ export default function Compositor() {
         }
         setStatus('');
         listUploads().then(setUploads);
-    }, [apply, placeMedia]);
+    }, [apply, placeMedia, importModels]);
 
     /** A sound file kept in the project's media but not placed on the timeline (for a Sound spline to read); its media id. */
     const importAudio = useCallback(async (file) => {
@@ -1366,6 +1562,7 @@ export default function Compositor() {
         setUploads(await listUploads());
         return id;
     }, []);
+
 
     // ---- Take frames (for Roto) ------------------------------------------------------------
 
@@ -1578,20 +1775,21 @@ export default function Compositor() {
             // Copy / cut / paste. The clipboard events above do the work where
             // the browser fires them; these keep it working where it doesn't.
             const k = e.key.toLowerCase();
-            if (mod && (k === 'c' || k === 'x') && (sel?.kind === 'object' || sel?.kind === 'clip') && !(window.getSelection?.()?.toString() || '').length) {
+            if (mod && (k === 'c' || k === 'x') && ['object', 'clip', 'controller'].includes(sel?.kind) && !(window.getSelection?.()?.toString() || '').length) {
                 const payload = copySelection(sel);
                 if (payload) {
                     navigator.clipboard?.writeText(JSON.stringify(payload)).catch(() => {});
                     // Let the copy / cut event run; remove on cut only if it never comes.
                     if (k === 'x') {
                         const { id } = sel;
-                        const list = sel.kind === 'clip' ? 'clips' : 'objects';
+                        const list = { clip: 'clips', controller: 'controllers' }[sel.kind] || 'objects';
                         setTimeout(() => { if (projRef.current[list].some((o) => o.id === id)) removeSelection(sel); }, 60);
                     }
                 }
                 return;
             }
             if (mod && k === 'd' && sel?.kind === 'clip') { e.preventDefault(); duplicateClip(sel.id); return; }
+            if (mod && k === 'd' && sel?.kind === 'controller') { e.preventDefault(); duplicateController(sel.id); return; }
             if (mod && k === 'v') {
                 pasted.current = false;
                 setTimeout(() => { if (!pasted.current && clipboard.current) pasteObjects(clipboard.current); }, 60);
@@ -1653,7 +1851,7 @@ export default function Compositor() {
         // Capture phase, ahead of the engine's fly keys.
         window.addEventListener('keydown', onKey, true);
         return () => window.removeEventListener('keydown', onKey, true);
-    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, pasteObjects]);
+    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, duplicateController, pasteObjects]);
 
     // ---- Timeline splitter ----------------------------------------------------------------------
 
@@ -1665,7 +1863,31 @@ export default function Compositor() {
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up);
     };
-    useEffect(() => { engineRef.current?.fit(); }, [tlHeight, sideOpen]);
+    // ---- Sidebar width: dragged by its left edge, kept in this browser ----------------------------
+
+    const [sideW, setSideW] = useState(() => {
+        try { return Math.max(260, +window.localStorage.getItem('compositor.sideW') || 340); } catch (e) { return 340; }
+    });
+    const dragSide = (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const x0 = e.clientX;
+        const w0 = sideW;
+        let w = w0;
+        const move = (ev) => {
+            // As wide as leaves the viewport 200px; as narrow as 260px.
+            w = Math.round(Math.max(260, Math.min(window.innerWidth - 200, w0 - (ev.clientX - x0))));
+            setSideW(w);
+        };
+        const up = () => {
+            window.removeEventListener('pointermove', move);
+            window.removeEventListener('pointerup', up);
+            try { window.localStorage.setItem('compositor.sideW', String(w)); } catch (err) { /* not kept */ }
+        };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+    };
+    useEffect(() => { engineRef.current?.fit(); }, [tlHeight, sideOpen, sideW]);
 
     const missingMedia = engineRef.current?.missingMedia || new Set();
 
@@ -1685,6 +1907,8 @@ export default function Compositor() {
         saveLibraryNow,
         downloadLibrary: () => downloadLibrary(libraryRef.current),
         propModel: (id) => engineRef.current?.adapterOf(id)?.adapter?.model || null,
+        // An imported model's adapter: whether it has loaded, and what is in it.
+        modelOf: (id) => engineRef.current?.adapterOf(id)?.adapter || null,
         rig: (sceneId) => engineRef.current?.rig(sceneId) || null,
         stageEl: engineRef.current?.stage || null,
         pulsePreset: (sceneId, kind, which, type) => engineRef.current?.pulsePreset(sceneId, kind, which, type) || null,
@@ -1744,6 +1968,19 @@ export default function Compositor() {
         addController,
         updateController,
         removeController,
+        duplicateController,
+        ...breakdowns,
+        setDialog,
+        bdFocus,
+        setBdFocus,
+        social,
+        setSocial,
+        addControllerGroup,
+        ungroupControllers,
+        renameControllerGroup,
+        moveControllerTo,
+        controllerGroupOpen,
+        setControllerGroupOpen,
         selectController: (id) => setSelection({ kind: 'controller', id }),
         cutSwitch,
         addKey,
@@ -1756,6 +1993,8 @@ export default function Compositor() {
         setSplineLabels,
         copyClip,
         updateTrack,
+        renameTrack,
+        addTrackControllers,
         setTrackLink,
         addTrack,
         removeTrack,
@@ -1771,6 +2010,9 @@ export default function Compositor() {
         outlineOpen,
         setOutlineOpen,
         uploadScreenVideo,
+        pickModel,
+        importModels,
+        replaceModel,
         setOutput: (patch) => apply((p) => ({ ...p, output: { ...p.output, ...patch } }), true),
         setTempo: (bpm) => apply((p) => ({ ...p, tempo: bpm }), true),
         toggleRecord,
@@ -1783,7 +2025,7 @@ export default function Compositor() {
 
     return (
         <Ctx.Provider value={comp}>
-            <div className={styles.root} style={{ '--tl-h': `${tlHeight}px` }}>
+            <div className={styles.root} style={{ '--tl-h': `${tlHeight}px`, '--side-w': `${sideW}px` }}>
                 <header className={styles.bar}>
                     <Link
                         to="/"
@@ -1831,6 +2073,17 @@ export default function Compositor() {
                             </button>
                         ))}
                     </div>
+                    {mode !== 'preview' && (
+                        <button
+                            type="button"
+                            className={`${styles.btn} ${editView.outputShape ? styles.btnOn : ''}`}
+                            aria-pressed={!!editView.outputShape}
+                            title="Orbit and Edit show a take at its own resolution's shape; on, they show the output's shape instead (Preview always does)"
+                            onClick={() => setEditView((v) => ({ ...v, outputShape: !v.outputShape }))}
+                        >
+                            <RectangleVertical size={13} />
+                        </button>
+                    )}
                     {mode === 'edit' && (
                         <div className={styles.seg} role="group" aria-label="Edit view">
                             {EDIT_VIEW_BUTTONS.map(([key, Icon, tip]) => (
@@ -1854,6 +2107,15 @@ export default function Compositor() {
                             </button>
                         ))}
                     </div>
+                    <button
+                        type="button"
+                        className={`${styles.btn} ${snap ? styles.btnOn : ''}`}
+                        aria-pressed={snap}
+                        title="Snap: a 2D box or a track's picture, dragged near the frame's middle or sides, lands on them (its middle on the middle, its sides on the sides, two at once in a corner); a handle dragged near them lands its side or corner there"
+                        onClick={() => setSnap((v) => !v)}
+                    >
+                        <Magnet size={13} />
+                    </button>
                     <span className={styles.spacer} />
                     {(anyMissing || status) && (
                         <span className={`${styles.status} ${anyMissing ? styles.warn : ''}`} title={status}>
@@ -1864,6 +2126,14 @@ export default function Compositor() {
                         <Film size={14} />
                         <span className={styles.btnLabel}>Export</span>
                     </button>
+                    <button
+                        type="button"
+                        className={`${styles.btn} ${social.on ? styles.btnOn : ''}`}
+                        title={`${social.on ? 'Hide' : 'Show'} ${SOCIAL_UIS.find(([k]) => k === social.kind)?.[1] || 'the app'}'s UI over the frame (only while editing: never in an export). Which app: Output.`}
+                        onClick={() => setSocial({ on: !social.on })}
+                    >
+                        <Smartphone size={14} />
+                    </button>
                     <button type="button" className={`${styles.btn} ${sideOpen ? styles.btnOn : ''}`} title="Sidebar" onClick={() => setSideOpen(!sideOpen)}><PanelRight size={14} /></button>
                 </header>
 
@@ -1873,20 +2143,42 @@ export default function Compositor() {
                     {recordingId && <span className={styles.recBadge}>● REC PATH</span>}
                     {isPatchType(selectedObj?.type) && selectedObj.params.space === 'frame' && selectedObj.gizmo !== false && !roto.on
                         && engineRef.current?.activeSceneId === selectedObj.sceneId && (
-                        <FrameTextOverlay obj={selectedObj} mount={engineRef.current?.stage} engine={engineRef.current} />
+                        <FrameTextOverlay obj={selectedObj} mount={engineRef.current?.stage} engine={engineRef.current} snap={snap} />
                     )}
+                    {/* A video track selected: its picture's crop and frame, edited where it shows. */}
+                    {selection?.kind === 'track' && !roto.on && (() => {
+                        const tr = project.tracks.find((x) => x.id === selection.id && x.kind === 'video');
+                        return tr ? <TrackFrameOverlay track={tr} mount={engineRef.current?.stage} engine={engineRef.current} snap={snap} /> : null;
+                    })()}
+                    {social.on && hasBase && <SocialOverlay mount={engineRef.current?.stage} kind={social.kind} safe={social.safe} />}
                     {!hasBase && <span className={styles.viewHint}>Add a take or a 3D stage from Media to start.</span>}
                     {hasBase && meshEdit.on && <span className={styles.viewHint}>Mesh edit · 1 Connect · 2 Hole · 3 Move · 4 Erase · Enter fills (⇧ round a centre point) · Esc clears · Alt-drag orbits</span>}
                     {hasBase && mode !== 'preview' && !meshEdit.on && <span className={styles.viewHint}>Drag to orbit · WASD / Q E to fly · F to frame · click to select · G R Y gizmo</span>}
                 </div>
 
                 <Sidebar open={sideOpen} />
+                {sideOpen && <div className={styles.sideGrip} onPointerDown={dragSide} onDoubleClick={() => { setSideW(340); try { window.localStorage.setItem('compositor.sideW', '340'); } catch (err) { /* not kept */ } }} title="Drag to widen the sidebar (double-click: back to its width)" role="separator" aria-orientation="vertical" />}
 
                 <div className={styles.split} onPointerDown={dragSplit} role="separator" aria-orientation="horizontal" />
                 <Timeline />
             </div>
 
-            <input ref={fileRef} type="file" multiple accept="video/*,audio/*,.mp4,.mov,.webm,.mp3,.wav,.m4a" style={{ display: 'none' }} onChange={(e) => { importFiles(Array.from(e.target.files)); e.target.value = ''; }} />
+            <input ref={fileRef} type="file" multiple accept={`video/*,audio/*,.mp4,.mov,.webm,.mp3,.wav,.m4a,${MODEL_ACCEPT}`} style={{ display: 'none' }} onChange={(e) => { importFiles(Array.from(e.target.files)); e.target.value = ''; }} />
+            <input
+                ref={modelRef}
+                type="file"
+                multiple
+                accept={MODEL_ACCEPT}
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                    const list = Array.from(e.target.files);
+                    const to = modelTarget.current;
+                    e.target.value = '';
+                    if (!list.length) return;
+                    if (to && typeof to === 'object') replaceModel(to.replace, list);
+                    else importModels(list, to);
+                }}
+            />
             <input ref={projectFileRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={(e) => { const f = e.target.files[0]; e.target.value = ''; if (f) openFile(f); setDialog(null); }} />
             <input ref={relocateRef} type="file" style={{ display: 'none' }} />
 
@@ -1958,6 +2250,7 @@ export default function Compositor() {
                     </div>
                 </div>
             )}
+            {dialog === 'pair' && <PairDialog onClose={() => setDialog(null)} />}
             {dialog === 'video' && (
                 <div className={styles.modal} onClick={() => setDialog(null)}>
                     <div className={styles.dialog} onClick={(e) => e.stopPropagation()}>

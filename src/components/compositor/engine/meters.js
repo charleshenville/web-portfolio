@@ -19,6 +19,7 @@
 
 import { fft } from '../model/acoustics';
 import { paletteStops, paletteBytes, PALETTE_MENU } from './depthPalettes';
+import { drawBreakdown } from './breakdownDraw';
 
 export const METER_KINDS = [
     ['spectrum', 'Spectrum'],
@@ -28,6 +29,7 @@ export const METER_KINDS = [
     ['levels', 'Levels'],
     ['loudness', 'Loudness'],
     ['stereo', 'Stereo field'],
+    ['breakdown', 'Sample breakdown'],
 ];
 export const METER_PALETTES = [['duo', 'The two colours'], ...PALETTE_MENU.filter(([k]) => k !== 'custom')];
 
@@ -83,6 +85,42 @@ export const METER_DEFAULTS = {
     labelSize: 0.06,
     labelColor: '#ffffff',
     labelOpacity: 0.55,
+    // Sample breakdown (engine/breakdownDraw.js).
+    bdMedia: '',
+    bdClock: 'clip',
+    bdTime: 0,
+    bdOffset: 0,
+    bdRows: 'shown',
+    bdHide: [],
+    bdSolo: [],
+    bdRowGap: 0.6,
+    bdHeight: 0.9,
+    bdGain: 1,
+    bdShape: 'peak',
+    bdWave: 'mirror',
+    bdColumn: 2,
+    bdBarGap: 0.3,
+    bdSpan: 0,
+    bdRange: 'whole',
+    bdPad: 0.1,
+    bdFrom: 0,
+    bdTo: 0,
+    bdJoin: 0.05,
+    bdBase: '#4a4a4a',
+    bdBaseOpacity: 1,
+    bdColorBy: 'region',
+    bdColor: '#e2c23e',
+    bdLit: 'all',
+    bdDim: 0.35,
+    bdGlow: 0.25,
+    bdPlayhead: true,
+    bdHeadColor: '#ffffff',
+    bdHeadWidth: 5,
+    bdHeadHeight: 0.7,
+    bdLabels: false,
+    bdLabelSize: 0.035,
+    bdLabelColor: '#ffffff',
+    bdLabelOpacity: 0.7,
     // The box.
     bgColor: '#0b0b10',
     bgOpacity: 0,
@@ -117,7 +155,9 @@ function stateOf(buf) {
 
 /** What a visualizer's drawing depends on, so it is drawn again only when that changes. */
 export function meterKey(p, w, h, music, time) {
-    return JSON.stringify([w, h, KEYS.map((k) => p[k]), music ? stateOf(music).id : 0, Math.round((time || 0) * 1e4)]);
+    // A breakdown's own: what it is, where it is in it, and its sounds as decoded so far.
+    const bd = p.kind === 'breakdown' ? p.meter?.bd?.key || '' : '';
+    return JSON.stringify([w, h, KEYS.map((k) => p[k]), music ? stateOf(music).id : 0, Math.round((time || 0) * 1e4), bd]);
 }
 
 const hanns = new Map();
@@ -960,6 +1000,7 @@ const DRAW = {
     levels: drawLevels,
     loudness: drawLoudness,
     stereo: drawStereo,
+    breakdown: drawBreakdown,
 };
 
 /**

@@ -15,6 +15,10 @@ import {
 } from '../../../lib/audioScene';
 import { LAYER, cutByWindows, punchByWindows } from '../../../lib/scanAssets/windows';
 import { takeBase } from './media';
+import { smoothScan, isPlainSurface } from './scanSmooth';
+import {
+    gradeUniforms, hookGrade, setGradeUniforms, disposeGrade,
+} from '../../../lib/pictureGrade';
 import { catchOnce, CATCH_BIT } from './emission';
 import Wisps from './wisps';
 import ParticleFlow from './particleFlow';
@@ -244,6 +248,9 @@ export class TakeRig {
         // its scan-coloured points (lib/scanAssets/takeLooks).
         this.meshLook = makeLookUniforms();
         this.pointLook = makeLookUniforms();
+        // The Scan mesh's and Scan points' own grades (the video's, on what they draw).
+        this.meshGrade = gradeUniforms();
+        this.pointGrade = gradeUniforms();
         // The points (and their wisps) and the wireframe each swell and slide
         // against the scan in a frame of their own (their Placement).
         this.overlay = new THREE.Group();
@@ -268,6 +275,8 @@ export class TakeRig {
             // group (and a material) per part.
             const { geo, materials, base: scan } = mergeScan(gltf);
             this.base = scan;
+            // The scan as edited (what the mesh editor edits); what is drawn may be a smoother copy of it (smooth).
+            this.editGeo = geo;
             this.fingerprint = fingerprint(scan.pos, scan.index);
             this.editsApplied = null;
             this.geoVersion = 0;
@@ -276,6 +285,7 @@ export class TakeRig {
             materials.forEach((m) => hookLook(m, this.meshLook, 'map_fragment'));
             // Windows that cut the scan mesh clip it (and its companions) on screen.
             cutByWindows(materials);
+            materials.forEach((m) => hookGrade(m, this.meshGrade));
             this.mesh = new THREE.Mesh(geo, this.textured);
             this.mesh.frustumCulled = false;
             this.root.add(this.mesh);
@@ -308,6 +318,7 @@ export class TakeRig {
             this.flow = new ParticleFlow();
             this.flow.attach(cloudGeo, this.cloudReact.base, cloudGeo.getAttribute('position').count, false);
             this.flow.hook(cloudMat, false);
+            hookGrade(cloudMat, this.pointGrade);
             // Ribbons off the points, grown from where they rest (not as the spectrum pushes them).
             this.wisps = new Wisps();
             this.wisps.setSource(this.cloudReact.base, colorAttr ? colorAttr.array : null, cloudGeo.getAttribute('position').count);
@@ -334,9 +345,34 @@ export class TakeRig {
     applyEdits(doc) {
         if (!this.mesh || !this.base || doc === this.editsApplied || (!doc && !this.editsApplied)) return;
         const welded = doc && Object.keys(doc.moved).length ? this.welded() : null;
-        setScanGeometry(this.mesh.geometry, applyEdits(this.base, doc, welded));
+        setScanGeometry(this.editGeo, applyEdits(this.base, doc, welded));
         this.editsApplied = doc;
         this.geoVersion++;
+    }
+
+    /** The scan's geometry as edited (not the smoother copy drawn): what the mesh editor works on. */
+    get editGeometry() { return this.editGeo || this.mesh?.geometry; }
+
+    /**
+     * Draw the scan smoother, as the Scan mesh's Surface asks (`M`, its
+     * resolved params): a copy of the edited scan (engine/scanSmooth), made
+     * again when the settings or the edits change; or the edited scan itself
+     * when nothing is asked. The depth-only copy, shadow and glow catchers
+     * using the drawn version, and the reflections' copy, follow it.
+     */
+    smooth(M) {
+        if (!this.mesh || !this.editGeo) return;
+        const o = { normals: M?.meshNormals || 'scan', relax: Math.round(M?.meshRelax || 0), levels: Math.round(M?.meshDetail || 0) };
+        const plain = isPlainSurface(o);
+        const key = plain ? 'plain' : JSON.stringify([this.geoVersion, o.normals, o.relax, o.levels]);
+        if (key === this.smoothKey) return;
+        this.smoothKey = key;
+        const old = this.drawGeo;
+        this.drawGeo = plain ? null : smoothScan(this.editGeo, o);
+        const g = this.drawGeo || this.editGeo;
+        this.mesh.geometry = g;
+        if (this.envMesh) this.envMesh.geometry = g;
+        old?.dispose();
     }
 
     /**
@@ -499,9 +535,11 @@ export class TakeRig {
      * Push the resolved parameters of the take's objects onto the scan.
      * `p` holds { take, points, mesh, wire } (resolved params, or null where
      * the object is gone). `drawSize` is the drawing buffer (for line width
-     * and screen-space point size), `ss` the export's supersample factor.
+     * and screen-space point size), `ss` the export's supersample factor
+     * (times `zoom`, how big the base track draws its picture, which sizes
+     * in the scene take alone).
      */
-    apply(p, drawSize, ss = 1) {
+    apply(p, drawSize, ss = 1, zoom = 1) {
         const T = p.take || {};
         this.root.position.set(T.offsetX || 0, T.offsetY || 0, T.offsetZ || 0);
         this.root.rotation.set((T.rotX || 0) * D2R, (T.rotY || 0) * D2R, (T.rotZ || 0) * D2R);
@@ -528,10 +566,16 @@ export class TakeRig {
                         : kind === 'shaded' ? new THREE.MeshLambertMaterial() : new THREE.MeshBasicMaterial();
                     mat.userData.kind = kind;
                     cutByWindows(mat);
+                    hookGrade(mat, this.meshGrade);
                     this.mesh.material = mat;
                 }
                 mat = this.mesh.material;
                 const tr = M.opacity < 1;
+                // Faceted: each triangle flat (the material's flat shading).
+                const flat = M.meshNormals === 'faceted';
+                [].concat(this.mesh.material).forEach((m) => {
+                    if (!!m.flatShading !== flat && !m.isMeshBasicMaterial) { m.flatShading = flat; m.needsUpdate = true; }
+                });
                 // The scan's own texture is a material per part.
                 [].concat(this.mesh.material).forEach((m) => {
                     if (m.color && kind !== 'textured' && kind !== 'normal') m.color.set(M.color);
@@ -542,6 +586,8 @@ export class TakeRig {
             }
         }
         if (this.occluder) this.occluder.visible = !!T.occlude;
+        setGradeUniforms(this.meshGrade, M);
+        setGradeUniforms(this.pointGrade, p.points);
 
         const W = p.wire;
         if (W && W.visible) this.loadWire(W.level, W.color);
@@ -577,7 +623,8 @@ export class TakeRig {
                 if (m.vertexColors !== useScan) { m.vertexColors = useScan; m.needsUpdate = true; }
                 m.color.set(useScan ? '#ffffff' : P.color);
                 if (m.sizeAttenuation !== !!P.attenuate) { m.sizeAttenuation = !!P.attenuate; m.needsUpdate = true; }
-                m.size = P.attenuate ? (P.size / 1000) * 4 : P.size * 1.5 * ss;
+                // (Screen sizes take `ss`, the base picture's zoom in it; sizes in the scene the zoom alone.)
+                m.size = P.attenuate ? (P.size / 1000) * 4 * zoom : P.size * 1.5 * ss;
                 m.opacity = Math.max(0, Math.min(1, P.opacity));
                 const tr = m.opacity < 1;
                 if (m.transparent !== tr) { m.transparent = tr; m.needsUpdate = true; }
@@ -610,7 +657,7 @@ export class TakeRig {
         const n = Math.max(ply, Math.min(cap, Math.max(want, Math.ceil(have * 1.5))));
         if (n === have && n === old.getAttribute('position').count) return;
         if (!this.meshSurface || this.meshSurfaceVersion !== this.geoVersion) {
-            this.meshSurface = surfaceOf(this.mesh.geometry);
+            this.meshSurface = surfaceOf(this.editGeo);
             this.meshSurfaceVersion = this.geoVersion;
         }
         if (!this.meshTexels) {
@@ -731,9 +778,12 @@ export class TakeRig {
             if (o !== this.mesh && o !== this.occluder && o !== this.catcher && o !== this.envMesh) o.geometry?.dispose();
             if (o.material && o.material !== this.textured) [].concat(o.material).forEach((m) => m.dispose?.());
         });
-        this.mesh?.geometry.dispose();
+        this.editGeo?.dispose();
+        this.drawGeo?.dispose();
         (this.texturedList || []).forEach((m) => { m.map?.dispose?.(); m.dispose?.(); });
         this.overlay.removeFromParent();
         this.wireOverlay.removeFromParent();
+        disposeGrade(this.meshGrade);
+        disposeGrade(this.pointGrade);
     }
 }

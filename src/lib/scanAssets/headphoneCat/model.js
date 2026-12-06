@@ -74,7 +74,7 @@ function sym(p, joint, r) {
  * his leg length) and which clip plays under it.
  */
 export const CAT_POSES = {
-    stand: { name: 'Stand', make: () => ({ pose: zero(), op: { hipDrop: 0 } }) },
+    stand: { name: 'Stand', make: () => ({ pose: zero(), op: { hipDrop: 0, ground: false } }) },
     wave: {
         name: 'Wave',
         make: () => {
@@ -82,7 +82,7 @@ export const CAT_POSES = {
             p.armR = [0, 0, -115];
             p.handR = [0, 0, -15];
             p.head = [0, 0, 8];
-            return { pose: p, op: { hipDrop: 0 } };
+            return { pose: p, op: { hipDrop: 0, ground: false } };
         },
     },
     cheer: {
@@ -92,7 +92,7 @@ export const CAT_POSES = {
             sym(p, 'arm', [0, 0, 120]);
             p.head = [-10, 0, 0];
             sym(p, 'ear', [0, 0, -12]);
-            return { pose: p, op: { hipDrop: 0 } };
+            return { pose: p, op: { hipDrop: 0, ground: false } };
         },
     },
     shrug: {
@@ -103,7 +103,7 @@ export const CAT_POSES = {
             sym(p, 'hand', [0, 0, 30]);
             p.head = [0, 0, -12];
             sym(p, 'ear', [0, 0, 18]);
-            return { pose: p, op: { hipDrop: 0 } };
+            return { pose: p, op: { hipDrop: 0, ground: false } };
         },
     },
     sit: {
@@ -114,7 +114,38 @@ export const CAT_POSES = {
             sym(p, 'foot', [10, 0, 0]);
             sym(p, 'arm', [-20, 0, -10]);
             p.tail = [8, 0, 0];
-            return { pose: p, op: { hipDrop: 0.55, anim: 'none' } };
+            return { pose: p, op: { hipDrop: 0.55, anim: 'none', ground: false } };
+        },
+    },
+    // Asleep on his stomach, his head turned to his left and laid down on
+    // its right cheek, on his paws (his arms are short of his head, so his
+    // head comes to them). He lies across the view, head to the left, so from
+    // in front it is his face that shows, his body off to the right behind it.
+    // Rests on the floor, eyes shut, breathing, no nod.
+    sleep: {
+        name: 'Sleep',
+        make: () => {
+            const p = zero();
+            // Belly down, his head end a little raised off the floor.
+            p.hips = [90, -10, 90];
+            // Head turned a quarter to face the way he lies, cheek on his paws.
+            p.neck = [-12, 0, 0];
+            p.head = [-10, 90, 0];
+            // Paws crossed under his chin.
+            p.armL = [-130, -21.5, -54];
+            p.armR = [-130, 21.5, 54];
+            // Feet kicked up a little behind, tail along his back.
+            p.legL = [35, 0, 5];
+            p.legR = [20, 0, -5];
+            p.footL = [25, 0, 0];
+            p.footR = [25, 0, 0];
+            p.tail = [-15, 0, 0];
+            return {
+                pose: p,
+                op: {
+                    hipDrop: 0, ground: true, anim: 'none', eyes: 'neutral', breathe: 1, nodOn: false,
+                },
+            };
         },
     },
     // The next two are his top half only (`only`), so he sulks or types
@@ -230,6 +261,7 @@ export const CAT_DEFAULTS = {
     animSpeed: 1,
     animFade: 0.3,
     hipDrop: 0,
+    ground: false, // lowered until his lowest point rests on the floor
     breathe: 0,
 
     // Two poses and how far from the first to the second (link Mix to a
@@ -566,13 +598,16 @@ export class CatModel extends SackboyModel {
             }
             return { idx: Uint32Array.from(idx), d: Float32Array.from(d) };
         });
-        // The accessories, at rest in the model's frame, wholly on the head.
+        // The accessories, wholly on the head, in bind space: through the
+        // head bone as it is now and back out through its bind, so they land
+        // right whether or not he is posed when this is built.
         let base = P.count;
         rig.model.updateMatrixWorld(true);
-        const toModel = new THREE.Matrix4().copy(rig.model.matrixWorld).invert();
+        const toBind = new THREE.Matrix4().copy(sk.boneInverses[head]).invert()
+            .multiply(new THREE.Matrix4().copy(rig.bone.head.matrixWorld).invert());
         this.shownAccessories().forEach((m) => {
             const mg = m.geometry; const MP = mg.attributes.position;
-            const mm = new THREE.Matrix4().multiplyMatrices(toModel, m.matrixWorld);
+            const mm = new THREE.Matrix4().multiplyMatrices(toBind, m.matrixWorld);
             const c = m.material.color;
             for (let i = 0; i < MP.count; i++) {
                 v.fromBufferAttribute(MP, i).applyMatrix4(mm);
@@ -639,6 +674,32 @@ export class CatModel extends SackboyModel {
             }
             out[o] = ox; out[o + 1] = oy; out[o + 2] = oz;
         }
+    }
+
+    /**
+     * How high his lowest point is now, in the rig's own space (bones posed,
+     * their matrices current): every few vertices skinned, shape keys left
+     * out (they only move the face), the accessories shown with them.
+     */
+    lowestY() {
+        const S = this.skin;
+        const inv = new THREE.Matrix4().copy(this.scene.matrixWorld).invert();
+        for (let i = 0; i < S.bones.length; i++) S.mats[i].multiplyMatrices(inv, S.bones[i].matrixWorld).multiply(S.inverses[i]);
+        const { bone, weight, pos } = S;
+        let lo = Infinity;
+        for (let v = 0; v < S.count; v += 3) {
+            const o = v * 3;
+            const x = pos[o]; const y = pos[o + 1]; const z = pos[o + 2];
+            let oy = 0;
+            for (let k = 0; k < 4; k++) {
+                const w = weight[v * 4 + k];
+                if (w === 0) continue;
+                const m = S.mats[bone[v * 4 + k]].elements;
+                oy += w * (m[1] * x + m[5] * y + m[9] * z + m[13]);
+            }
+            if (oy < lo) lo = oy;
+        }
+        return Number.isFinite(lo) ? lo : 0;
     }
 
     buildDepth() {
@@ -955,6 +1016,11 @@ export class CatModel extends SackboyModel {
         }
         // Sitting: the hips sink by a share of his legs.
         if (op.hipDrop) rig.bone.hips.position.y -= op.hipDrop * rig.bone.hips.userData.restP.y;
+        // Resting on the floor: lowered (or raised) until his lowest point, headphones and all, is on it.
+        if (op.ground) {
+            this.scene.updateMatrixWorld(true);
+            rig.bone.hips.position.y -= this.lowestY();
+        }
 
         // The face.
         const want = this.faceTargets(op);

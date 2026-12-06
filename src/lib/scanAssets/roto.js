@@ -290,6 +290,24 @@ void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
  */
 export const MATTE_RAMP = [0.08, 0.86];
 
+/**
+ * Set a matte crop uniform `out` (a Matrix3: a point of the screen, u and v
+ * 0..1, to the footage's) from `crop`: a Matrix3 as it is; a Vector4 a
+ * scale about the middle (xy) then where the middle goes (zw); a Vector2
+ * the scale alone; nothing the whole frame.
+ */
+export function setCrop(out, crop) {
+    if (!crop) out.identity();
+    else if (crop.isMatrix3) out.copy(crop);
+    else {
+        const sx = crop.x;
+        const sy = crop.y;
+        const cx = crop.isVector4 ? crop.z : 0.5;
+        const cy = crop.isVector4 ? crop.w : 0.5;
+        out.set(sx, 0, cx - 0.5 * sx, 0, sy, cy - 0.5 * sy, 0, 0, 1);
+    }
+}
+
 export class HoldoutPass {
     constructor(renderer) {
         this.renderer = renderer;
@@ -300,18 +318,18 @@ export class HoldoutPass {
         this.cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
         this.maxMat = new THREE.ShaderMaterial({
             uniforms: {
-                tMatte: { value: null }, invert: { value: 0 }, crop: { value: new THREE.Vector2(1, 1) }, edge: { value: new THREE.Vector2(...MATTE_RAMP) },
+                tMatte: { value: null }, invert: { value: 0 }, crop: { value: new THREE.Matrix3() }, edge: { value: new THREE.Vector2(...MATTE_RAMP) },
             },
             vertexShader: QUAD_VERT,
             fragmentShader: /* glsl */`
                 uniform sampler2D tMatte;
                 uniform float invert;
-                uniform vec2 crop; // the footage's crop to the frame
+                uniform mat3 crop; // a point of the frame to the footage's (cropped, framed)
                 uniform vec2 edge; // where the matte ramps from off to on
                 varying vec2 vUv;
                 void main() {
                     // H.264 keeps a little noise in the flat areas; snap it.
-                    float m = smoothstep(edge.x, edge.y, texture2D(tMatte, (vUv - 0.5) * crop + 0.5).r);
+                    float m = smoothstep(edge.x, edge.y, texture2D(tMatte, (crop * vec3(vUv, 1.0)).xy).r);
                     gl_FragColor = vec4(vec3(mix(m, 1.0 - m, invert)), 1.0);
                 }`,
             depthTest: false,
@@ -368,8 +386,9 @@ export class HoldoutPass {
 
     /**
      * Combine `textures` into the holdout target. `crop` is how the footage
-     * is cropped to cover the frame ((1, 1) when it fills it exactly), so a
-     * matte lands on the object whatever shape the output is.
+     * is drawn on the frame (setCrop: a point of the frame to the footage's),
+     * so a matte lands on the object whatever shape the output is and
+     * however the footage is cropped and framed.
      */
     build(textures, size, crop = null, edge = null) {
         this.ensure(size);
@@ -379,7 +398,7 @@ export class HoldoutPass {
         r.setClearColor(0x000000, 1);
         r.clear(true, false, false);
         this.quad.material = this.maxMat;
-        if (crop) this.maxMat.uniforms.crop.value.copy(crop); else this.maxMat.uniforms.crop.value.set(1, 1);
+        setCrop(this.maxMat.uniforms.crop.value, crop);
         // `edge` [lo, hi]: a firmer matte (a narrower ramp) where nothing
         // matching sits underneath it to hide a half-on interior.
         this.maxMat.uniforms.edge.value.set(edge ? edge[0] : MATTE_RAMP[0], edge ? edge[1] : MATTE_RAMP[1]);

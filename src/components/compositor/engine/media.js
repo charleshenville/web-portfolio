@@ -8,6 +8,8 @@
 //   { type: 'upload', id, name, size }  a file kept in this browser
 //                                (IndexedDB, lib/scanAssets/screenVideo)
 //   { type: 'url', url }         anywhere else
+//   { type: 'disk', path }       a file on this machine (a sample
+//                                breakdown's), served by the dev server
 // An upload only exists in the browser it was added in; opened elsewhere the
 // project flags it missing and asks for the file again.
 
@@ -28,6 +30,7 @@ export async function mediaUrl(media) {
     if (s.type === 'public') return `${PUB}/${s.path.replace(/^\//, '')}`;
     if (s.type === 'url') return s.url;
     if (s.type === 'upload') return sourceUrl(s.id);
+    if (s.type === 'disk') return `/__compositor/disk?path=${encodeURIComponent(s.path)}`;
     return null;
 }
 
@@ -77,25 +80,38 @@ export function decodeUrl(url) {
 
 const MIX_RATE = 44100;
 
+// A sample breakdown's sound is built from its parts (engine/breakdownAudio.js);
+// registered from there, so this module needn't know how.
+let breakdownSound = null;
+export const setBreakdownSound = (fn) => { breakdownSound = fn; };
+
+/** A media item's sound: its file decoded, or a breakdown's built. */
+export async function mediaBuffer(m) {
+    if (m?.breakdown) return breakdownSound ? breakdownSound(m.breakdown) : null;
+    return decodeUrl(await mediaUrl(m));
+}
+
 /**
  * Mix the project's sound into one buffer starting at timeline 0. `music`
- * mixes only the audio tracks (what the controllers listen to); otherwise
- * the program's sound: audio tracks plus the sound of any video clip that
- * keeps its own.
+ * mixes only the audio tracks (what the controllers listen to), each at its
+ * Visualizer gain; otherwise the program's sound: audio tracks at their
+ * Gain, plus the sound of any video clip that keeps its own. `trackId`:
+ * that track's alone.
  */
-export async function mixProject(project, { music = false } = {}) {
+export async function mixProject(project, { music = false, trackId = null } = {}) {
     const tracks = new Map(project.tracks.map((t) => [t.id, t]));
     const media = new Map(project.media.map((m) => [m.id, m]));
     const wanted = project.clips.filter((c) => {
         const tr = tracks.get(c.trackId);
         if (!tr || tr.params?.visible === false) return false;
+        if (trackId && c.trackId !== trackId) return false;
         const m = media.get(c.mediaId);
         if (!m || m.kind === 'stage') return false;
         if (tr.kind === 'audio') return true;
         return !music && c.withAudio !== false;
     });
     if (!wanted.length) return null;
-    const bufs = await Promise.all(wanted.map(async (c) => decodeUrl(await mediaUrl(media.get(c.mediaId)))));
+    const bufs = await Promise.all(wanted.map((c) => mediaBuffer(media.get(c.mediaId))));
     let end = 0;
     wanted.forEach((c) => { end = Math.max(end, c.start + c.dur); });
     const length = Math.max(1, Math.ceil(end * MIX_RATE));
@@ -109,7 +125,10 @@ export async function mixProject(project, { music = false } = {}) {
         const span = Math.min(sourceSpan(c, m), buf.duration - (c.in || 0));
         if (!(span > 0)) return;
         const gain = off.createGain();
-        gain.gain.value = tr.kind === 'audio' ? (tr.params?.gain ?? 1) : 1;
+        // What is heard takes the track's Gain; what the controllers and
+        // visualizers hear (`music`), its Visualizer gain instead.
+        const level = music ? tr.params?.vizGain : tr.params?.gain;
+        gain.gain.value = tr.kind === 'audio' ? (Number.isFinite(level) ? level : 1) : 1;
         gain.connect(off.destination);
         const src = off.createBufferSource();
         src.buffer = buf;
@@ -139,13 +158,15 @@ export const SPECTRUM_FPS = 60;
  * once per soundtrack, so the preview and an export see the same spectrum
  * for the same moment.
  */
-export function analyse(music) {
-    if (!music) return { music: null, spectrum: null };
+export function analyse(music, tracks = null) {
+    // `tracks`: each audio track's own (as `music` is), for the controllers that listen to one.
+    if (!music) return { music: null, spectrum: null, tracks: tracks || new Map() };
     const frameCount = Math.max(1, Math.ceil(music.duration * SPECTRUM_FPS));
     const spectrum = computeSpectrogram(music, { fps: SPECTRUM_FPS, frameCount });
     return {
         music,
         spectrum,
+        tracks: tracks || new Map(),
         spectrumAt(t) {
             if (!(t >= 0)) return null;
             const i = Math.floor(t * SPECTRUM_FPS);

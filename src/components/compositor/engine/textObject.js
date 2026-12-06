@@ -7,6 +7,11 @@
 //
 // The text is plain (any font, the Computer Modern ones included) or LaTeX,
 // each line typeset by MathJax (engine/latex.js).
+//
+// In the scene it can be given depth (extruded): the drawing stacked in
+// slices along the patch's face, close enough together that they read as
+// a solid (more the deeper it looks on screen), the end slices in its own
+// colours and those between darker, as sides.
 
 import * as THREE from 'three';
 import { patchGeometry, quadAspect, bilinear } from '../../../lib/scanAssets/props';
@@ -15,6 +20,7 @@ import { texLayout, drawTex, loadTex, texFailed } from './latex';
 import { frameAt } from './pictures';
 import { surfaceIndex, wrapPatch } from './surfaceWrap';
 import { drawMeter, meterKey } from './meters';
+import { glassMaterial, setGlass } from './glass';
 
 const SURF_PARTS = 8;
 const posIds = new WeakMap(); // a scan's position array -> a number, for cache keys
@@ -22,6 +28,17 @@ let posNext = 1;
 const arrayId = (a) => { if (!posIds.has(a)) posIds.set(a, posNext++); return posIds.get(a); };
 
 const D2R = Math.PI / 180;
+// The most slices an extruded patch is drawn with, and how many screen
+// pixels of its depth each covers at most.
+const MAX_SLICES = 512;
+const SLICE_PX = 1.25;
+
+/**
+ * The shape the letters are laid out in: the patch's own, or `drawAspect`
+ * when given (2D text stretched or warped: laid out in its box as it was,
+ * then that drawing pulled onto the stretched or warped patch, letters and all).
+ */
+const drawAspect = (p) => (Number.isFinite(p.drawAspect) && p.drawAspect > 0 ? p.drawAspect : quadAspect(p.corners));
 
 /** The move, turn and scale a patch takes on top of its corners: its parameters and their resting values. */
 export const PATCH_MOVE = { xfMoveX: 0, xfMoveY: 0, xfMoveZ: 0, xfTurn: 0, xfTilt: 0, xfSpin: 0, xfScale: 1 };
@@ -269,6 +286,11 @@ export default class TextObject {
             };
             m.customProgramCacheKey = () => 'text-scan-occlude-noise-surf';
         });
+        // Drawn instead of the patch when it is extruded (the patch still
+        // answers clicks and places things): its slices.
+        this.hidden = new THREE.MeshBasicMaterial({ visible: false });
+        this.body = null;
+        this.ext = null;
         this.mesh = null;
         this.geoKey = null;
         this.drawKey = null;
@@ -300,7 +322,7 @@ export default class TextObject {
             p.set(((p.x + 1) / 2) * size.x, ((p.y + 1) / 2) * size.y, 0);
         }
         const len = (a, b) => pts[a].distanceTo(pts[b]);
-        const aspect = quadAspect(c);
+        const aspect = drawAspect(this.op);
         const need = Math.max(len(0, 3), len(1, 2), Math.max(len(0, 1), len(3, 2)) / Math.max(1e-6, aspect));
         if (!Number.isFinite(need) || need <= 0) return;
         const step = 2 ** (Math.ceil(Math.log2(Math.max(64, need)) * 4) / 4);
@@ -331,7 +353,7 @@ export default class TextObject {
             wrapKey = JSON.stringify([arrayId(geo.getAttribute('position').array), toSurf.elements.map((v) => Math.round(v * 1e4)),
                 p.wrapLift, p.wrapReach, Math.round(p.wrapDetail ?? 24)]);
         }
-        const geoKey = JSON.stringify([corners, wrapKey]);
+        const geoKey = JSON.stringify([corners, wrapKey, p.patchSegs || 4]);
         if (geoKey !== this.geoKey) {
             this.geoKey = geoKey;
             this.mesh?.removeFromParent();
@@ -354,12 +376,13 @@ export default class TextObject {
                     geometry = flat;
                 }
             } else {
-                geometry = patchGeometry(corners, { segs: 4 });
+                geometry = patchGeometry(corners, { segs: p.patchSegs || 4 });
             }
             this.mesh = new THREE.Mesh(geometry, p.lit ? this.lit : this.basic);
             this.mesh.customDepthMaterial = this.depth;
             this.mesh.frustumCulled = false;
             this.object.add(this.mesh);
+            if (this.body) this.body.geometry = geometry;
         }
         // How far onto the surface: slid between flat and wrapped, without finding it again.
         if (this.flatPos) {
@@ -393,8 +416,19 @@ export default class TextObject {
                 m.polygonOffsetUnits = offset ? -4 : 0;
             }
         });
-        this.mesh.material = p.lit ? this.lit : this.basic;
-        this.mesh.castShadow = !!p.castShadow;
+        // Glass (engine/glass.js), in the scene: its drawing's outline the
+        // glass's shape, drawn in a pass of its own over the rest (Engine.drawGlass).
+        const glass = !!p.glassOn && p.space !== 'frame';
+        if (glass) {
+            if (!this.glass) this.glass = glassMaterial(true);
+            setGlass(this.glass, p, { map: this.tex, aspect: drawAspect(p) });
+        }
+        const mat = glass ? this.glass : p.lit ? this.lit : this.basic;
+        this.extrude(p, onScan && !!p.wrapOn, mat);
+        this.mesh.material = this.ext ? this.hidden : mat;
+        this.mesh.userData.glass = glass && !this.ext;
+        if (this.body) this.body.userData.glass = glass && !!this.ext;
+        this.mesh.castShadow = !!p.castShadow && !glass;
         this.mesh.receiveShadow = !!p.lit;
         // Over the frame, it is drawn over everything else in its pass.
         const flat = p.space === 'frame';
@@ -417,14 +451,144 @@ export default class TextObject {
         n.textMottle.value = Math.max(0, p.mottle || 0);
         n.textWear.value = Math.max(0, p.wear || 0);
         n.textDetail.value = Math.max(0.1, p.noiseDetail ?? 24);
-        n.textAspect.value = quadAspect(corners);
+        n.textAspect.value = drawAspect(p);
         const blend = p.blend || 'normal';
         if (blend !== this.blend) {
             this.blend = blend;
             [this.lit, this.basic].forEach((m) => applyBlend(m, blend));
         }
         this.object.visible = p.visible !== false && (p.opacity ?? 1) > 0.002;
-        this.draw(p, quadAspect(corners));
+        this.draw(p, drawAspect(p));
+    }
+
+    /**
+     * Given depth (p.extrude, a fraction of the box's height) in the scene,
+     * not over the frame, turned to the camera or wrapped onto the scan:
+     * the slices made (or put away) and where they run set; how many there
+     * are, and in what order, follows the camera (layout).
+     */
+    extrude(p, wrapped, mat) {
+        const c = p.corners;
+        const depth = Math.max(0, +p.extrude || 0);
+        const on = depth > 0 && p.space !== 'frame' && !p.faceCamera && !wrapped && c?.length >= 4;
+        if (!on) {
+            this.ext = null;
+            if (this.body) this.body.visible = false;
+            this.mesh.position.set(0, 0, 0);
+            return;
+        }
+        const V = (i) => new THREE.Vector3().fromArray(c[i]);
+        const n = new THREE.Vector3().crossVectors(V(1).sub(V(0)), V(0).sub(V(3)));
+        if (n.lengthSq() < 1e-16) {
+            this.ext = null;
+            if (this.body) this.body.visible = false;
+            this.mesh.position.set(0, 0, 0);
+            return;
+        }
+        n.normalize();
+        const h = (V(0).distanceTo(V(3)) + V(1).distanceTo(V(2))) / 2;
+        const d = depth * h;
+        // Its face stays put and the depth goes behind it, or it is centred on it, or comes out of it.
+        const grow = p.extrudeGrow || 'back';
+        const front = grow === 'both' ? d / 2 : grow === 'front' ? d : 0;
+        this.ext = {
+            n,
+            front,
+            back: front - d,
+            corners: c.slice(0, 4).map((q) => new THREE.Vector3().fromArray(q)),
+            shade: Math.max(0, Math.min(1, p.extrudeShade ?? 0.55)),
+            fade: Math.max(0, Math.min(1, p.extrudeFade ?? 0)),
+        };
+        if (!this.body) {
+            const b = new THREE.InstancedMesh(this.mesh.geometry, mat, MAX_SLICES);
+            b.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+            b.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_SLICES * 3).fill(1), 3);
+            b.instanceColor.setUsage(THREE.DynamicDrawUsage);
+            b.customDepthMaterial = this.depth;
+            b.frustumCulled = false;
+            // Solid, not points, to the passes that sort them (Engine.drawPointSource and the point cover).
+            b.userData.solid = true;
+            // Clicks meet the patch (its face), not its slices.
+            b.raycast = () => {};
+            this.body = b;
+            this.object.add(b);
+        }
+        const b = this.body;
+        b.geometry = this.mesh.geometry;
+        b.material = mat;
+        b.visible = true;
+        b.castShadow = !!p.castShadow && !mat.userData.isGlass;
+        b.receiveShadow = !!p.lit && !mat.userData.isGlass;
+        b.renderOrder = 0;
+        b.userData.frame2D = false;
+        // Clicks land on its face where it now is.
+        this.mesh.position.copy(n).multiplyScalar(front);
+        this.layoutKey = null;
+        this.layout(this.lastCamera, this.lastSize);
+    }
+
+    /**
+     * The slices for the view from `camera` into a `size` drawing buffer:
+     * enough that none is more than SLICE_PX pixels from the next (so the
+     * sides read solid), drawn farthest first (so their soft edges blend
+     * over what is behind), the two ends in full colour and those between
+     * darkened by its shade (and faded towards the back, if asked).
+     */
+    layout(camera, size) {
+        const e = this.ext;
+        const b = this.body;
+        if (!e || !b) return;
+        if (camera) { this.lastCamera = camera; this.lastSize = size; }
+        let count = 24;
+        let nearFront = true;
+        if (camera && size) {
+            this.object.updateMatrixWorld(true);
+            camera.updateMatrixWorld();
+            const M = this.object.matrixWorld;
+            const toCam = camera.matrixWorldInverse;
+            const px = (v) => {
+                const w = v.clone().applyMatrix4(M);
+                if (w.clone().applyMatrix4(toCam).z >= 0) return null;
+                w.project(camera);
+                return new THREE.Vector2(((w.x + 1) / 2) * size.x, ((w.y + 1) / 2) * size.y);
+            };
+            let most = 0;
+            for (const q of e.corners) {
+                const a = px(q.clone().addScaledVector(e.n, e.front));
+                const z = px(q.clone().addScaledVector(e.n, e.back));
+                most = a && z ? Math.max(most, a.distanceTo(z)) : MAX_SLICES * SLICE_PX;
+            }
+            count = Math.ceil(most / SLICE_PX) + 1;
+            // Which end the camera is nearer: along its view (an orthographic camera) or from where it is.
+            const nw = e.n.clone().transformDirection(M);
+            const mid = e.corners.reduce((s, q) => s.add(q), new THREE.Vector3()).multiplyScalar(0.25).addScaledVector(e.n, e.front).applyMatrix4(M);
+            const look = camera.isOrthographicCamera
+                ? camera.getWorldDirection(new THREE.Vector3()).negate()
+                : camera.getWorldPosition(new THREE.Vector3()).sub(mid);
+            nearFront = look.dot(nw) >= 0;
+        }
+        count = Math.max(2, Math.min(MAX_SLICES, count));
+        const key = `${count}|${nearFront}|${e.front}|${e.back}|${e.shade}|${e.fade}|${e.n.toArray()}`;
+        if (key === this.layoutKey) return;
+        this.layoutKey = key;
+        const m = new THREE.Matrix4();
+        const col = new THREE.Color();
+        for (let i = 0; i < count; i++) {
+            // 0 is the far end, count - 1 the near one.
+            const t = i / (count - 1);
+            const along = nearFront ? e.back + (e.front - e.back) * t : e.front + (e.back - e.front) * t;
+            m.makeTranslation(e.n.x * along, e.n.y * along, e.n.z * along);
+            b.setMatrixAt(i, m);
+            // How far back this slice is (0 the face, 1 the far end), for the fade.
+            const back = (e.front - along) / Math.max(1e-9, e.front - e.back);
+            const end = i === 0 || i === count - 1;
+            const k = (end ? 1 : e.shade) * (1 - e.fade * back);
+            col.setRGB(k, k, k);
+            b.setColorAt(i, col);
+        }
+        b.count = count;
+        b.instanceMatrix.needsUpdate = true;
+        b.instanceColor.needsUpdate = true;
     }
 
     /**
@@ -643,7 +807,7 @@ export default class TextObject {
         const family = fontStack(p);
         drawMeter(g, w, h, p, m.music || null, m.time || 0, family);
         this.tex.needsUpdate = true;
-        if (p.labelsOn) {
+        if (p.labelsOn || (p.kind === 'breakdown' && p.bdLabels)) {
             const font = `${p.weight || 500} 16px ${family}`;
             if (!this.fontsWaited.has(font) && document.fonts?.load) {
                 this.fontsWaited.add(font);
@@ -844,7 +1008,10 @@ export default class TextObject {
     dispose() {
         this.mesh?.removeFromParent();
         this.mesh?.geometry.dispose();
-        [this.basic, this.lit, this.depth].forEach((m) => m.dispose());
+        this.body?.removeFromParent();
+        this.body?.dispose();
+        this.glass?.dispose();
+        [this.basic, this.lit, this.depth, this.hidden].forEach((m) => m.dispose());
         this.tex.dispose();
         this.object.removeFromParent();
     }

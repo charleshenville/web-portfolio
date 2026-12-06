@@ -259,7 +259,7 @@ export class MeshEditor {
 
     /** Bring what is drawn in step with the scan's geometry. */
     sync() {
-        const geo = this.rig.mesh.geometry;
+        const geo = this.rig.editGeometry;
         const doc = this.rig.editsApplied || EMPTY_EDITS;
         // The topology changes with the triangles, not with a vertex moved.
         const key = `${this.fp}|${doc.add.length}|${doc.remove.length}|${doc.verts.length}|${this.rig.editsApplied ? 1 : 0}`;
@@ -299,8 +299,8 @@ export class MeshEditor {
     }
 
     /** Triangles of the scan (by index now) as a geometry of their own. */
-    facesGeometry(faces, index = this.rig.mesh.geometry.index.array) {
-        const pos = this.rig.mesh.geometry.getAttribute('position').array;
+    facesGeometry(faces, index = this.rig.editGeometry.index.array) {
+        const pos = this.rig.editGeometry.getAttribute('position').array;
         const out = new Float32Array(faces.length * 9);
         faces.forEach((f, i) => {
             for (let k = 0; k < 3; k++) {
@@ -324,7 +324,7 @@ export class MeshEditor {
     }
 
     vpos(v, out = new THREE.Vector3()) {
-        const p = this.rig.mesh.geometry.getAttribute('position');
+        const p = this.rig.editGeometry.getAttribute('position');
         return out.set(p.getX(v), p.getY(v), p.getZ(v));
     }
 
@@ -387,7 +387,7 @@ export class MeshEditor {
             this.pickRT = new THREE.WebGLRenderTarget(size.x, size.y, { depthBuffer: true });
             this.pickKey = null;
         }
-        const geo = this.rig.mesh.geometry;
+        const geo = this.rig.editGeometry;
         // Mid-stroke it stays as the stroke began, so a brush doesn't eat
         // through to what was behind what it just cut.
         if (!this.stroke && (this.pickDirty || this.pickGeo !== geo || this.pickVersion !== this.rig.geoVersion)) {

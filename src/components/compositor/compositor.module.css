@@ -285,6 +285,24 @@
     min-height: 0;
 }
 
+/* Its left edge, dragged to widen it (over the viewport as far as leaves it 200px). */
+.sideGrip {
+    grid-row: 2 / 3;
+    grid-column: 2;
+    justify-self: start;
+    align-self: stretch;
+    width: 7px;
+    margin-left: -3px;
+    z-index: 6;
+    cursor: ew-resize;
+    touch-action: none;
+}
+
+.sideGrip:hover,
+.sideGrip:active {
+    background: linear-gradient(90deg, transparent 2px, var(--acc) 2px, var(--acc) 4px, transparent 4px);
+}
+
 .sideClosed {
     width: 0;
     border: none;
@@ -976,6 +994,91 @@ button.tempoTag:hover {
 
 .laneBodyKeys {
     cursor: crosshair;
+}
+
+/* Controller groups: a short header lane, its members' heads indented. */
+.laneGroup {
+    height: 24px;
+}
+
+.laneHeadGroup {
+    gap: 4px;
+    padding-left: 4px;
+    color: var(--fg);
+    font-weight: 600;
+    user-select: none;
+}
+
+.laneGroupBody {
+    background: rgba(236, 235, 230, 0.03);
+}
+
+.laneHeadIn {
+    padding-left: 18px;
+}
+
+.laneHeadIn::before {
+    content: '';
+    position: absolute;
+    left: 9px;
+    top: 0;
+    bottom: 0;
+    border-left: 1px solid var(--line);
+}
+
+.laneDropBefore,
+.laneDropAfter {
+    position: relative;
+}
+
+.laneDropBefore::after,
+.laneDropAfter::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: var(--acc);
+    z-index: 4;
+    pointer-events: none;
+}
+
+.laneDropBefore::after {
+    top: 0;
+}
+
+.laneDropAfter::after {
+    bottom: -1px;
+}
+
+.laneDropInto {
+    outline: 1px solid var(--acc);
+    outline-offset: -1px;
+}
+
+.groupMark {
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    width: 2px;
+    margin-left: -1px;
+    opacity: 0.8;
+    pointer-events: none;
+}
+
+.groupNameInput {
+    flex: 1;
+    min-width: 0;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    font: inherit;
+    color: var(--fg);
+    padding: 1px 3px;
+}
+
+.groupNameInput:focus {
+    outline: none;
+    border-color: var(--acc);
 }
 
 .clip {
@@ -1795,4 +1898,240 @@ input.rotoBtn {
     height: 22px;
     flex: none;
     border: 1px solid var(--line-strong);
+}
+
+/* Sample breakdowns in the timeline (ui/BreakdownLanes.js). */
+.bdRowView {
+    position: sticky;
+    top: 0;
+    overflow: hidden;
+    background: rgba(236, 235, 230, 0.02);
+}
+
+.bdBox {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    background: color-mix(in srgb, var(--c) 32%, transparent);
+    border: 1px solid var(--c);
+    box-sizing: border-box;
+    cursor: grab;
+    overflow: hidden;
+}
+
+.bdBoxOn {
+    background: color-mix(in srgb, var(--c) 50%, transparent);
+    outline: 1px solid #ffffff;
+    z-index: 2;
+}
+
+.bdBoxLabel {
+    position: absolute;
+    left: 6px;
+    top: 2px;
+    font-size: 9px;
+    color: #ffffff;
+    white-space: nowrap;
+    pointer-events: none;
+    text-shadow: 0 0 3px #000;
+}
+
+.bdEdge {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    cursor: ew-resize;
+    z-index: 1;
+}
+
+.bdEdgeA {
+    left: -1px;
+}
+
+.bdEdgeB {
+    right: -1px;
+}
+
+.bdEdge:hover {
+    background: rgba(255, 255, 255, 0.35);
+}
+
+.bdHead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 2px;
+    margin-left: -1px;
+    background: #ffffff;
+    pointer-events: none;
+    display: none;
+    z-index: 3;
+}
+
+.bdBlock {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    background: var(--c);
+    opacity: 0.75;
+    box-sizing: border-box;
+    cursor: pointer;
+}
+
+.bdBlockOn {
+    opacity: 1;
+    outline: 1px solid #ffffff;
+    z-index: 2;
+}
+
+.bdProgress {
+    position: absolute;
+    bottom: 0;
+    height: 3px;
+    background: var(--acc);
+    pointer-events: none;
+}
+
+.bdStatus {
+    position: sticky;
+    display: inline-block;
+    font-size: 10px;
+    line-height: 24px;
+    padding-left: 8px;
+    color: var(--dim);
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+/* A vertical video app's UI over the frame, while editing (ui/SocialOverlay.js). */
+.social {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    container-type: size;
+    color: #ffffff;
+    font-family: -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+    font-size: 3.4cqw;
+    text-shadow: 0 0 0.6cqw rgba(0, 0, 0, 0.55);
+    z-index: 4;
+    overflow: hidden;
+}
+
+.social svg {
+    filter: drop-shadow(0 0 0.5cqw rgba(0, 0, 0, 0.5));
+}
+
+.socialSafe {
+    position: absolute;
+    border: 1px dashed rgba(124, 196, 255, 0.85);
+    background: rgba(124, 196, 255, 0.04);
+}
+
+.socialSafe span {
+    position: absolute;
+    left: 1cqw;
+    top: 0.6cqw;
+    font-size: 2.4cqw;
+    color: rgba(124, 196, 255, 0.95);
+    text-shadow: none;
+}
+
+.socialTop {
+    position: absolute;
+    left: 5cqw;
+    right: 5cqw;
+    top: 3.2%;
+    display: flex;
+    align-items: center;
+}
+
+.socialAction {
+    position: absolute;
+    right: 3cqw;
+    width: 12cqw;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.6cqw;
+    font-size: 2.8cqw;
+    font-weight: 600;
+    transform: translateY(-50%);
+}
+
+.socialDisc {
+    position: absolute;
+    right: 5cqw;
+    width: 8cqw;
+    height: 8cqw;
+    background: linear-gradient(135deg, #555, #222);
+    border: 0.5cqw solid rgba(255, 255, 255, 0.85);
+    transform: translateY(-50%);
+}
+
+.socialCaption {
+    position: absolute;
+    left: 4cqw;
+    right: 20cqw;
+    display: flex;
+    flex-direction: column;
+    gap: 1.2cqw;
+    font-size: 3.3cqw;
+}
+
+.socialWho {
+    display: flex;
+    align-items: center;
+    gap: 2cqw;
+}
+
+.socialAvatar {
+    display: inline-block;
+    width: 7cqw;
+    height: 7cqw;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #9b7bff, #ff7bd0);
+}
+
+.socialFollow {
+    border: 0.3cqw solid rgba(255, 255, 255, 0.8);
+    border-radius: 1.6cqw;
+    padding: 0.4cqw 2cqw;
+    font-weight: 600;
+    font-size: 3cqw;
+    text-shadow: none;
+}
+
+.socialAudio {
+    display: flex;
+    align-items: center;
+    gap: 1.4cqw;
+    font-size: 3cqw;
+    opacity: 0.92;
+}
+
+.socialNav {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 6.5%;
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    background: rgba(0, 0, 0, 0.92);
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.socialPlus {
+    display: inline-flex;
+    padding: 0.4cqw 2.4cqw;
+    border-radius: 2cqw;
+    background: #ffffff;
+    color: #000000;
+}
+
+.socialPlus svg {
+    filter: none;
 }

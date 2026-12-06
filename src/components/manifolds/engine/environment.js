@@ -64,7 +64,7 @@ void main() {
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }`;
 
-function skyScene(p, mode) {
+export function skyScene(p, mode) {
     const scene = new THREE.Scene();
     const mat = new THREE.ShaderMaterial({
         side: THREE.BackSide,
@@ -83,7 +83,7 @@ function skyScene(p, mode) {
     return scene;
 }
 
-function studioScene(p) {
+export function studioScene(p) {
     // A grey cyclorama: lighter overhead, darker underfoot, with a horizon
     // line, hard strip lights round it and a big soft box above. Chrome
     // reads by the contrast between these, so none of them is black.

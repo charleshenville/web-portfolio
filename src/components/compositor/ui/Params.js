@@ -8,7 +8,9 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { MAPS, applyMap, newLink } from '../model/maps';
-import { CONTROLLER_TYPES, isSwitch } from '../model/controllers';
+import {
+    CONTROLLER_TYPES, isSwitch, statesOf, withStates,
+} from '../model/controllers';
 import { linkValue } from '../model/resolve';
 import { projectTempo } from '../model/tempo';
 import { useComp, useTick } from './context';
@@ -197,16 +199,28 @@ export function LinkMenu({ at, def, value, link, onLink, onReset, onClose }) {
                             <div className={styles.menuTitle}>{words && ctrl.type === 'text' ? 'Show its words, or be On when it is' : 'On when the switch is'}</div>
                             <div className={styles.menuGrid}>
                                 {words && ctrl.type === 'text' && (
-                                    <button type="button" className={`${styles.menuItem} ${!Number.isInteger(link.state) ? styles.menuItemOn : ''}`} onClick={() => onLink({ ...link, state: null })}>
+                                    <button type="button" className={`${styles.menuItem} ${!Number.isInteger(link.state) ? styles.menuItemOn : ''}`} onClick={() => onLink({ ...withStates(link, []), state: null })}>
                                         Its words
                                     </button>
                                 )}
-                                {ctrl.states.map((s, i) => (
-                                    <button key={s + i} type="button" className={`${styles.menuItem} ${link.state === i ? styles.menuItemOn : ''}`} onClick={() => onLink({ ...link, state: i })}>
-                                        {s}
-                                    </button>
-                                ))}
+                                {ctrl.states.map((s, i) => {
+                                    const on = Number.isInteger(link.state) ? statesOf(link) : [];
+                                    const has = on.includes(i);
+                                    return (
+                                        <button
+                                            key={s + i}
+                                            type="button"
+                                            title={has ? `Not on in ${s} (click again to remove it)` : `Also on in ${s}`}
+                                            className={`${styles.menuItem} ${has ? styles.menuItemOn : ''}`}
+                                            // Click a state to add it or take it away: on in any of those picked (at least one).
+                                            onClick={() => onLink(withStates(link, has ? (on.length > 1 ? on.filter((x) => x !== i) : on) : [...on, i]))}
+                                        >
+                                            {s}
+                                        </button>
+                                    );
+                                })}
                             </div>
+                            <div className={styles.menuTitle} style={{ paddingTop: 0 }}>Click states to add or remove them: on in any of those picked.</div>
                             <button type="button" className={`${styles.menuItem} ${link.map === 'inverted' ? styles.menuItemOn : ''}`} onClick={() => onLink({ ...link, map: link.map === 'inverted' ? 'normal' : 'inverted' })}>
                                 Invert (on when it is not)
                             </button>
@@ -440,3 +454,33 @@ export function ParamRow({ def, value, link, onChange, onLink, onCommit }) {
 }
 
 export { NumberBox };
+
+/**
+ * Which of a Switch's states (`names`) something is on in, several at once:
+ * `value` the link or input (statesOf), `dflt` its state when it names none,
+ * `onChange(list)` with the states picked (never none).
+ */
+export function StatePicker({
+    names, value, dflt = null, onChange,
+}) {
+    const on = statesOf(value, dflt);
+    return (
+        <span className={styles.chips} style={{ margin: 0 }}>
+            {names.map((s, i) => {
+                const has = on.includes(i);
+                return (
+                    <button
+                        key={s + i}
+                        type="button"
+                        className={styles.chip}
+                        style={has ? { background: 'var(--accent)', color: 'var(--on-accent)', borderColor: 'var(--accent)' } : undefined}
+                        title={has ? `On in ${s} (click to take it away)` : `Also on in ${s}`}
+                        onClick={() => onChange(has ? (on.length > 1 ? on.filter((x) => x !== i) : on) : [...on, i])}
+                    >
+                        {s}
+                    </button>
+                );
+            })}
+        </span>
+    );
+}

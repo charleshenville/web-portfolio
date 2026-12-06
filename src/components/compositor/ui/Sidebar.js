@@ -9,7 +9,7 @@ import {
     ChevronDown, ChevronRight, Spline, PersonStanding, Square, Monitor, AlertTriangle, Clapperboard,
     Circle, Layers, ArrowUp, ArrowDown, Shapes, Frame, Type, LayoutGrid, ArrowDownWideNarrow, ScanSearch,
     SquareFunction, Waypoints, Variable, CircleDot, Orbit, Cuboid, Ghost, Cat,
-    SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain, Tornado, PenLine, GripVertical,
+    SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain, Tornado, PenLine, GripVertical, Folder, FolderOpen,
     Image as ImageIcon,
     AudioLines,
 } from 'lucide-react';
@@ -18,6 +18,7 @@ import {
     OBJECT_TYPES, ADDABLE, SHAPE_KINDS, SHAPE_MENU, paramDefs,
 } from '../model/schema';
 import { CONTROLLER_TYPES } from '../model/controllers';
+import { controllerRows } from '../model/controllerGroups';
 import { METER_KINDS } from '../engine/meters';
 import { useComp, useTick } from './context';
 import {
@@ -56,6 +57,7 @@ const ICONS = {
     sackboy: PersonStanding,
     cat: Cat,
     prop: Shapes,
+    model: Box,
     shape: Cuboid,
     window: Square,
     text: Type,
@@ -410,11 +412,13 @@ function Outliner() {
             title: inProject.has(t.id) ? 'Already in the project: places another clip of it' : undefined,
         }));
         return [
-            { id: 'file', label: 'Import video or audio…' },
+            { id: 'file', label: 'Import video, audio or 3D model…' },
             { id: 'stage', label: 'Empty 3D stage' },
+            { id: 'modelStage', label: '3D model as its own stage (GLB, FBX, OBJ…)…' },
             { id: 'takes', label: 'Take', children: takesOf('scan'), empty: 'none' },
             { id: 'depthTakes', label: 'Depth take', children: takesOf('depth'), empty: 'none' },
             { id: 'bundled', label: 'Bundled music…' },
+            { id: 'pair', label: 'Sample breakdown (a resample and its original)…' },
             { id: 'bundledVideo', label: 'Bundled video…' },
         ];
     }, [comp.takes, project.media]);
@@ -425,6 +429,7 @@ function Outliner() {
             if (t === 'shape') return SHAPE_MENU.map((k) => ({ id: `shape:${k}`, label: `Shape: ${SHAPE_KINDS.find(([v]) => v === k)[1]}` }));
             // Visualizers by kind, a submenu.
             if (t === 'meter') return [{ id: 'meters', label: 'Visualizer', children: METER_KINDS.map(([k, label]) => ({ id: `meter:${k}`, label })) }];
+            if (t === 'model') return [{ id: t, label: '3D model (GLB, FBX, OBJ…)…' }];
             return [{ id: t, label: OBJECT_TYPES[t].label }];
         }),
         { id: 'camera', label: 'Camera' },
@@ -514,7 +519,7 @@ function Outliner() {
                                     <Trash2 size={12} />
                                 </button>
                             )}
-                            <AddButton label={`Add to ${sc.name}`} items={sc.take ? addItems : addItems.filter((it) => !it.take)} onPick={(type) => comp.addObject(type, sc.id)} />
+                            <AddButton label={`Add to ${sc.name}`} items={sc.take ? addItems : addItems.filter((it) => !it.take)} onPick={(type) => (type === 'model' ? comp.pickModel(sc.id) : comp.addObject(type, sc.id))} />
                         </div>
                         {!isClosed && (() => {
                             // Children (a spline's labels) under their parent.
@@ -563,16 +568,30 @@ function Outliner() {
                     />
                 )}
             >
-                {project.controllers.map((c) => {
-                    const on = comp.selection?.kind === 'controller' && comp.selection.id === c.id;
-                    return (
-                        <div key={c.id} className={`${styles.olRow} ${on ? styles.olRowOn : ''}`} style={{ '--depth': 1 }} onClick={() => comp.select({ kind: 'controller', id: c.id })}>
-                            <span className={styles.swatch} style={{ background: c.color }} />
-                            <span className={styles.olName}>{c.name}</span>
-                            <span className={styles.olTag}>{CONTROLLER_TYPES[c.type]?.label}</span>
-                            <span className={styles.olIcon}><Activity size={11} /></span>
-                        </div>
-                    );
+                {controllerRows(project).flatMap((row) => {
+                    const ctrlRow = (c, depth) => {
+                        const on = comp.selection?.kind === 'controller' && comp.selection.id === c.id;
+                        return (
+                            <div key={c.id} className={`${styles.olRow} ${on ? styles.olRowOn : ''}`} style={{ '--depth': depth }} onClick={() => comp.select({ kind: 'controller', id: c.id })}>
+                                <span className={styles.swatch} style={{ background: c.color }} />
+                                <span className={styles.olName}>{c.name}</span>
+                                <span className={styles.olTag}>{CONTROLLER_TYPES[c.type]?.label}</span>
+                                <span className={styles.olIcon}><Activity size={11} /></span>
+                            </div>
+                        );
+                    };
+                    if (!row.group) return [ctrlRow(row.ctrl, 1)];
+                    const { group, members } = row;
+                    const open = comp.controllerGroupOpen(group.id);
+                    return [
+                        <div key={group.id} className={styles.olRow} style={{ '--depth': 1 }} onClick={() => comp.setControllerGroupOpen(group.id, !open)}>
+                            <span className={styles.olIcon}>{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
+                            <span className={styles.olName}>{group.name}</span>
+                            <span className={styles.olTag}>{members.length}</span>
+                            <span className={styles.olIcon}>{open ? <FolderOpen size={11} /> : <Folder size={11} />}</span>
+                        </div>,
+                        ...(open ? members.map((c) => ctrlRow(c, 2)) : []),
+                    ];
                 })}
             </Section>
         </div>

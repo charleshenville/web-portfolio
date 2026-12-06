@@ -21,9 +21,16 @@ export const MAPS = [
 
 export const MAP = Object.fromEntries(MAPS.map((m) => [m.id, m]));
 
+// A signal past 0..1 (an Expression left unclipped) carries on past the
+// map's ends in the straight line through them (Normal and Inverted as
+// they are; a Gate holds).
 export const applyMap = (id, x) => {
-    const v = Math.max(0, Math.min(1, Number.isFinite(x) ? x : 0));
-    return (MAP[id] || MAP.normal).fn(v);
+    const m = MAP[id] || MAP.normal;
+    const v = Number.isFinite(x) ? x : 0;
+    if (v >= 0 && v <= 1) return m.fn(v);
+    if (id === 'gate') return m.fn(Math.max(0, Math.min(1, v)));
+    const f0 = m.fn(0);
+    return f0 + (m.fn(1) - f0) * v;
 };
 
 // ---- Colours ----------------------------------------------------------------

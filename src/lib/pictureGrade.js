@@ -269,6 +269,34 @@ diffuseColor *= gradeTexel;
     return m;
 }
 
+/**
+ * Grade what any material draws (a mesh, lit or not, or points) with
+ * gradeUniforms `u`: its final colour, after its lighting, as the video's
+ * picture is graded. Keeps the hooks it already has (and they keep it).
+ */
+export function hookGrade(material, u) {
+    if (!material || material.userData.gradeHooked) return;
+    material.userData.gradeHooked = true;
+    const prev = material.onBeforeCompile;
+    const prevKey = material.customProgramCacheKey;
+    material.onBeforeCompile = (shader, renderer) => {
+        prev?.call(material, shader, renderer);
+        Object.assign(shader.uniforms, u);
+        let fs = shader.fragmentShader.replace('#include <common>', `#include <common>\n${GRADE_PICTURE_DECL}`);
+        const LINE = 'gl_FragColor.rgb = gradePicture(gl_FragColor.rgb);';
+        if (fs.includes('#include <output_fragment>')) {
+            fs = fs.replace('#include <output_fragment>', `#include <output_fragment>\n${LINE}`);
+        } else {
+            // (The normal material writes its colour itself: graded at its end.)
+            const end = fs.lastIndexOf('}');
+            fs = `${fs.slice(0, end)}${LINE}\n${fs.slice(end)}`;
+        }
+        shader.fragmentShader = fs;
+    };
+    material.customProgramCacheKey = () => `${prevKey ? prevKey.call(material) : ''}|graded`;
+    material.needsUpdate = true;
+}
+
 /** Grade `m` (a gradeMaterial) by params p (gradeOn and the grade's), or not at all when p is null. */
 export function setPictureGrade(m, p) {
     setGradeUniforms(m.userData.grade, p);

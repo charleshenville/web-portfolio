@@ -57,6 +57,11 @@ import PointCover from './pointCover';
 import { stackOf, TRACKS, isEffect } from '../model/stack';
 import { drawnSpan, knotU } from './curveObject';
 import { VideoPool } from './media';
+import { GLASS_SHARED } from './glass';
+import Backdrop from './backdrop';
+import {
+    baseFrame, basePicture, frameProjection, frameQuad, matteCropOf, frameMaterial, placeLayer, unframe, blendsOver,
+} from './videoFrame';
 import {
     GradeShader, applyGradePass, MatteSnapPass, MatteTopShader, gradeMaterial, setPictureGrade,
 } from './passes';
@@ -102,7 +107,8 @@ const UngammaShader = {
 // A 2D object over the frame: its own picture (drawn alone, premultiplied)
 // laid over the stack so far with its blend, held off the mattes it is
 // held off. Difference is the real one here, |B - A| (a blend unit can only
-// manage exclusion).
+// manage exclusion). Video layers use it too, with overlay, soft light,
+// lighten and darken (engine/videoFrame.js TRACK_BLENDS).
 const FLAT_FRAG = /* glsl */`
 uniform sampler2D tBase;
 uniform sampler2D tLayer;
@@ -115,15 +121,27 @@ void main() {
     vec4 l = texture2D(tLayer, vUv);
     l *= hasMask > 0.5 ? 1.0 - smoothstep(0.02, 0.35, texture2D(tMask, vUv).r) : 1.0;
     vec3 c;
+    // The layer's own colour (not premultiplied), for the modes that need it.
+    vec3 lu = l.rgb / max(l.a, 1e-4);
+    vec3 bc = clamp(b.rgb, 0.0, 1.0);
     if (mode == 1) c = b.rgb * (1.0 - l.rgb) + l.rgb;
     else if (mode == 2) c = l.rgb * b.rgb + b.rgb * (1.0 - l.a);
     else if (mode == 3) c = b.rgb + l.rgb;
     else if (mode == 4) c = b.rgb * (1.0 - l.a) + abs(b.rgb * l.a - l.rgb);
+    else if (mode == 5) {
+        vec3 o = mix(2.0 * bc * lu, 1.0 - 2.0 * (1.0 - bc) * (1.0 - lu), step(0.5, bc));
+        c = mix(b.rgb, o, l.a);
+    } else if (mode == 6) {
+        vec3 d = mix(((16.0 * bc - 12.0) * bc + 4.0) * bc, sqrt(bc), step(0.25, bc));
+        vec3 o = mix(bc - (1.0 - 2.0 * lu) * bc * (1.0 - bc), bc + (2.0 * lu - 1.0) * (d - bc), step(0.5, lu));
+        c = mix(b.rgb, o, l.a);
+    } else if (mode == 7) c = mix(b.rgb, max(b.rgb, lu), l.a);
+    else if (mode == 8) c = mix(b.rgb, min(b.rgb, lu), l.a);
     else c = b.rgb * (1.0 - l.a) + l.rgb;
     gl_FragColor = vec4(c, b.a);
 }`;
 const FLAT_MODES = {
-    normal: 0, screen: 1, multiply: 2, add: 3, difference: 4,
+    normal: 0, screen: 1, multiply: 2, add: 3, difference: 4, overlay: 5, softLight: 6, lighten: 7, darken: 8,
 };
 // The 2D laid so far, as coverage (what stops the points' glow).
 const FLAT_ALPHA_FRAG = /* glsl */`
@@ -822,20 +840,34 @@ export default class Engine {
         this.linesFx?.clear();
         this.gbuffer?.dispose();
         this.soloLayer?.quad.material.dispose();
+        this.trackRT?.dispose();
+        this.glassBgRT?.dispose();
+        this.bgWorld?.dispose();
         this.unwarp?.targets.forEach((rt) => rt.dispose());
         this.unwarp?.mat.dispose();
         this.renderer?.dispose();
         this.stage?.remove();
     }
 
-    /** Size the canvas to the largest output-aspect box that fits the mount. */
+    /**
+     * The shape the canvas takes: the output's; while rotoscoping, the
+     * take's as it is; orbiting or editing (the free camera) a take, its own
+     * resolution's, unless the edit view asks for the output's shape.
+     */
+    viewAspect() {
+        if (this.roto?.on && this.roto.aspect) return this.roto.aspect;
+        if (!this.programView && this.takeAspect && !this.editView?.outputShape) return this.takeAspect;
+        return this.outputAspect;
+    }
+
+    /** Size the canvas to the largest box of its shape (viewAspect) that fits the mount. */
     fit() {
         if (!this.el || !this.renderer || this.exporting) return;
         const W = this.el.clientWidth;
         const H = this.el.clientHeight;
         if (!W || !H) return;
-        // Rotoscoping draws the take as it is, so the frame is the take's shape.
-        const aspect = this.roto?.on && this.roto.aspect ? this.roto.aspect : this.outputAspect;
+        const aspect = this.viewAspect();
+        this.fittedAspect = aspect;
         let w = W;
         let h = w / aspect;
         if (h > H) { h = H; w = h * aspect; }
@@ -1033,7 +1065,7 @@ export default class Engine {
             });
             objs.forEach((o) => {
                 if (s.adapters.has(o.id)) return;
-                const a = makeAdapter(o, s.root, { library: () => this.library() });
+                const a = makeAdapter(o, s.root, { library: () => this.library(), changed: () => { this.dirty = true; this.emit('change'); } });
                 if (a) s.adapters.set(o.id, a);
             });
         });
@@ -1193,8 +1225,8 @@ export default class Engine {
             });
         }
         any = any || this.objectLines.length > 0;
-        // 2D objects are laid in the stack, which needs the frame in a target.
-        any = any || this.flatNow.size > 0;
+        // 2D objects are laid in the stack, which needs the frame in a target (so do blended video layers).
+        any = any || this.flatNow.size > 0 || !!this.tracksBlend || !!this.glassWanted || !!this.baseCrop?.masked;
         // The stack as it runs now, bottom first (what draws nothing now left out).
         const glowOf = new Map(this.glowPasses.map((g) => [g.id, g]));
         const passOf = new Map(this.postPasses.map((x) => [x.id, x]));
@@ -1538,13 +1570,36 @@ export default class Engine {
             patch.rotY = deg(node.rotation.y);
             patch.rotZ = deg(node.rotation.z);
             if (this.gizmoKind !== 'camera') patch.scale = r(node.scale.x);
-            if (obj.type === 'shape') Object.assign(patch, this.shapeScalePatch(obj, node, r));
+            if (paramDefs(obj.type).has('stretchX')) Object.assign(patch, this.shapeScalePatch(obj, node, r));
         }
         this.emit('edit', obj.id, patch, done);
     }
 
     /**
-     * A shape scales along each axis: a drag that grew all three alike (the
+     * An object's Stretch X/Y/Z (Transform), on top of the Scale its own
+     * code gives the node the gizmo holds (and, for a curve or manifold, the
+     * group it is drawn in). Its code may set that scale every frame or only
+     * when its settings change, so what was stretched last is taken off
+     * first where it is still as it was left. Shapes stretch themselves;
+     * the node being dragged is left as the gizmo has it.
+     */
+    applyStretch(o, a, p) {
+        if (!p || o.type === 'shape' || !paramDefs(o.type).has('stretchX')) return;
+        const st = [p.stretchX, p.stretchY, p.stretchZ].map((v) => (Number.isFinite(v) && v > 0 ? v : 1));
+        const plain = st.every((v) => v === 1);
+        new Set([a.gizmoTarget || a.object, a.group].filter(Boolean)).forEach((n) => {
+            if (this.dragging && n === this.gizmo.object) return;
+            const was = n.userData.stretched;
+            if (was && n.scale.equals(was.set)) n.scale.divide(was.by);
+            if (plain) { n.userData.stretched = null; return; }
+            const by = new THREE.Vector3(st[0], st[1], st[2]);
+            n.scale.multiply(by);
+            n.userData.stretched = { set: n.scale.clone(), by };
+        });
+    }
+
+    /**
+     * An object scales along each axis: a drag that grew all three alike (the
      * gizmo's middle handle) is its Scale, one along an axis its Stretch on
      * that axis. Measured against what it is drawn at now, links applied.
      */
@@ -1992,6 +2047,10 @@ export default class Engine {
         }
         this.scenes.forEach((s, id) => { s.root.visible = id === sceneId; });
         const S = this.scenes.get(sceneId);
+        // Orbiting or editing a take, the canvas is its own resolution's shape (viewAspect).
+        const intr0 = S?.rig?.track?.intrinsics;
+        this.takeAspect = intr0?.width && intr0?.height ? intr0.width / intr0.height : null;
+        if (!exporting && Math.abs(this.viewAspect() - (this.fittedAspect || 0)) > 1e-4) this.fit();
         const objects = S ? P.objects.filter((o) => o.sceneId === sceneId) : [];
         // Editing with hidden objects shown: each 3D object (and window) drawn as if Visible.
         const showHidden = this.mode === 'edit' && !!this.editView?.showHidden && !exporting;
@@ -2035,6 +2094,14 @@ export default class Engine {
         // camera object following it film through.
         const solve = this.solveView(rig, takeTime, takeP);
         this.lastSolve = solve;
+        // The base track's picture (engine/videoFrame.js basePicture): the
+        // output's shape, or a picture of its own (the take's resolution, or
+        // one set) that the camera films at and that is then placed on the
+        // output. Not while rotoscoping, which draws the footage as shot.
+        const baseP = this.programView && base && !this.roto?.on ? resolveTrack(base.track, frame) : null;
+        const pic = baseP ? basePicture(baseP, base.media.kind === 'take' ? rig?.track?.intrinsics : null, P.output) : null;
+        const camAspect = pic?.own ? pic.w / pic.h : aspect;
+        this.picAspect = camAspect;
         let cam;
         this.throughId = null; // the camera object looked through, if any ('solve': the take's)
         if (!this.programView) {
@@ -2068,7 +2135,7 @@ export default class Engine {
                 const x = Math.max(0, Math.min(1, frame.value(blCtrl.id) || 0));
                 if (a && b) {
                     // At either end it is that camera exactly (a solve's own frustum).
-                    view = x <= 1e-4 ? a : x >= 1 - 1e-4 ? b : { ...blendViews(a, b, x, aspect), id: x < 0.5 ? a.id : b.id };
+                    view = x <= 1e-4 ? a : x >= 1 - 1e-4 ? b : { ...blendViews(a, b, x, camAspect), id: x < 0.5 ? a.id : b.id };
                 } else view = a || b;
             } else view = viewOf(camId);
             if (view?.solve) {
@@ -2076,25 +2143,50 @@ export default class Engine {
                 cam = this.trackedCamera;
                 cam.position.copy(view.pos);
                 cam.quaternion.copy(view.quat);
-                applyIntrinsics(cam, view.intr, aspect);
+                applyIntrinsics(cam, view.intr, camAspect);
             } else if (view) {
                 this.throughId = view.id;
                 cam = view.ortho ? this.orthoCamera : this.objectCamera;
                 cam.position.copy(view.pos);
                 cam.quaternion.copy(view.quat);
                 if (view.ortho) {
-                    setOrtho(cam, view.height, aspect, 0.01, 1000);
+                    setOrtho(cam, view.height, camAspect, 0.01, 1000);
                 } else {
                     cam.fov = view.fov;
-                    cam.aspect = aspect;
+                    cam.aspect = camAspect;
                     cam.updateProjectionMatrix();
                 }
             } else {
                 cam = this.freeCamera;
-                cam.aspect = aspect;
+                cam.aspect = camAspect;
                 cam.updateProjectionMatrix();
             }
         }
+        // The base track's Crop and Frame (engine/videoFrame.js): the frame
+        // as the camera shows it, cropped, fitted, placed and turned, so the
+        // camera's projection takes it and the footage, its mattes and depth
+        // map follow (coverQuad); the backdrop shows where it no longer
+        // covers the frame (maskBase). Not while rotoscoping, which draws on
+        // the footage as shot.
+        this.baseCrop = null;
+        this.baseBg = baseP?.canvasColor || '#000000';
+        // Each shown track's picture this frame, for the editor's handles (ui/TrackFrameOverlay.js).
+        this.trackPics = new Map();
+        if (baseP) {
+            this.trackPics.set(base.track.id, {
+                picAspect: camAspect, own: pic.own ? [pic.w / pic.outH, pic.h / pic.outH] : null, aspect, p: baseP, base: true,
+            });
+        }
+        if (baseP) {
+            this.baseCrop = baseFrame(aspect, baseP, pic.own ? pic : null);
+            frameProjection(cam, this.baseCrop);
+        }
+        // How big the base's picture is drawn against the frame (its height,
+        // in the frame's): what is sized in screen pixels (points, wisps,
+        // lines) is scaled with it, as if drawn at the picture's own size.
+        const zoomE = this.baseCrop?.K.elements;
+        const zoom = zoomE ? Math.max(1e-3, Math.hypot(zoomE[4] * aspect, zoomE[5])) : 1;
+        this.pictureZoom = zoom;
         cam.updateMatrixWorld(true);
         this.activeCamera = cam;
         this.gizmo.camera = cam;
@@ -2146,7 +2238,7 @@ export default class Engine {
             const pts = ofType('depthPoints');
             rig.update({ take: takeP, points: pts }, {
                 atDepth: atDepthAny,
-                takeTime, dir: src?.dir ?? 1, footage: footageTex, time: t, freq, live, drawSize, ss: this.ss,
+                takeTime, dir: src?.dir ?? 1, footage: footageTex, time: t, freq, live, drawSize, ss: this.ss * zoom, zoom,
                 // Editing: the whole take as one still cloud, not the frame's cone.
                 world: this.mode === 'edit' && !exporting && !this.programView,
             });
@@ -2160,6 +2252,8 @@ export default class Engine {
             rig.editKey = editKeyFor(rig.fingerprint, rig.take, mesh?.meshSource);
             const editsOf = (key) => (key ? this.meshEdits?.()[key]?.doc || null : null);
             rig.applyEdits(editsOf(rig.editKey));
+            // Drawn smoother, if its Surface asks (a copy: the editor still edits the scan).
+            rig.smooth(mesh);
             // Each part's own version, if it isn't the drawn one (Versions).
             const version = (src) => {
                 const key = !src || src === 'drawn' ? rig.editKey : editKeyFor(rig.fingerprint, rig.take, src);
@@ -2169,10 +2263,10 @@ export default class Engine {
             if (rig.catcher) rig.catcher.geometry = version(mesh?.shadowSource) || rig.catcher.geometry;
             rig.glowGeometry = version(mesh?.glowSource);
             rig.keepVersions();
-            rig.apply({ take: takeP, points: pts, mesh, wire }, drawSize, this.ss);
+            rig.apply({ take: takeP, points: pts, mesh, wire }, drawSize, this.ss * zoom, zoom);
             rig.applyLook(this.looks?.()[S.take]);
             rig.react(pts, wire, freq, live);
-            rig.animatePoints(pts, t, drawSize, this.ss);
+            rig.animatePoints(pts, t, drawSize, this.ss * zoom);
             behind.points = pts?.depthLayer === 'behind';
             behind.mesh = mesh?.depthLayer === 'behind';
             behind.wire = wire?.depthLayer === 'behind';
@@ -2186,9 +2280,11 @@ export default class Engine {
             // A spline whose points are being dragged holds its spin still, so they go where they're pulled.
             holdSpin: this.dragging && (this.cornerTargetNow?.kind === 'spline' || this.cornerTargetNow?.kind === 'manifold') ? this.cornerTargetNow.obj.id : null,
             music, time: t, take: takeTime, freq, live, drawSize, renderer: this.renderer, scene: this.scene, camera: cam,
+            // The Background's world as a cube map (graded as it shows), when it has one: what reflects the scene sees it.
+            backdropCube: () => this.bgWorld?.cube() || null,
             // The scan's mesh as drawn, and its textures (one per part), for text and images laid onto it.
             scanSurface: rig?.mesh ? { mesh: rig.mesh, maps: (rig.texturedList || []).map((m) => m?.map || null) } : null,
-            exporting, playing: !!opts.playing, envReady: !!rig?.envMesh, ss: this.ss,
+            exporting, playing: !!opts.playing, envReady: !!rig?.envMesh, ss: this.ss * zoom,
             // A window shows at its drawn size while one of its corners is dragged.
             holdWindow: this.dragging && this.cornerTargetNow?.kind === 'window' ? S?.adapters.get(this.cornerTargetNow.obj.id) : null,
         };
@@ -2214,6 +2310,7 @@ export default class Engine {
                 this.attach(o, a, S, resolved, f);
                 a.sync(o, resolved.get(o.id), f);
                 a.update(dt, f);
+                this.applyStretch(o, a, resolved.get(o.id));
             });
         }
         // Text, pictures and visualizers drawing nothing at all now (empty
@@ -2236,6 +2333,8 @@ export default class Engine {
         let behindCount = rig ? rig.assignLayers(behind, takeMatte) : 0;
         // Anything hidden behind the mattes on its own (they are followed for it).
         let hiddenCount = Object.values(takeMatte).filter((m) => m === 'hidden').length;
+        // Glass is drawn in a pass of its own (drawGlass), which wants the frame in a target.
+        this.glassWanted = false;
         if (S) {
             S.adapters.forEach((a, id) => {
                 // Windows keep the camera layers their passes draw them on.
@@ -2244,11 +2343,13 @@ export default class Engine {
                 if (a.standIn) { a.assignStandInLayers(); return; }
                 const p = resolved.get(id);
                 const back = p?.depthLayer === 'behind';
-                // What the mattes do to it (a spline's points as to their spline).
-                const matte = matteOf(a.parentId ? resolved.get(a.parentId) || p : p);
+                // What the mattes do to it (a spline's points as to their spline). Laid
+                // over the frame (2D) it has no Behind footage: its own setting, always.
+                const flat = a.text && p?.space === 'frame';
+                const matte = flat ? matteModeOf(p) : matteOf(a.parentId ? resolved.get(a.parentId) || p : p);
                 if (matte === 'hidden' && a.object.visible) hiddenCount++;
                 // Laid over the frame (2D): on a layer of its own, drawn only in the stack.
-                if (a.text && p?.space === 'frame') {
+                if (flat) {
                     const flatWalk = (o) => {
                         if (o !== a.object && o.userData.objectId && o.userData.objectId !== id) return;
                         o.layers.set(o.userData.handle ? LAYER.OVERLAY : LAYER.FLAT_LAST);
@@ -2267,7 +2368,12 @@ export default class Engine {
                     // A child object's nodes are its own to set.
                     if (o !== a.object && o.userData.objectId && o.userData.objectId !== id) return;
                     if (o.userData.handle) o.layers.set(LAYER.OVERLAY);
-                    else if (o.layers.mask !== mask && o.layers.mask !== (1 << LAYER.WIN_CUT) && o.layers.mask !== (1 << LAYER.WIN_FX)) o.layers.mask = mask;
+                    else if (o.userData.glass) {
+                        // Glass: on its own layer, held off the mattes as its Mattes says (drawGlass).
+                        o.layers.set(LAYER.GLASS);
+                        o.userData.glassMatte = matte;
+                        if (a.object.visible) this.glassWanted = true;
+                    } else if (o.layers.mask !== mask && o.layers.mask !== (1 << LAYER.WIN_CUT) && o.layers.mask !== (1 << LAYER.WIN_FX)) o.layers.mask = mask;
                     o.children.forEach(walk);
                 };
                 walk(a.object);
@@ -2282,8 +2388,9 @@ export default class Engine {
             this.bgQuad.material.opacity = showFootage ? (footageP?.opacity ?? 1) : 1;
             // Graded as it is laid down (also where a matte shows it over hidden footage).
             setPictureGrade(this.bgQuad.material, footageP);
-            this.coverQuad(this.bgQuad, rig?.track?.intrinsics, aspect);
         }
+        // Covering the frame, footage shown or not: mattes and windows are laid by it.
+        this.coverQuad(this.bgQuad, rig?.track?.intrinsics, aspect);
         // A depth take's Depth map, over the footage, covering the frame as it does.
         const mapShown = this.programView && base?.media.kind === 'take' && !!rig?.isDepth
             && this.depthMap.apply(ofType('depthMap'), rig, footageTex, t, this.floatLinear);
@@ -2303,11 +2410,20 @@ export default class Engine {
                 const tex = opts.exportFrame ? opts.exportFrame(ov.media.id) : this.pool.follow(ov.clip, ov.media, t, { playing: !!opts.playing });
                 if (!tex) return;
                 const tr = resolveTrack(ov.track, frame);
-                layers.push({
-                    tex, opacity: tr.opacity ?? 1, media: ov.media, trackId: ov.track.id, grade: ov.track.id === this.gradeBypass ? null : tr,
+                const L = {
+                    tex, opacity: tr.opacity ?? 1, media: ov.media, trackId: ov.track.id, grade: ov.track.id === this.gradeBypass ? null : tr, p: tr,
+                };
+                layers.push(L);
+                const [w, h] = this.layerDims(L);
+                const outH = P.output?.height || 0;
+                this.trackPics.set(ov.track.id, {
+                    picAspect: w / h, own: outH > 0 ? [w / outH, h / outH] : null, aspect, p: tr, base: false,
                 });
             });
         }
+        // A layer laid with a blend other than Normal is drawn alone and
+        // blended in the stack, which needs the frame in a target.
+        this.tracksBlend = layers.some((L) => blendsOver(L.p));
         if (!exporting) {
             const keep = new Set();
             if (showFootage || matteOnly || depthFootage) keep.add(base.media.id);
@@ -2323,7 +2439,7 @@ export default class Engine {
             r0.clear();
             this.depthMap.mesh.visible = false;
             if (footageTex) {
-                this.bgQuad.scale.set(1, 1, 1);
+                frameQuad(this.bgQuad, 1, 1, null);
                 this.bgQuad.material.opacity = 1;
                 // Mattes are drawn on the footage as shot.
                 setPictureGrade(this.bgQuad.material, null);
@@ -2371,7 +2487,6 @@ export default class Engine {
         this.dirty = false;
     }
 
-    /** Scale the footage quad to cover an output of `aspect`, as the solve's frustum is. */
     /**
      * The take's solve at `takeTime`: where its camera was and the lens it
      * filmed through (a zoom take's own focal at that frame; a depth take's
@@ -2391,11 +2506,48 @@ export default class Engine {
         };
     }
 
-    coverQuad(quad, intr, aspect) {
+    /**
+     * The backdrop (colour `bg`) over `target` wherever the base track's
+     * picture isn't now it is framed (fitted inside, scaled down, cropped
+     * in place, turned), softly at its soft edges (videoFrame.js baseFrame).
+     */
+    maskBase(target, bg) {
+        const f = this.baseCrop;
+        if (!this.baseMask) {
+            this.baseMask = new FullScreenQuad(new THREE.ShaderMaterial({
+                uniforms: { toBox: { value: new THREE.Matrix4() }, feather: { value: new THREE.Vector2() }, color: { value: new THREE.Color() } },
+                vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+                fragmentShader: `uniform mat4 toBox; uniform vec2 feather; uniform vec3 color; varying vec2 vUv;
+                    void main() {
+                        vec2 q = (toBox * vec4(vUv * 2.0 - 1.0, 0.0, 1.0)).xy;
+                        vec2 d = 1.0 - abs(q);
+                        float ix = feather.x > 0.0 ? smoothstep(0.0, 2.0 * feather.x, d.x) : step(0.0, d.x);
+                        float iy = feather.y > 0.0 ? smoothstep(0.0, 2.0 * feather.y, d.y) : step(0.0, d.y);
+                        gl_FragColor = vec4(color, 1.0 - ix * iy);
+                    }`,
+                transparent: true,
+                depthTest: false,
+                depthWrite: false,
+            }));
+        }
+        const u = this.baseMask.material.uniforms;
+        u.toBox.value.copy(f.toBox);
+        u.feather.value.set(f.feather[0], f.feather[1]);
+        // The backdrop as it is drawn (linear light, as the frame here is).
+        u.color.value.copy(bg);
+        this.renderer.setRenderTarget(target);
+        this.baseMask.render(this.renderer);
+    }
+
+    /** Scale the footage quad to cover an output of `aspect`, as the solve's frustum is (framed as it is). */
+    coverQuad(quad, intr, outAspect) {
+        // Covering the base's picture: the output, or a picture of its own.
+        const aspect = this.picAspect || outAspect;
         const src = intr ? intr.width / intr.height : aspect;
         const sx = aspect > src ? 1 : src / aspect;
         const sy = aspect > src ? aspect / src : 1;
-        quad.scale.set(sx, sy, 1);
+        // And framed as the camera is, when the base track is.
+        frameQuad(quad, sx, sy, this.baseCrop);
     }
 
     placeSun(S, p) {
@@ -2804,6 +2956,55 @@ export default class Engine {
     }
 
     /**
+     * Glass (engine/glass.js) over `target`, the 3D drawn into it: a copy
+     * of the frame first (mipmapped, for frosted glass to read blurred),
+     * then the glass on its own layer, against the frame's depth, so the 3D
+     * in front of it hides it, each reading that copy through itself. Held
+     * off the mattes as each one's Mattes says (the take's holdouts, every
+     * matte, or none). Glass seen through glass is the frame without it.
+     */
+    drawGlass(cam, target) {
+        const nodes = [];
+        this.scene.traverseVisible((o) => { if (o.userData.glass && o.layers.isEnabled(LAYER.GLASS)) nodes.push(o); });
+        if (!nodes.length) return;
+        const r = this.renderer;
+        const w = target.width;
+        const h = target.height;
+        let rt = this.glassBgRT;
+        if (!rt) {
+            rt = new THREE.WebGLRenderTarget(1, 1, {
+                type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+            });
+            this.glassBgRT = rt;
+        }
+        if (rt.width !== w || rt.height !== h) rt.setSize(w, h);
+        r.setRenderTarget(rt);
+        this.windows.blit(target.texture);
+        const G = GLASS_SHARED;
+        G.tBg.value = rt.texture;
+        G.bgRes.value.set(w, h);
+        G.bgLod.value = Math.floor(Math.log2(Math.max(w, h)));
+        G.sunDir.value.copy(this.sun.position).sub(this.sun.target.position).normalize();
+        G.sunColor.value.copy(this.sun.color).multiplyScalar(this.sun.intensity);
+        G.tHold.value = this.pointHold ? this.holdout.holdRT.texture : null;
+        G.tHide.value = this.hideOn ? this.hideMask.holdRT.texture : null;
+        nodes.forEach((o) => {
+            const u = o.material?.uniforms;
+            if (!u?.holdMode) return;
+            const m = o.userData.glassMatte;
+            u.holdMode.value = m === 'over' ? 0 : m === 'hidden' ? (this.hideOn ? 2 : 0) : (this.pointHold ? 1 : 0);
+        });
+        const prevAuto = r.autoClear;
+        r.autoClear = false;
+        r.setRenderTarget(target);
+        const mask = cam.layers.mask;
+        cam.layers.set(LAYER.GLASS);
+        r.render(this.scene, cam);
+        cam.layers.mask = mask;
+        r.autoClear = prevAuto;
+    }
+
+    /**
      * Objects at the footage's depth (Layer: At depth), over what is bound:
      * drawn in a target of their own against the depth of the rest of the
      * 3D and of the real scene (a depth take's depth surface, or the scan's
@@ -2984,7 +3185,7 @@ export default class Engine {
         const solids = [];
         const lines = [];
         this.scene.traverseVisible((o) => {
-            if (o.isPoints || o.isInstancedMesh) points.push(o);
+            if (o.isPoints || (o.isInstancedMesh && !o.userData.solid)) points.push(o);
             else if (o.isLineSegments2 || o.isLine) lines.push(o);
             else if (o.isMesh) solids.push(o);
         });
@@ -3054,7 +3255,7 @@ export default class Engine {
         const lines = [];
         this.scene.traverseVisible((o) => {
             if (o.isLight || !o.layers.isEnabled(LAYER.FRONT)) return;
-            if (o.isPoints || o.isInstancedMesh) (o.layers.isEnabled(LAYER.AT_DEPTH) ? deep : front).push(o);
+            if (o.isPoints || (o.isInstancedMesh && !o.userData.solid)) (o.layers.isEnabled(LAYER.AT_DEPTH) ? deep : front).push(o);
             else if (o.isLineSegments2 || o.isLine || o.isSprite || o.material?.isShadowMaterial) lines.push(o);
             else if (o.isMesh) solids.push(o);
         });
@@ -3297,20 +3498,24 @@ export default class Engine {
         return q;
     }
 
-    /** Scale a full-frame quad `q` to cover the drawing buffer with layer `L`'s picture. */
+    /** Frame quad `q` (a frameMaterial's) as video layer `L` is laid on the drawing buffer: cropped, fitted, placed and keyed (engine/videoFrame.js). */
     layerScale(L, q, bufSize) {
+        const [w, h] = this.layerDims(L);
+        placeLayer(q, w, h, bufSize.x / Math.max(1, bufSize.y), L.p, this.project?.output?.height || 0);
+    }
+
+    /** Video layer `L`'s picture's size in pixels. */
+    layerDims(L) {
         const img = L.tex.image;
-        const w = img?.videoWidth || img?.displayWidth || L.media.width || 16;
-        const h = img?.videoHeight || img?.displayHeight || L.media.height || 9;
-        const src = w / h;
-        const a = bufSize.x / Math.max(1, bufSize.y);
-        q.scale.set(a > src ? 1 : src / a, a > src ? a / src : 1, 1);
+        const w = img?.videoWidth || img?.displayWidth || img?.width || L.media.width || 16;
+        const h = img?.videoHeight || img?.displayHeight || img?.height || L.media.height || 9;
+        return [w, h];
     }
 
     /** Draw video layer `L` alone, framed as the program draws it, into the bound target. */
     drawLayerAlone(L, bufSize) {
         if (!this.soloLayer) {
-            const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), gradeMaterial({ depthTest: false, depthWrite: false }));
+            const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), frameMaterial({ transparent: true, depthTest: false, depthWrite: false }));
             const scene = new THREE.Scene();
             scene.add(quad);
             this.soloLayer = { quad, scene };
@@ -3544,7 +3749,17 @@ export default class Engine {
         const r = this.renderer;
         // A take's backdrop, or a stage's. Resolved, so one linked to a controller follows it.
         const takeObj = objects.find((o) => o.type === 'take' || o.type === 'stage');
-        const bgColor = (takeObj ? resolveObject(takeObj, frame) : null)?.bgColor || '#000000';
+        const bgP = takeObj ? resolveObject(takeObj, frame) : null;
+        const bgColor = bgP?.bgColor || '#000000';
+        // Its Background as a world (a sky, or a 360° picture or HDRI: engine/backdrop.js),
+        // drawn first, behind everything; and, if asked, lighting the shiny objects.
+        if (!this.bgWorld) {
+            this.bgWorld = new Backdrop(r);
+            this.bgWorld.onLoad = () => { this.dirty = true; };
+        }
+        const world = S ? this.bgWorld.sync(bgP) : null;
+        const envLight = world ? this.bgWorld.lighting(bgP) : null;
+        if (this.scene.environment !== envLight) this.scene.environment = envLight;
         const fx = this.applyEffects(frame);
         this.glowPasses.forEach(({ point }) => {
             if (!point.enabled) { point.drawSource = null; point.drawCover = null; return; }
@@ -3589,8 +3804,8 @@ export default class Engine {
         const scanDepth = wantDepth ? this.renderScanDepth(S, cam, size) : null;
         wins.forEach((w) => w.setScanDepth(scanDepth));
         // The footage quad is scaled up to cover the frame; mattes are cropped the same.
-        const crop = this.matteCrop || (this.matteCrop = new THREE.Vector2());
-        crop.set(1 / Math.max(1e-6, this.bgQuad.scale.x), 1 / Math.max(1e-6, this.bgQuad.scale.y));
+        // (Framed with it, when the base track is: a point of the frame to the footage's.)
+        const crop = matteCropOf(this.bgQuad, this.matteCrop || (this.matteCrop = new THREE.Matrix3()));
         // A window holds to its matte wherever that object is in the picture:
         // over the footage, or over hidden footage when the take's mattes put
         // the real object back in front.
@@ -3645,9 +3860,11 @@ export default class Engine {
         const bg = this.backdrop || (this.backdrop = new THREE.Color());
         bg.set(bgColor);
         const clearTo = (tg) => { r.setRenderTarget(tg); r.setClearColor(bg, 1); r.clear(); };
+        // Cleared to the backdrop, and the Background's world drawn over it.
+        const clearBack = (tg) => { clearTo(tg); if (world) this.bgWorld.draw(cam); };
 
         if (!behindCount && !wins.length) {
-            clearTo(target);
+            clearBack(target);
             if (footage) { r.render(this.bgScene, this.bgCamera); r.clearDepth(); }
             if (!hold && drawScene) {
                 r.shadowMap.needsUpdate = true;
@@ -3658,7 +3875,7 @@ export default class Engine {
             const cutWins = footage ? earlyWins.filter((w) => w.op.cut) : [];
             // Hue shift and sort here; quad trees go last, over everything.
             const fxWins = earlyWins.filter((w) => w.op.hueOn || w.op.sortOn);
-            clearTo(comp.behindRT);
+            clearBack(comp.behindRT);
             if (behindCount) {
                 r.shadowMap.needsUpdate = true;
                 this.renderLayer(S, cam, LAYER.BEHIND);
@@ -3707,6 +3924,9 @@ export default class Engine {
             this.holdout.apply(over);
             if (lifted) this.drawOverMattes(cam, out, glowing);
         }
+
+        // Glass, over the 3D as it is now drawn, reading it through itself.
+        if (out && drawScene) this.drawGlass(cam, out);
 
         // Windows on the finished frame (footage, windows, and the meshes,
         // props, points and text in front): the cuts of those that work on
@@ -3763,6 +3983,8 @@ export default class Engine {
         this.composeHold = hold ? this.holdout.holdRT.texture : null;
         if (out && drawScene && this.objectLines.length) this.drawObjectLines(cam, out, frame.t);
         if (out && baseTrack) this.applyPictureFx(fxOn(baseTrack), out, frame.t);
+        // The base track framed so it no longer covers the frame: the backdrop where it isn't.
+        if (out && this.baseCrop?.masked) this.maskBase(out, (this.baseBgColor || (this.baseBgColor = new THREE.Color())).set(this.baseBg));
 
         // The stack over the 3D picture: the video tracks, the 2D and the
         // effects, in their order. Without a target (editing, nothing over
@@ -3812,25 +4034,54 @@ export default class Engine {
             this.drawLayerAlone(L, bufSize);
             L.qt = this.runPictureFx(list, this.qtLayerRT, t).texture;
         });
-        r.setRenderTarget(target);
         while (this.layerQuads.length < layers.length) {
-            const q = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), gradeMaterial({ transparent: true, depthTest: false, depthWrite: false }));
+            const q = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), frameMaterial({ transparent: true, depthTest: false, depthWrite: false }));
             this.layerQuads.push(q);
             this.layerScene.add(q);
         }
-        this.layerQuads.forEach((q, i) => {
-            const L = layers[i];
-            q.visible = !!L;
-            if (!L) return;
+        // Bottom first, one at a time: a Normal one straight onto the frame,
+        // any other blend drawn alone (premultiplied, over nothing) and laid
+        // with it, as a 2D object is (FLAT_FRAG). Without a target (editing,
+        // nothing blended) they go straight onto the screen.
+        const c = this.composer;
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        this.layerQuads.forEach((q) => { q.visible = false; });
+        layers.forEach((L, i) => {
+            const q = this.layerQuads[i];
             const map = L.qt || L.tex;
             if (q.material.map !== map) { q.material.map = map; q.material.needsUpdate = true; }
             q.material.opacity = L.opacity;
             setPictureGrade(q.material, L.qt ? null : L.grade);
-            q.renderOrder = i;
-            if (L.qt) q.scale.set(1, 1, 1);
+            // A quad tree's picture is the layer already framed.
+            if (L.qt) unframe(q);
             else layerScale(L, q);
+            q.visible = true;
+            const mode = target ? FLAT_MODES[L.p?.blend] ?? 0 : 0;
+            if (!mode) {
+                r.setRenderTarget(target ? c.readBuffer : null);
+                r.render(this.layerScene, this.bgCamera);
+            } else {
+                const read = c.readBuffer;
+                if (!this.trackRT) this.trackRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, depthBuffer: false });
+                if (this.trackRT.width !== read.width || this.trackRT.height !== read.height) this.trackRT.setSize(read.width, read.height);
+                r.setRenderTarget(this.trackRT);
+                r.setClearColor(0x000000, 0);
+                r.clear(true, false, false);
+                r.render(this.layerScene, this.bgCamera);
+                const u = this.flatQuad.material.uniforms;
+                u.tBase.value = read.texture;
+                u.tLayer.value = this.trackRT.texture;
+                u.tMask.value = null;
+                u.hasMask.value = 0;
+                u.mode.value = mode;
+                r.setRenderTarget(c.writeBuffer);
+                this.flatQuad.render(r);
+                c.swapBuffers();
+            }
+            q.visible = false;
         });
-        r.render(this.layerScene, this.bgCamera);
+        r.setClearColor(prevClear, prevAlpha);
     }
 
     /**

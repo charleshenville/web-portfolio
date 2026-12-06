@@ -32,6 +32,7 @@ import {
 } from '../../../lib/scanAssets/headphoneCat/rig';
 import { PROP_DEFAULTS } from '../../../lib/scanAssets/props';
 import { FONTS, TEXT_BLENDS, PATCH_MOVE } from '../engine/textObject';
+import { ZZZ_DEFAULTS } from '../engine/sleepZs';
 import { WINDOW_DEFAULTS } from '../../../lib/scanAssets/windows';
 import { WISP_DEFAULTS } from '../engine/wisps';
 import { SIM_DEFAULTS } from '../engine/particleFlow';
@@ -45,6 +46,12 @@ import { MANIFOLD_FEATURES, MAX_KEYPOINTS } from './acoustics';
 import { MESH_SOURCES, MESH_PART_SOURCES } from './meshEdits';
 import { PALETTE_MENU } from '../engine/depthPalettes';
 import { METER_KINDS, METER_DEFAULTS, METER_PALETTES } from '../engine/meters';
+import {
+    TRACK_BLENDS, TRACK_KEYS, TRACK_FITS, BASE_PICTURES,
+} from '../engine/videoFrame';
+import { GLASS_DEFAULTS } from '../engine/glass';
+import { BACKDROP_KINDS } from '../engine/backdrop';
+import { MODEL_LOOKS } from '../engine/modelFormats';
 import { GRADE_FIELDS, GRADE_DEFAULTS, VIGNETTE_FIELD } from '../../../lib/gradeParams';
 import {
     COMPOSITOR_OBJECT_GROUPS as MANIFOLD_GROUPS, OBJECT_LINE_GROUPS as MANIFOLD_LINE_GROUPS,
@@ -69,6 +76,9 @@ const PICTURE_GRADE = [
     ...GRADE_FIELDS.map((f) => ({ ...f, when: graded })),
 ];
 const PICTURE_GRADE_DEFAULTS = { gradeOn: false, ...GRADE_DEFAULTS };
+// The same grade on what a take's mesh or points draw: their colour as seen
+// (after their lighting), on top of the take's own Scan colour.
+const GRADE_HINT = 'The video\u2019s grade, on what this draws as it is seen (lit, shaded or in its own colours), on top of the take\u2019s Scan colour.';
 // The same grade on a screen's video (a prop's, a window's), before its
 // brightness: its own group, shown while `shown(p)`.
 const SCREEN_GRADE_GROUP = (shown, extra = {}) => ({
@@ -99,6 +109,82 @@ const SCREEN_GROUP = (hint) => ({
     ],
 });
 
+// Glass (engine/glass.js): what is behind it seen through it, bent, split
+// into colour at its edges, frosted, tinted and mirrored. A shape's Shading
+// can be Glass; text, pictures and visualizers in the scene have it as a
+// switch (their drawing's outline its shape, its edges bevelled).
+const GLASS_HINT = 'What is behind it (the footage, the scan, other objects) seen through it. Refraction is how much it bends the view (1 none, 1.5 window glass, 2.4 diamond), Thickness how far through it the bent view carries (more: a stronger lens). Fringe splits its edges into colour. Frost blurs what is seen through it and spreads its glint. Tint colours the light through it; Reflection mirrors the surroundings in it at grazing angles; Highlights is the sun\u2019s glint. It is drawn over the rest of the 3D, so glass seen through glass shows the frame without it.';
+const glassParams = (when, patch) => [
+    num('glassIor', 'Refraction', 1, 2.5, 0.005, GLASS_DEFAULTS.glassIor, { when, swing: 0.3 }),
+    num('glassThickness', 'Thickness', 0, 2, 0.005, GLASS_DEFAULTS.glassThickness, { when, swing: 0.2 }),
+    num('glassFringe', 'Fringe', 0, 1, 0.005, GLASS_DEFAULTS.glassFringe, { when }),
+    num('glassFrost', 'Frost', 0, 1, 0.005, GLASS_DEFAULTS.glassFrost, { when }),
+    color('glassTint', 'Tint', GLASS_DEFAULTS.glassTint, { when }),
+    num('glassTintAmt', 'Tint amount', 0, 1, 0.005, GLASS_DEFAULTS.glassTintAmt, { when }),
+    ...(patch ? [
+        num('glassColors', 'Its own colours', 0, 1, 0.005, GLASS_DEFAULTS.glassColors, { when }),
+        num('glassBevel', 'Bevel', 0, 0.2, 0.001, GLASS_DEFAULTS.glassBevel, { when, swing: 0.03 }),
+    ] : []),
+    num('glassReflect', 'Reflection', 0, 1, 0.005, GLASS_DEFAULTS.glassReflect, { when }),
+    num('glassShine', 'Highlights', 0, 4, 0.01, GLASS_DEFAULTS.glassShine, { when }),
+];
+const glassOn = (p) => !!p.glassOn;
+// Text's, a picture's and a visualizer's, in the scene.
+const PATCH_GLASS_GROUP = {
+    title: 'Glass',
+    when: (p) => p.space !== 'frame',
+    hint: `${GLASS_HINT} Its drawing\u2019s outline is the glass\u2019s shape: Bevel rounds its edges (a fraction of its height), so letters bend the light at their rims; Its own colours tints it with what it draws. Give it Depth to make it a solid block.`,
+    params: [bool('glassOn', 'Glass', false), ...glassParams(glassOn, true)],
+};
+// What it draws, extruded (a Visualizer's, text's and a picture's, in the scene).
+const EXTRUDE_GROUP = {
+    title: 'Depth',
+    when: (p) => p.space !== 'frame' && !p.faceCamera,
+    hint: 'In the scene, what it draws is extruded: stacked back along its face so it stands as a solid, its ends in its own colours and its sides darker. Depth is a fraction of the box\u2019s height (scaled with it). Not while it faces the camera or is wrapped onto the scan.',
+    params: [
+        num('extrude', 'Depth', 0, 2, 0.005, 0),
+        select('extrudeGrow', 'Goes', [['back', 'Behind its face'], ['both', 'Both ways (centred)'], ['front', 'Out of its face']], 'back', { when: (p) => p.extrude > 0 }),
+        num('extrudeShade', 'Sides', 0, 1, 0.01, 0.55, { when: (p) => p.extrude > 0 }),
+        num('extrudeFade', 'Darker towards the back', 0, 1, 0.01, 0, { when: (p) => p.extrude > 0 }),
+    ],
+};
+
+// A take's or stage's Background (engine/backdrop.js): its Backdrop colour,
+// or a world around it, a sky or a 360° picture or HDRI, behind everything.
+const worldOn = (p) => p.bgMode === 'env';
+const BACKGROUND_DEFAULTS = {
+    bgMode: 'color', bgEnv: 'sky', bgImage: null, bgEnvRotate: 0, bgEnvTilt: 0, bgEnvBands: 6,
+    bgEnvColorA: '#2f6fd6', bgEnvColorB: '#f3f5f8', bgEnvIntensity: 1, bgEnvLight: false,
+};
+const BACKGROUND_GROUP = {
+    title: 'Background',
+    custom: 'backdropImage',
+    hint: 'Behind everything, wherever the footage and the 3D leave the frame showing: a colour, or a world around the camera (one of the Manifolds skies, or a 360\u00b0 picture: an equirectangular JPEG, PNG or WebP, or an HDRI, .hdr), which turns as the camera does. It can also light the shiny objects (lit shapes, props, models), which then reflect it.',
+    params: [
+        select('bgMode', 'Background', [['color', 'A colour'], ['env', 'A sky or 360\u00b0 picture']], 'color'),
+        color('bgColor', 'Colour', '#000000', { when: (p) => !worldOn(p) }),
+        select('bgEnv', 'World', BACKDROP_KINDS, 'sky', { when: worldOn }),
+        color('bgEnvColorA', 'Sky', '#2f6fd6', { when: (p) => worldOn(p) && (p.bgEnv === 'sky' || p.bgEnv === 'stripes') }),
+        color('bgEnvColorB', 'Horizon', '#f3f5f8', { when: (p) => worldOn(p) && (p.bgEnv === 'sky' || p.bgEnv === 'stripes') }),
+        num('bgEnvBands', 'Bands', 1, 24, 1, 6, { when: (p) => worldOn(p) && (p.bgEnv === 'stripes' || p.bgEnv === 'studio'), rebuilds: true }),
+        num('bgEnvRotate', 'Turn (\u00b0)', 0, 360, 0.5, 0, { when: worldOn }),
+        num('bgEnvTilt', 'Tilt (\u00b0)', -90, 90, 0.5, 0, { when: worldOn }),
+        num('bgEnvIntensity', 'Brightness', 0, 4, 0.01, 1, { when: worldOn, rebuilds: true }),
+        bool('bgEnvLight', 'Lights shiny objects', false, { when: worldOn }),
+    ],
+};
+
+// The Background's own grade: on the world it draws (a sky, a 360\u00b0 picture
+// or HDRI), as it is seen and as it lights and is reflected in shiny objects.
+const BACKGROUND_GRADE_GROUP = {
+    title: 'Background grade',
+    collapsed: true,
+    panel: 'grade',
+    when: worldOn,
+    hint: 'Grades the Background\u2019s world (a sky, a 360\u00b0 picture or HDRI): as it is seen behind everything, and (with Lights shiny objects) its light and reflections in them. An HDRI\u2019s brights past white keep their strength: the grade colours them without clipping them.',
+    params: PICTURE_GRADE.map((d) => (d.key === 'gradeOn' ? { ...d, label: 'Grade the background' } : d)),
+};
+
 const VISIBLE = bool('visible', 'Visible', true);
 const DEPTH_LAYER = select('depthLayer', 'Layer', [['front', 'In front of footage'], ['behind', 'Behind footage']], 'front');
 // What the take's mattes (its real objects, roto'd) do to it: as the take's
@@ -120,6 +206,17 @@ const PLACED_LAYER = [
     ], 'front'),
     MATTE_HOLD,
 ];
+// Text, pictures and visualizers: in the scene, placed as above; over the
+// frame (2D), one of the Layers, where only the mattes are left to say:
+// held off as the take's holdouts, hidden by every matte, or on top of
+// them (in its place in the Layers like everything else there).
+const inFrame = (p) => p.space === 'frame';
+const PATCH_LAYER = PLACED_LAYER.map((d) => ({ ...d, when: (p) => !inFrame(p) && (!d.when || d.when(p)) }));
+const FRAME_MATTE_HOLD = select('matteHold', 'Mattes', [
+    ['take', 'Behind the take\u2019s holdouts'],
+    ['hidden', 'Hidden behind every matte'],
+    ['over', 'On top (ignores the mattes)'],
+], 'take', { when: inFrame });
 
 // Wisps: ribbons streaming off a cloud's points (engine/wisps.js), for scan
 // points and point clouds alike. Distances are in the cloud's own units
@@ -238,6 +335,7 @@ const TEXT_EMIT_GROUP = {
 
 const transform = (range = 10, step = 0.005) => ({
     title: 'Transform',
+    hint: 'Stretch scales along its own axes (in Scale mode, the gizmo\u2019s axis handles set it); Scale scales it all.',
     params: [
         num('posX', 'Pos X', -range, range, step, 0),
         num('posY', 'Pos Y', -range, range, step, 0),
@@ -246,8 +344,12 @@ const transform = (range = 10, step = 0.005) => ({
         num('rotY', 'Rot Y', -180, 180, 0.5, 0),
         num('rotZ', 'Rot Z', -180, 180, 0.5, 0),
         num('scale', 'Scale', 0.01, 8, 0.01, 1, { swing: 0.3 }),
+        num('stretchX', 'Stretch X', 0.01, 10, 0.001, 1, { swing: 0.3 }),
+        num('stretchY', 'Stretch Y', 0.01, 10, 0.001, 1, { swing: 0.3 }),
+        num('stretchZ', 'Stretch Z', 0.01, 10, 0.001, 1, { swing: 0.3 }),
     ],
 });
+const STRETCH_KEYS = new Set(['scale', 'stretchX', 'stretchY', 'stretchZ']);
 
 // Move: on top of where something is placed, so a controller can move it
 // without changing where it is placed (the gizmo, its corners, its Transform).
@@ -584,7 +686,7 @@ export const OBJECT_TYPES = {
         gizmo: 'offset',
         defaults: {
             offsetX: 0, offsetY: 0, offsetZ: 0, rotX: 0, rotY: 0, rotZ: 0, scale: 1,
-            bgColor: '#000000', mattesOn: true, mattesOverHidden: false, occlude: false, focalScale: 1,
+            bgColor: '#000000', ...BACKGROUND_DEFAULTS, ...PICTURE_GRADE_DEFAULTS, mattesOn: true, mattesOverHidden: false, occlude: false, focalScale: 1,
         },
         groups: [
             {
@@ -610,7 +712,6 @@ export const OBJECT_TYPES = {
             {
                 title: 'Scene',
                 params: [
-                    color('bgColor', 'Backdrop', '#000000'),
                     bool('occlude', 'Hide behind scan', false, { when: (p) => !p.depthTake }),
                     bool('occlude', 'Hide behind the depth', false, { when: (p) => !!p.depthTake }),
                     bool('mattesOn', 'Use mattes (holdouts & windows)', true),
@@ -624,6 +725,8 @@ export const OBJECT_TYPES = {
                 collapsed: true,
                 hint: 'Saved with the take, not the project.',
             },
+            BACKGROUND_GROUP,
+            BACKGROUND_GRADE_GROUP,
             { title: 'Roto', custom: 'roto', collapsed: true },
         ],
     },
@@ -633,11 +736,8 @@ export const OBJECT_TYPES = {
         label: 'Stage',
         category: 'scene',
         unique: true,
-        defaults: { bgColor: '#000000' },
-        groups: [{
-            title: 'Stage',
-            params: [color('bgColor', 'Backdrop', '#000000')],
-        }],
+        defaults: { bgColor: '#000000', ...BACKGROUND_DEFAULTS, ...PICTURE_GRADE_DEFAULTS },
+        groups: [BACKGROUND_GROUP, BACKGROUND_GRADE_GROUP],
     },
 
     footage: {
@@ -659,6 +759,7 @@ export const OBJECT_TYPES = {
         defaults: {
             visible: false, depthLayer: 'front', colorMode: 'scan', color: '#f2f0e6', size: 1.6, opacity: 1,
             density: 0.6, attenuate: true, react: 0,
+            ...PICTURE_GRADE_DEFAULTS,
             ...PULSE_DEFAULTS,
             ...OVERLAY_DEFAULTS,
             ...SIM_DEFAULTS,
@@ -679,6 +780,7 @@ export const OBJECT_TYPES = {
                     ...LAYER,
                 ],
             },
+            { title: 'Grade', panel: 'grade', hint: GRADE_HINT, params: PICTURE_GRADE },
             ...PULSE_GROUPS,
             OVERLAY_GROUP,
             EMIT_GROUP,
@@ -694,6 +796,8 @@ export const OBJECT_TYPES = {
         defaults: {
             visible: false, depthLayer: 'front', shading: 'matte', color: '#2b4bdf', opacity: 1, meshSource: 'shared',
             occludeSource: 'drawn', shadowSource: 'drawn', glowSource: 'drawn',
+            meshNormals: 'scan', meshDetail: 0, meshRelax: 0,
+            ...PICTURE_GRADE_DEFAULTS,
         },
         groups: [{
             title: 'Mesh',
@@ -706,6 +810,14 @@ export const OBJECT_TYPES = {
                 ...LAYER,
             ],
         }, {
+            title: 'Surface',
+            hint: 'How smooth it is drawn (engine/scanSmooth.js). Normals: smooth joins the scan\u2019s pieces across their texture seams, so it shades as one surface instead of in patches; as the scan keeps the seams; faceted shades each triangle flat. Detail splits every triangle in four (each step), rounding its outline while the scan\u2019s own points stay where they are, so it still sits on the footage (up to 3 million triangles). Relax irons out bumps, but moves the surface a little. Mesh edits are made on the scan as it is; what is drawn follows them. A big scan takes a moment to remake.',
+            params: [
+                select('meshNormals', 'Normals', [['scan', 'As the scan (seams show)'], ['smooth', 'Smooth (across seams)'], ['faceted', 'Faceted']], 'scan'),
+                num('meshDetail', 'Detail', 0, 3, 1, 0, { rebuilds: true }),
+                num('meshRelax', 'Relax', 0, 30, 1, 0, { rebuilds: true }),
+            ],
+        }, { title: 'Grade', panel: 'grade', hint: GRADE_HINT, params: PICTURE_GRADE }, {
             title: 'Versions',
             hint: 'Which version of the mesh each part uses: one with its holes filled can hide what\u2019s behind it, or catch shadows and glow, while what\u2019s drawn is the scan as it was. Hiding also counts for windows and text that hide behind the scan.',
             params: [
@@ -766,6 +878,7 @@ export const OBJECT_TYPES = {
             paletteNear: '#ffe9b0', paletteMid: '#d04a8a', paletteFar: '#0a0a2a',
             size: 1.6, opacity: 1, density: 0.5, attenuate: true,
             depthAmount: 1, edgeCutOn: false, edgeTolerance: 0.06, nearCut: 0, farCut: 0, react: 0,
+            ...PICTURE_GRADE_DEFAULTS,
             ...PULSE_DEFAULTS,
             ...OVERLAY_DEFAULTS,
             ...SIM_DEFAULTS,
@@ -801,6 +914,7 @@ export const OBJECT_TYPES = {
                     num('farCut', 'Drop farther than (m)', 0, 1000, 0.1, 0),
                 ],
             },
+            { title: 'Grade', panel: 'grade', hint: 'The video\u2019s grade, on what the points draw as they are seen (from the footage, the colour map or a solid colour).', params: PICTURE_GRADE },
             ...PULSE_GROUPS,
             { ...OVERLAY_GROUP, hint: 'Against the footage: swell grows the points about the camera, the offsets slide them.' },
             EMIT_GROUP,
@@ -937,7 +1051,7 @@ export const OBJECT_TYPES = {
                 hint: 'Used when there is no recorded path.',
                 collapsed: true,
                 when: (p) => p.source !== 'solve',
-                params: transform(20, 0.01).params.filter((p) => p.key !== 'scale'),
+                params: transform(20, 0.01).params.filter((p) => !STRETCH_KEYS.has(p.key)),
             },
         ],
     },
@@ -1130,7 +1244,7 @@ export const OBJECT_TYPES = {
         category: 'placed',
         gizmo: 'transform',
         // The meowog cat's look (CAT_LOOK), which catches no glow.
-        defaults: { ...CAT_DEFAULTS, ...MODEL_EXTRA_DEFAULTS, glowCatch: 0, visible: true },
+        defaults: { ...CAT_DEFAULTS, ...MODEL_EXTRA_DEFAULTS, ...ZZZ_DEFAULTS, glowCatch: 0, visible: true },
         groups: [
             {
                 ...transform(10, 0.005),
@@ -1167,7 +1281,7 @@ export const OBJECT_TYPES = {
             { title: 'Pose', custom: 'pose' },
             {
                 title: 'Pose blend',
-                hint: 'From one pose to another: Mix 0 is the first, 1 the second. Link Mix to a controller to move between them. Sulk and Type set his top half only.',
+                hint: 'From one pose to another: Mix 0 is the first, 1 the second. Link Mix to a controller to move between them. Sulk and Type set his top half only. Sleep lies him down: turn on Rest on the floor (Motion) with it.',
                 params: [
                     bool('poseBlend', 'Blend poses', false),
                     select('poseFrom', 'From', CAT_BLEND_MENU, 'own', { when: (p) => p.poseBlend }),
@@ -1184,7 +1298,29 @@ export const OBJECT_TYPES = {
                     num('animSpeed', 'Speed', 0, 4, 0.01, 1),
                     num('animFade', 'Fade (s)', 0, 2, 0.01, 0.3, { rebuilds: true }),
                     num('hipDrop', 'Sink hips', 0, 1, 0.01, 0),
+                    bool('ground', 'Rest on the floor', false),
                     num('breathe', 'Breathing', 0, 2, 0.01, 0),
+                ],
+            },
+            {
+                title: 'Sleep Z\u2019s',
+                hint: 'Letters floating up off his head in an S, each shrinking away to nothing as it climbs. Size, rise, S width, drift and where they start are shares of his height. Drift leans them off to one side (negative: the other). Pairs with the Sleep pose, but any pose can have them.',
+                params: [
+                    bool('zzzOn', 'Show Z\u2019s', ZZZ_DEFAULTS.zzzOn),
+                    string('zzzText', 'Letter', ZZZ_DEFAULTS.zzzText, { when: (p) => p.zzzOn }),
+                    select('zzzFont', 'Font', FONTS.map(([id, label]) => [id, label]), ZZZ_DEFAULTS.zzzFont, { when: (p) => p.zzzOn }),
+                    string('zzzFontCustom', 'Font name', '', { when: (p) => p.zzzOn && p.zzzFont === 'custom' }),
+                    bool('zzzBold', 'Bold', ZZZ_DEFAULTS.zzzBold, { when: (p) => p.zzzOn }),
+                    color('zzzColor', 'Colour', ZZZ_DEFAULTS.zzzColor, { when: (p) => p.zzzOn }),
+                    num('zzzSize', 'Size', 0.02, 1, 0.005, ZZZ_DEFAULTS.zzzSize, { when: (p) => p.zzzOn }),
+                    num('zzzEvery', 'One every (s)', 0.1, 5, 0.05, ZZZ_DEFAULTS.zzzEvery, { when: (p) => p.zzzOn }),
+                    num('zzzLife', 'Each lasts (s)', 0.3, 8, 0.05, ZZZ_DEFAULTS.zzzLife, { when: (p) => p.zzzOn }),
+                    num('zzzRise', 'Rise', 0, 3, 0.01, ZZZ_DEFAULTS.zzzRise, { when: (p) => p.zzzOn }),
+                    num('zzzSway', 'S width', 0, 1, 0.005, ZZZ_DEFAULTS.zzzSway, { when: (p) => p.zzzOn }),
+                    num('zzzDrift', 'Drift', -1.5, 1.5, 0.01, ZZZ_DEFAULTS.zzzDrift, { when: (p) => p.zzzOn }),
+                    num('zzzTilt', 'Lean (\u00b0)', 0, 45, 0.5, ZZZ_DEFAULTS.zzzTilt, { when: (p) => p.zzzOn }),
+                    num('zzzX', 'Start across', -1, 1, 0.005, ZZZ_DEFAULTS.zzzX, { when: (p) => p.zzzOn }),
+                    num('zzzY', 'Start up', -0.5, 1.5, 0.005, ZZZ_DEFAULTS.zzzY, { when: (p) => p.zzzOn }),
                 ],
             },
             {
@@ -1313,26 +1449,26 @@ export const OBJECT_TYPES = {
             {
                 ...transform(10, 0.005),
                 hint: 'Stretch scales along the shape’s own axes (the gizmo’s axis handles set it); Scale scales it all.',
-                params: [
-                    ...transform(10, 0.005).params,
-                    num('stretchX', 'Stretch X', 0.01, 10, 0.001, 1),
-                    num('stretchY', 'Stretch Y', 0.01, 10, 0.001, 1),
-                    num('stretchZ', 'Stretch Z', 0.01, 10, 0.001, 1),
-                ],
             },
             {
                 title: 'Look',
                 when: shapeSolid,
                 params: [
-                    select('shading', 'Shading', [['lit', 'Lit by the sun'], ['flat', 'Flat colour'], ['normal', 'Normals']], 'lit'),
-                    color('color', 'Colour', '#d8d8d8', { when: (p) => p.shading !== 'normal' }),
+                    select('shading', 'Shading', [['lit', 'Lit by the sun'], ['flat', 'Flat colour'], ['normal', 'Normals'], ['glass', 'Glass']], 'lit'),
+                    color('color', 'Colour', '#d8d8d8', { when: (p) => p.shading !== 'normal' && p.shading !== 'glass' }),
                     num('roughness', 'Roughness', 0, 1, 0.01, 0.6, { when: (p) => p.shading === 'lit' }),
                     bool('wireframe', 'Wireframe', false),
                     OPACITY,
-                    bool('castShadow', 'Casts a shadow', true),
+                    bool('castShadow', 'Casts a shadow', true, { when: (p) => p.shading !== 'glass' }),
                     bool('receiveShadow', 'Takes shadows', true, { when: (p) => p.shading === 'lit' }),
                     ...PLACED_LAYER,
                 ],
+            },
+            {
+                title: 'Glass',
+                when: (p) => shapeSolid(p) && p.shading === 'glass',
+                hint: GLASS_HINT,
+                params: glassParams(undefined, false),
             },
             {
                 title: 'Stand-in',
@@ -1342,6 +1478,67 @@ export const OBJECT_TYPES = {
                     bool('catchShadows', 'Catches shadows', false),
                     bool('windowCut', 'Cut by windows that cut the scan', true),
                     bool('showGuide', 'Outline while editing', true, { rebuilds: true }),
+                ],
+            },
+        ],
+    },
+
+    // A 3D model of your own (engine/modelObject.js): a GLB, glTF, FBX, OBJ,
+    // STL, PLY, USDZ, Collada, 3MF or 3DS file, uploaded and kept in this browser.
+    model: {
+        label: 'Model',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: {
+            visible: true, src: null, files: {}, fitSize: true, size: 1, origin: 'base',
+            look: 'own', color: '#d8d8d8', roughness: 0.6, metalness: 0, wireframe: false, doubleSided: false, pointSize: 0.01,
+            opacity: 1, castShadow: true, receiveShadow: true, depthLayer: 'front',
+            animOn: true, anim: '', animRate: 1, animOffset: 0, animLoop: true,
+            ...GLASS_DEFAULTS,
+        },
+        groups: [
+            {
+                title: 'Model',
+                custom: 'modelFile',
+                params: [
+                    VISIBLE,
+                    bool('fitSize', 'Fit to a size', true),
+                    num('size', 'Largest side', 0.01, 20, 0.005, 1, { when: (p) => p.fitSize !== false, swing: 0.5 }),
+                    select('origin', 'Origin', [['base', 'Its base (stands on it)'], ['centre', 'Its middle'], ['own', 'As it was made']], 'base'),
+                ],
+            },
+            transform(10, 0.005),
+            {
+                title: 'Look',
+                params: [
+                    select('look', 'Materials', MODEL_LOOKS, 'own'),
+                    color('color', 'Colour', '#d8d8d8', { when: (p) => ['lit', 'flat'].includes(p.look) }),
+                    num('roughness', 'Roughness', 0, 1, 0.01, 0.6, { when: (p) => p.look === 'lit' }),
+                    num('metalness', 'Metalness', 0, 1, 0.01, 0, { when: (p) => p.look === 'lit' }),
+                    bool('doubleSided', 'Both sides of every face', false, { when: (p) => (p.look || 'own') === 'own' }),
+                    num('pointSize', 'Point size', 0.0005, 0.2, 0.0005, 0.01),
+                    bool('wireframe', 'Wireframe', false),
+                    OPACITY,
+                    bool('castShadow', 'Casts a shadow', true, { when: (p) => p.look !== 'glass' }),
+                    bool('receiveShadow', 'Takes shadows', true, { when: (p) => (p.look || 'own') === 'own' || p.look === 'lit' }),
+                    ...PLACED_LAYER,
+                ],
+            },
+            {
+                title: 'Glass',
+                when: (p) => p.look === 'glass',
+                hint: GLASS_HINT,
+                params: glassParams(undefined, false),
+            },
+            {
+                title: 'Animation',
+                custom: 'modelAnim',
+                hint: 'Its own animation (a GLB\u2019s, an FBX\u2019s or a Collada file\u2019s), on the timeline\u2019s clock: a frame exports as it previews.',
+                params: [
+                    bool('animOn', 'Play', true),
+                    num('animRate', 'Speed', -4, 4, 0.01, 1, { when: (p) => p.animOn !== false }),
+                    num('animOffset', 'Start at (s)', -60, 60, 0.01, 0, { when: (p) => p.animOn !== false }),
+                    bool('animLoop', 'Loop', true, { when: (p) => p.animOn !== false }),
                 ],
             },
         ],
@@ -1507,7 +1704,7 @@ export const OBJECT_TYPES = {
         groups: [
             {
                 title: 'Placement',
-                hint: 'In the frame: X and Y place its centre (0 to 1); width and height are fractions of the frame. In the frame it is one of the Layers, with the effects: where it is among them (drag it there, or ] and [) says what is over it and what works on it.',
+                hint: 'In the frame: X and Y place its centre (0 to 1); width and height are fractions of the frame (its box: the text is laid out in it). Stretch pulls what it draws, letters and all, across or up (in the scene, about its middle, along its own width and height; its corners stay as they are); on the frame, its box\u2019s Warp mode moves each corner on its own. In the frame it is one of the Layers, with the effects: where it is among them (drag it there, or ] and [) says what is over it and what works on it. Mattes: the take\u2019s roto\u2019d real objects can still cover it (as its holdouts, or every matte); On top ignores them, so only the Layers order counts.',
                 params: [
                     select('space', 'Placed in', [['scene', 'The scene (3D)'], ['frame', 'The frame (2D)']], 'scene'),
                     num('frameX', 'X', -0.5, 1.5, 0.001, 0.5, { when: (p) => p.space === 'frame' }),
@@ -1515,6 +1712,9 @@ export const OBJECT_TYPES = {
                     num('frameW', 'Width', 0.01, 2, 0.001, 0.5, { when: (p) => p.space === 'frame' }),
                     num('frameH', 'Height', 0.01, 2, 0.001, 0.12, { when: (p) => p.space === 'frame' }),
                     num('frameRot', 'Rotate', -180, 180, 0.5, 0, { when: (p) => p.space === 'frame' }),
+                    num('frameStretchX', 'Stretch across', 0.05, 8, 0.001, 1, { swing: 0.5 }),
+                    num('frameStretchY', 'Stretch up', 0.05, 8, 0.001, 1, { swing: 0.5 }),
+                    FRAME_MATTE_HOLD,
                     bool('faceCamera', 'Face the camera', false, { rebuilds: true, when: (p) => p.space !== 'frame' }),
                 ],
             },
@@ -1576,9 +1776,11 @@ export const OBJECT_TYPES = {
                     bool('lit', 'Lit by the sun', false, { when: (p) => p.space !== 'frame' }),
                     bool('castShadow', 'Casts a shadow', false, { when: (p) => p.space !== 'frame' }),
                     bool('hideBehindScan', 'Hide behind the scan', false, { when: (p) => p.space !== 'frame' }),
-                    ...PLACED_LAYER,
+                    ...PATCH_LAYER,
                 ],
             },
+            EXTRUDE_GROUP,
+            PATCH_GLASS_GROUP,
             TEXT_EMIT_GROUP,
             ON_SCAN_GROUP,
         ],
@@ -2293,7 +2495,7 @@ OBJECT_TYPES.blobs = {
                     VISIBLE,
                 ],
             },
-            ...T.groups.filter((g) => ['Surface', 'Box', 'Light & shadow', 'On the scan'].includes(g.title)),
+            ...T.groups.filter((g) => ['Surface', 'Box', 'Light & shadow', 'Depth', 'Glass', 'On the scan'].includes(g.title)),
         ],
     };
 }
@@ -2325,6 +2527,10 @@ OBJECT_TYPES.blobs = {
             fontFamily: 'mono',
             weight: 500,
             resolution: 512,
+            extrude: 0,
+            extrudeGrow: 'back',
+            extrudeShade: 0.55,
+            extrudeFade: 0,
         },
         groups: [
             ...T.groups.filter((g) => ['Placement', 'Corners', 'Move'].includes(g.title)),
@@ -2336,6 +2542,60 @@ OBJECT_TYPES.blobs = {
                     OPACITY,
                     select('blend', 'Blend', TEXT_BLENDS, 'normal'),
                     VISIBLE,
+                ],
+            },
+            {
+                title: 'Sample breakdown',
+                when: is('breakdown'),
+                custom: 'breakdownRows',
+                hint: 'A row per original: its whole waveform, the parts sampled lit, a playhead where each is playing. Its clip on the timeline moves the playhead, or set the time here (a controller can drive it).',
+                params: [
+                    select('bdClock', 'Time from', [['clip', 'Its clip on the timeline'], ['manual', 'Time, set here']], 'clip'),
+                    num('bdTime', 'Time (s)', 0, 600, 0.001, 0, { when: (p) => p.bdClock === 'manual' }),
+                    num('bdOffset', 'Offset (s)', -60, 60, 0.001, 0),
+                    select('bdRows', 'Rows', [['shown', 'Those shown'], ['used', 'Those it samples'], ['playing', 'The one playing now']], 'shown'),
+                ],
+            },
+            {
+                title: 'Waveforms',
+                when: is('breakdown'),
+                hint: 'Shows: the whole original, only the part it samples (its first sampled moment to its last, with a margin either side), or from and to set here (To 0 is the end). Span 0 shows all of that; more, that many seconds of it about where it plays. Widths are pixels of the box drawn 1024 tall.',
+                params: [
+                    select('bdRange', 'Shows', [['whole', 'The whole original'], ['used', 'Only the part it samples'], ['set', 'From and to, set here']], 'whole'),
+                    num('bdPad', 'Margin (s)', 0, 10, 0.01, 0.1, { when: (p) => p.bdRange === 'used' }),
+                    num('bdFrom', 'From (s)', 0, 600, 0.001, 0, { when: (p) => p.bdRange === 'set' }),
+                    num('bdTo', 'To (s)', 0, 600, 0.001, 0, { when: (p) => p.bdRange === 'set' }),
+                    select('bdWave', 'Drawn as', [['mirror', 'A filled outline'], ['bars', 'Bars']], 'mirror'),
+                    select('bdShape', 'Follows', [['peak', 'Peaks'], ['rms', 'Loudness (RMS)']], 'peak'),
+                    num('bdColumn', 'Detail (px)', 0.5, 40, 0.1, 2),
+                    num('bdBarGap', 'Bar gap', 0, 0.95, 0.01, 0.3, { when: (p) => p.bdWave === 'bars' }),
+                    num('bdHeight', 'Height', 0.05, 1, 0.01, 0.9),
+                    num('bdGain', 'Gain', 0, 8, 0.01, 1),
+                    num('bdRowGap', 'Row gap', 0, 4, 0.01, 0.6),
+                    num('bdSpan', 'Span (s)', 0, 600, 0.1, 0),
+                    num('bdJoin', 'Join parts within (s)', 0, 2, 0.01, 0.05),
+                ],
+            },
+            {
+                title: 'Lit',
+                when: is('breakdown'),
+                params: [
+                    select('bdColorBy', 'Colour by', [['region', 'Each part'], ['match', 'Each match'], ['source', 'Original'], ['one', 'One colour']], 'region'),
+                    color('bdColor', 'Colour', '#e2c23e', { when: (p) => p.bdColorBy === 'one' }),
+                    color('bdBase', 'Unsampled', '#4a4a4a'),
+                    num('bdBaseOpacity', 'Unsampled opacity', 0, 1, 0.01, 1),
+                    select('bdLit', 'Lit', [['all', 'Every part, always'], ['heard', 'As it is heard'], ['playing', 'The part playing']], 'all'),
+                    num('bdDim', 'Unlit parts', 0, 1, 0.01, 0.35, { when: (p) => p.bdLit && p.bdLit !== 'all' }),
+                    num('bdGlow', 'Playing part glows', 0, 1, 0.01, 0.25),
+                    bool('bdPlayhead', 'Playhead', true),
+                    color('bdHeadColor', 'Playhead colour', '#ffffff', { when: (p) => p.bdPlayhead !== false }),
+                    num('bdHeadWidth', 'Playhead width', 0.5, 40, 0.1, 5, { when: (p) => p.bdPlayhead !== false }),
+                    num('bdHeadHeight', 'Playhead height', 0.05, 1, 0.01, 0.7, { when: (p) => p.bdPlayhead !== false }),
+                    bool('bdLabels', 'Names', false),
+                    num('bdLabelSize', 'Name size', 0.005, 0.2, 0.001, 0.035, { when: (p) => p.bdLabels }),
+                    color('bdLabelColor', 'Name colour', '#ffffff', { when: (p) => p.bdLabels }),
+                    num('bdLabelOpacity', 'Name opacity', 0, 1, 0.01, 0.7, { when: (p) => p.bdLabels }),
+                    select('fontFamily', 'Font', FONTS.map(([id, label]) => [id, label]), 'mono', { when: (p) => p.bdLabels }),
                 ],
             },
             {
@@ -2396,6 +2656,7 @@ OBJECT_TYPES.blobs = {
             },
             {
                 title: 'Colour',
+                when: (p) => !is('breakdown')(p),
                 params: [
                     select('palette', 'Colours', METER_PALETTES, 'duo', { when: is('spectrogram') }),
                     select('colorMode', 'Colour', [...COLOR_MODES, ['bands', 'By lows, mids and highs']], 'solid', { when: is('waveform') }),
@@ -2413,6 +2674,7 @@ OBJECT_TYPES.blobs = {
             {
                 title: 'Scale',
                 collapsed: true,
+                when: (p) => !is('breakdown')(p),
                 params: [
                     bool('gridOn', 'Grid', true),
                     color('gridColor', 'Grid colour', '#ffffff', { when: (p) => p.gridOn }),
@@ -2441,7 +2703,8 @@ OBJECT_TYPES.blobs = {
                     num('resolution', 'Min sharpness (px)', 128, 1440, 32, 512, { rebuilds: true }),
                 ],
             },
-            ...T.groups.filter((g) => ['Surface', 'Light & shadow'].includes(g.title)),
+            EXTRUDE_GROUP,
+            ...T.groups.filter((g) => ['Surface', 'Light & shadow', 'Glass'].includes(g.title)),
             { ...TEXT_EMIT_GROUP, hint: 'What it draws lights meshes, props, models and shapes near it, in its own colours, as if it glowed.' },
             ON_SCAN_GROUP,
         ],
@@ -2511,21 +2774,67 @@ export const isPatchType = (type) => type === 'text' || type === 'image' || type
 
 /** What the Add menu offers, by section. */
 export const ADDABLE = {
-    placed: ['cloud', 'curve', 'equation', 'spline', 'soundSpline', 'manifold', 'protagonist', 'sackboy', 'cat', 'prop', 'shape', 'window', 'text', 'image', 'meter'],
+    placed: ['cloud', 'curve', 'equation', 'spline', 'soundSpline', 'manifold', 'protagonist', 'sackboy', 'cat', 'prop', 'model', 'shape', 'window', 'text', 'image', 'meter'],
     camera: ['camera'],
     effect: ['glow', 'haze', 'grade', 'grain', 'flare', 'distort', 'chromatic', 'motionblur', 'quadtree', 'pixelsort', 'blobs', 'lines'],
 };
 
 // Parameters of the timeline's tracks, linkable like any object's: cutting
 // between parallel videos is each track's visibility linked to a Switch.
+// A video track's Crop, Frame and Blend & key (engine/videoFrame.js): a
+// take or stage on it is cropped (a reframe, the 3D with the footage); a
+// plain video over it is also placed, keyed and blended.
+const keyed = (p) => (p.keyMode || 'off') !== 'off';
 export const TRACK_PARAMS = [
     bool('visible', 'Visible', true),
     num('opacity', 'Opacity', 0, 1, 0.01, 1),
+    num('cropL', 'Left', 0, 0.99, 0.001, 0, { group: 'Crop', swing: 0.25 }),
+    num('cropR', 'Right', 0, 0.99, 0.001, 0, { group: 'Crop', swing: 0.25 }),
+    num('cropT', 'Top', 0, 0.99, 0.001, 0, { group: 'Crop', swing: 0.25 }),
+    num('cropB', 'Bottom', 0, 0.99, 0.001, 0, { group: 'Crop', swing: 0.25 }),
+    select('cropFill', 'What is left', [['fill', 'Fills its box (as Fit says)'], ['keep', 'Stays in place, edges cut']], 'fill', { group: 'Crop' }),
+    num('cropFeather', 'Soft edge', 0, 0.5, 0.001, 0, { group: 'Crop', swing: 0.1 }),
+    select('basePicture', 'Picture', BASE_PICTURES, 'output', { group: 'Frame' }),
+    num('picW', 'Width (px)', 16, 8192, 1, 1920, { group: 'Frame', when: (p) => p.basePicture === 'set', rebuilds: true }),
+    num('picH', 'Height (px)', 16, 8192, 1, 1080, { group: 'Frame', when: (p) => p.basePicture === 'set', rebuilds: true }),
+    color('canvasColor', 'Background', '#000000', { group: 'Frame' }),
+    select('fit', 'Fit', TRACK_FITS, 'cover', { group: 'Frame' }),
+    num('frameScale', 'Scale', 0, 4, 0.001, 1, { group: 'Frame', swing: 0.5 }),
+    num('frameX', 'X', -0.5, 1.5, 0.001, 0.5, { group: 'Frame' }),
+    num('frameY', 'Y', -0.5, 1.5, 0.001, 0.5, { group: 'Frame' }),
+    num('frameRot', 'Rotate', -180, 180, 0.5, 0, { group: 'Frame' }),
+    bool('mirror', 'Mirror', false, { group: 'Frame' }),
+    select('blend', 'Blend', TRACK_BLENDS, 'normal', { group: 'Blend' }),
+    select('keyMode', 'Key', TRACK_KEYS, 'off', { group: 'Blend' }),
+    color('keyColor', 'Key colour', '#00ff00', { group: 'Blend', when: (p) => p.keyMode === 'chroma' }),
+    num('keyTol', 'Tolerance', 0, 1, 0.001, 0.25, { group: 'Blend', when: keyed, swing: 0.2 }),
+    num('keySoft', 'Softness', 0, 1, 0.001, 0.1, { group: 'Blend', when: keyed, swing: 0.2 }),
+    num('keySpill', 'Spill', 0, 1, 0.01, 0.5, { group: 'Blend', when: (p) => p.keyMode === 'chroma' }),
     ...PICTURE_GRADE.map((d) => ({ ...d, group: 'Grade' })),
+];
+/** The track inspector's groups of TRACK_PARAMS (the rest, Visible and Opacity, above them). */
+export const TRACK_GROUPS = [
+    {
+        id: 'Crop',
+        title: 'Crop',
+        hint: 'Fractions of the picture cut off each side. Under everything, a take\u2019s or stage\u2019s picture is the frame as its camera shows it: the 3D, footage, mattes and depth map are cropped together (drawn as sharp as ever), and 2D over the frame stays put. What is left fills its box (as Fit says), or stays where it was with the edges cut off; Soft edge fades its edges. Where the picture no longer covers the frame, the take\u2019s or stage\u2019s backdrop shows.',
+    },
+    {
+        id: 'Frame',
+        title: 'Frame',
+        hint: 'Picture (a take or stage under everything): the output\u2019s shape, or a picture of its own, the take\u2019s resolution (all of its footage) or one set here, that its camera films at and that is placed on the output like a video, Background showing around it. Fit sizes it to the frame (Fill crops to cover it, Fit inside shows it all, Its own size puts its pixels on the output\u2019s); then Scale, its middle at X / Y (0..1 across and down) and Rotate. A video over the take is placed the same way.',
+    },
+    {
+        id: 'Blend',
+        title: 'Blend & key',
+        hint: 'How a plain video over the take is laid on what is below it (in linear light), and what of it is see-through: luma keys clear the dark (or bright) parts, a chroma key one colour (pick a screen\u2019s green or blue), Spill taking that colour out of the edges and reflections left.',
+    },
 ];
 export const AUDIO_TRACK_PARAMS = [
     bool('visible', 'Audible', true),
     num('gain', 'Gain', 0, 2, 0.01, 1, { rebuilds: true }),
+    // What the controllers (kick, bands) and visualizers hear of it: its own level, apart from Gain.
+    num('vizGain', 'Visualizer gain', 0, 4, 0.01, 1, { rebuilds: true }),
 ];
 
 /** Every parameter definition of a type, flattened, by key. */

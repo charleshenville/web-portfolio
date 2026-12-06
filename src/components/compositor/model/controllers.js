@@ -22,7 +22,9 @@
 //            a text variable shows the one it is on (and anything that can
 //            follow a switch can follow it).
 //   expr     two inputs, A and B, combined (A + B, A × B, min, …), scaled,
-//            offset and held to 0..1. An input is any other controller (an
+//            offset and clipped to 0..1 (or, with Clip off, left as it is or
+//            normalized: the range it can reach stretched onto 0..1). An
+//            input is any other controller (an
 //            Expression too), or a constant; a switch input (Switch, Text,
 //            Logic) gives one value when in a chosen state and another when
 //            not, 1 and 0 unless changed (0.8 and 0.2, say).
@@ -34,7 +36,85 @@ import {
     EASES, ease, segmentEase,
 } from './easing';
 
-export const CONTROLLER_COLORS = ['#ecebe6', '#e8553d', '#e8c547', '#6fd3ff', '#9b7bff', '#5fd39a', '#ff7bd0', '#ffb347'];
+// The one palette every controller, switch state and keyframe lane is
+// coloured from: deep and light blues, greens, whites, and (now and then) a
+// deep purple, so the lanes read as one set. New controllers take them in
+// turn; a project made with the old colours has each moved onto its nearest.
+export const CONTROLLER_COLORS = [
+    '#e9f2fb', // white
+    '#5b9cf5', // blue
+    '#3fcf98', // green
+    '#8ccff5', // light blue
+    '#a8e6c4', // light green
+    '#7fa6ff', // periwinkle blue
+    '#c4e1ff', // ice
+    '#6fe0b6', // sea green
+    '#a58bff', // purple, the occasional one
+];
+// Every one at least 5:1 against the dark UI (#111), so lanes, swatches and keys read on it.
+// The colours before it, onto theirs here: the first palette's (the stock
+// controllers kept apart as they were), and this one's own darker first cut.
+const OLD_COLORS = {
+    '#ecebe6': '#e9f2fb', '#e8553d': '#5b9cf5', '#e8c547': '#3fcf98', '#6fd3ff': '#8ccff5',
+    '#9b7bff': '#a58bff', '#5fd39a': '#6fe0b6', '#ff7bd0': '#7fa6ff', '#ffb347': '#a8e6c4',
+    '#2f6fd6': '#5b9cf5', '#2a9d74': '#3fcf98', '#1d4796': '#7fa6ff', '#5fc4a0': '#6fe0b6', '#5b3fb8': '#a58bff',
+};
+
+/** Colour `c` (any hex) as one of the palette's: itself, its old counterpart, or the nearest. */
+export function paletteColor(c) {
+    const hex = String(c || '').toLowerCase();
+    if (CONTROLLER_COLORS.includes(hex)) return hex;
+    if (OLD_COLORS[hex]) return OLD_COLORS[hex];
+    const rgb = (h) => {
+        const m = /^#?([0-9a-f]{6})$/.exec(h);
+        if (!m) return null;
+        const n = parseInt(m[1], 16);
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    };
+    const a = rgb(hex);
+    if (!a) return CONTROLLER_COLORS[0];
+    let best = CONTROLLER_COLORS[0];
+    let bd = Infinity;
+    CONTROLLER_COLORS.forEach((p) => {
+        const b = rgb(p);
+        const d = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+        if (d < bd) { bd = d; best = p; }
+    });
+    return best;
+}
+
+/** The palette's colour for the `n`th new controller. */
+export const nthColor = (n) => CONTROLLER_COLORS[((n % CONTROLLER_COLORS.length) + CONTROLLER_COLORS.length) % CONTROLLER_COLORS.length];
+
+/**
+ * The states of a Switch a link (or a logic or expression input) is on in:
+ * its `states` (several), else its one `state`, else `dflt` (none if null).
+ */
+export function statesOf(x, dflt = null) {
+    if (Array.isArray(x?.states)) {
+        const list = x.states.filter(Number.isInteger);
+        if (list.length) return list;
+    }
+    if (Number.isInteger(x?.state)) return [x.state];
+    return Number.isInteger(dflt) ? [dflt] : [];
+}
+
+/**
+ * `x` on in the states `list`: `state` the first (so anything that only knows
+ * one still reads one of them), `states` all of them when there are several.
+ */
+export function withStates(x, list) {
+    const sorted = Array.from(new Set(list.filter(Number.isInteger))).sort((a, b) => a - b);
+    const { states, ...rest } = x; // eslint-disable-line no-unused-vars
+    if (!sorted.length) return rest;
+    return sorted.length > 1 ? { ...rest, state: sorted[0], states: sorted } : { ...rest, state: sorted[0] };
+}
+
+// A switch's states in its lane, from the same palette: state 0 (off) a deep
+// steel blue (dimmest, still clear on the dark UI), the rest in turn, by index alone so adding a state never recolours
+// the cuts already there.
+const STATE_COLORS = ['#5b9cf5', '#3fcf98', '#8ccff5', '#a8e6c4', '#a58bff', '#e9f2fb', '#7fa6ff', '#6fe0b6', '#c4e1ff'];
+export const stateColor = (i) => (i <= 0 ? '#5d86b8' : STATE_COLORS[(i - 1) % STATE_COLORS.length]);
 
 const num = (key, label, min, max, step, def, extra = {}) => ({ key, label, type: 'number', min, max, step, def, ...extra });
 
@@ -139,6 +219,10 @@ export const CONTROLLER_TYPES = {
             },
             num('gain', 'Then \u00d7', -4, 4, 0.01, 1),
             num('offset', 'Then +', -2, 2, 0.01, 0),
+            { key: 'clip', label: 'Clip to 0\u20131', type: 'bool', def: true },
+            {
+                key: 'normalize', label: 'Normalize to 0\u20131', type: 'bool', def: false, when: (p) => p.clip === false,
+            },
         ],
     },
     logic: {
@@ -193,16 +277,28 @@ export function exprInput(controller, value = 0.5, state = 1) {
     };
 }
 
-/** The controllers a new project starts with: whatever drove the old tools. */
+// What an audio track's own controllers can be: a kick and three bands.
+export const TRACK_LISTENERS = [
+    { key: 'kick', label: 'Kick', type: 'kick', color: '#e9f2fb' },
+    { key: 'lows', label: 'Lows', type: 'band', color: '#5b9cf5', params: { low: 30, high: 150 } },
+    { key: 'mids', label: 'Mids', type: 'band', color: '#3fcf98', params: { low: 250, high: 2000 } },
+    { key: 'highs', label: 'Highs', type: 'band', color: '#8ccff5', params: { low: 5000, high: 16000, release: 0.15 } },
+];
+
+/**
+ * Audio track `track`'s own controllers (those of TRACK_LISTENERS whose
+ * keys are in `keys`), listening to it alone, in its group `groupId`.
+ */
+export function trackControllers(nextId, track, keys = TRACK_LISTENERS.map((l) => l.key), groupId = null) {
+    return TRACK_LISTENERS.filter((l) => keys.includes(l.key)).map((l) => makeController(nextId(), l.type, {
+        name: l.label, color: l.color, params: l.params || {}, track: track.id, ...(groupId ? { group: groupId } : {}),
+    }));
+}
+
+/** The controllers a new project starts with, besides its audio track's own: a pulse on the beat. */
 export function stockControllers(nextId) {
-    return [
-        makeController(nextId(), 'kick', { name: 'Kick', color: '#ecebe6' }),
-        makeController(nextId(), 'band', { name: 'Lows', color: '#e8553d', params: { low: 30, high: 150 } }),
-        makeController(nextId(), 'band', { name: 'Mids', color: '#e8c547', params: { low: 250, high: 2000 } }),
-        makeController(nextId(), 'band', { name: 'Highs', color: '#6fd3ff', params: { low: 5000, high: 16000, release: 0.15 } }),
-        // Its tempo is the project's.
-        makeController(nextId(), 'lfo', { name: 'Pulse', color: '#9b7bff', params: { sync: 'bpm', bpm: null, beats: 1 } }),
-    ];
+    // Its tempo is the project's.
+    return [makeController(nextId(), 'lfo', { name: 'Pulse', color: '#a58bff', params: { sync: 'bpm', bpm: null, beats: 1 } })];
 }
 
 // ---- Evaluation -------------------------------------------------------------
@@ -353,7 +449,7 @@ export function logicAt(ctrl, t, lookup, seen = new Set()) {
         let v;
         if (isNumberInput(c)) v = compareInput(inp, numberAt(c, t, lookup, seen));
         // eslint-disable-next-line no-use-before-define
-        else if (isSwitch(c)) v = switchAt(c, t, lookup, seen) === (Number.isInteger(inp.state) ? inp.state : 1);
+        else if (isSwitch(c)) v = statesOf(inp, 1).includes(switchAt(c, t, lookup, seen));
         else return;
         if (inp.not) v = !v;
         count++;
@@ -381,9 +477,86 @@ export function switchAt(ctrl, t, lookup = null, seen = undefined) {
     return Math.max(0, Math.min((ctrl.states?.length || 1) - 1, s));
 }
 
+// The lowest and highest an Expression's op gives for inputs in [a0, a1]
+// and [b0, b1] (null where it has no bound: a divide by a B that can be 0).
+const corners = (f, a, b) => {
+    const v = [f(a[0], b[0]), f(a[0], b[1]), f(a[1], b[0]), f(a[1], b[1])];
+    return [Math.min(...v), Math.max(...v)];
+};
+const EXPR_RANGE = {
+    add: (a, b) => [a[0] + b[0], a[1] + b[1]],
+    sub: (a, b) => [a[0] - b[1], a[1] - b[0]],
+    mul: (a, b) => corners((x, y) => x * y, a, b),
+    div: (a, b) => (b[0] > 1e-6 || b[1] < -1e-6 ? corners((x, y) => x / y, a, b) : null),
+    min: (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])],
+    max: (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1])],
+    avg: (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2],
+    diff: (a, b) => {
+        const d0 = a[0] - b[1];
+        const d1 = a[1] - b[0];
+        if (d0 <= 0 && d1 >= 0) return [0, Math.max(-d0, d1)];
+        return [Math.min(Math.abs(d0), Math.abs(d1)), Math.max(Math.abs(d0), Math.abs(d1))];
+    },
+    screen: (a, b) => {
+        const [lo, hi] = corners((x, y) => x * y, [1 - a[1], 1 - a[0]], [1 - b[1], 1 - b[0]]);
+        return [1 - hi, 1 - lo];
+    },
+    pow: (a, b) => {
+        // Monotone in each away from a = 0 (where it is 0): its corners, and just above 0.
+        const f = EXPR_FN.pow;
+        const v = [f(a[0], b[0]), f(a[0], b[1]), f(a[1], b[0]), f(a[1], b[1])];
+        if (a[0] <= 0 && a[1] > 0) v.push(f(1e-9, b[0]), f(1e-9, b[1]));
+        return [Math.min(...v), Math.max(...v)];
+    },
+};
+
 /**
- * An Expression's value at `t`: its inputs combined, scaled, offset and held
- * to 0..1. `seen` stops Expressions reading each other in a loop (one
+ * The range an Expression can give, [lo, hi], from the ranges its inputs
+ * can (a constant its value, a switch its On and Off, another Expression
+ * its own range, anything else 0..1), before it is clipped or normalized.
+ * Null where that has no bound.
+ */
+export function exprRange(ctrl, lookup, seen = new Set()) {
+    if (!ctrl || seen.has(ctrl.id)) return [0, 0];
+    seen.add(ctrl.id);
+    const fin = (v, d) => (Number.isFinite(v) ? v : d);
+    const span = (inp) => {
+        if (!inp) return [0, 0];
+        const c = inp.controller && lookup ? lookup(inp.controller) : null;
+        if (!c) return inp.controller ? [0, 0] : [fin(inp.value, 0), fin(inp.value, 0)];
+        if (isSwitch(c)) { const on = fin(inp.on, 1); const off = fin(inp.off, 0); return [Math.min(on, off), Math.max(on, off)]; }
+        if (c.type === 'expr') return exprOut(c, lookup, seen);
+        return [0, 1];
+    };
+    const [A, B] = ctrl.inputs || [];
+    const a = span(A);
+    const b = span(B);
+    const p = ctrl.params || {};
+    const r = a && b ? (EXPR_RANGE[p.op] || EXPR_RANGE.mul)(a, b) : null;
+    seen.delete(ctrl.id);
+    if (!r || !Number.isFinite(r[0]) || !Number.isFinite(r[1])) return null;
+    const g = fin(p.gain, 1);
+    const o = fin(p.offset, 0);
+    const x = r[0] * g + o;
+    const y = r[1] * g + o;
+    return [Math.min(x, y), Math.max(x, y)];
+}
+
+/** The range an Expression's output spans: 0..1 clipped or normalized, its own range (exprRange) free. */
+function exprOut(ctrl, lookup, seen) {
+    const p = ctrl.params || {};
+    if (p.clip !== false || p.normalize) return [0, 1];
+    return exprRange(ctrl, lookup, seen);
+}
+
+/** Whether an Expression's value can leave 0..1 (its clip and normalize are off). */
+export const exprFree = (ctrl) => ctrl?.type === 'expr' && ctrl.params?.clip === false && !ctrl.params?.normalize;
+
+/**
+ * An Expression's value at `t`: its inputs combined, scaled and offset,
+ * then clipped to 0..1 (unless its `clip` is off: then, with `normalize`,
+ * the range it can reach, exprRange, is stretched onto 0..1, or else it is
+ * left as it is). `seen` stops Expressions reading each other in a loop (one
  * already being worked out reads as 0).
  */
 export function exprAt(ctrl, t, ctx, lookup, seen = new Set()) {
@@ -395,8 +568,7 @@ export function exprAt(ctrl, t, ctx, lookup, seen = new Set()) {
         const c = inp.controller && lookup ? lookup(inp.controller) : null;
         if (!c) return inp.controller ? 0 : fin(inp.value, 0);
         if (isSwitch(c)) {
-            const want = Number.isInteger(inp.state) ? inp.state : 1;
-            return switchAt(c, t, lookup) === want ? fin(inp.on, 1) : fin(inp.off, 0);
+            return statesOf(inp, 1).includes(switchAt(c, t, lookup)) ? fin(inp.on, 1) : fin(inp.off, 0);
         }
         // eslint-disable-next-line no-use-before-define
         return controllerValue(c, t, ctx, lookup, seen);
@@ -406,13 +578,31 @@ export function exprAt(ctrl, t, ctx, lookup, seen = new Set()) {
     const f = EXPR_FN[p.op] || EXPR_FN.mul;
     const v = f(read(A), read(B)) * fin(p.gain, 1) + fin(p.offset, 0);
     seen.delete(ctrl.id);
-    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+    if (!Number.isFinite(v)) return 0;
+    const clip = (x) => Math.max(0, Math.min(1, x));
+    if (p.clip !== false) return clip(v);
+    if (!p.normalize) return v;
+    // Normalized: its range onto 0..1 (clipped where it has none to stretch).
+    const r = exprRange(ctrl, lookup);
+    return r && r[1] - r[0] > 1e-9 ? clip((v - r[0]) / (r[1] - r[0])) : clip(v);
+}
+
+/**
+ * What an audio controller (kick, band) listens to in analysis or frame
+ * context `ctx`: its audio track's own sound (`ctrl.track`, an audio track's
+ * id; ctx.tracks), or, with none, every audio track mixed (ctx.music).
+ * Null with nothing to hear (no audio, or its track gone).
+ */
+export function musicFor(ctrl, ctx) {
+    if (ctrl?.track) return ctx?.tracks?.get?.(ctrl.track) || null;
+    return ctx?.music || null;
 }
 
 /**
  * A controller's signal at timeline time `t`, 0..1. `ctx.music` is the
  * project's mixed soundtrack (an AudioBuffer starting at timeline 0), or
- * null with no audio, in which case the audio controllers sit at 0.
+ * null with no audio, in which case the audio controllers sit at 0; a kick
+ * or band with a `track` hears that track alone (musicFor).
  * `lookup(id)` finds the controllers a Logic or an Expression reads.
  */
 export function controllerValue(ctrl, t, ctx, lookup = null, seen = undefined) {
@@ -420,7 +610,8 @@ export function controllerValue(ctrl, t, ctx, lookup = null, seen = undefined) {
     const p = ctrl.params || {};
     switch (ctrl.type) {
         case 'kick': {
-            if (!ctx?.music) return 0;
+            const music = musicFor(ctrl, ctx);
+            if (!music) return 0;
             const m = modulate({
                 ...MOD_DEFAULTS,
                 source: 'kick',
@@ -431,12 +622,13 @@ export function controllerValue(ctrl, t, ctx, lookup = null, seen = undefined) {
                 attack: p.attack,
                 release: p.release,
                 every: p.every,
-            }, ctx.music, t);
+            }, music, t);
             return Math.max(0, Math.min(1, m.value));
         }
         case 'band': {
-            if (!ctx?.music) return 0;
-            const env = kickEnvelope(ctx.music, p.low, p.high);
+            const music = musicFor(ctrl, ctx);
+            if (!music) return 0;
+            const env = kickEnvelope(music, p.low, p.high);
             const s = smoothed(env, p.attack || 0, p.release || 0);
             const v = sampleAt(s, env.rate, t);
             const span = Math.max(1e-3, (p.ceiling ?? 1) - (p.floor ?? 0));

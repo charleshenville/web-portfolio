@@ -38,6 +38,9 @@ import * as THREE from 'three';
 import { LAYER, punchByWindows } from '../../../lib/scanAssets/windows';
 import { applyCloudReactivity } from '../../../lib/audioScene';
 import { takeBase } from './media';
+import {
+    gradeUniforms, hookGrade, setGradeUniforms, disposeGrade,
+} from '../../../lib/pictureGrade';
 import { catchOnce, CATCH_BIT } from './emission';
 import Wisps from './wisps';
 import ParticleFlow from './particleFlow';
@@ -125,6 +128,8 @@ export class DepthRig {
         this.codes = null;
         this.lens = 1;
         this.palette = {};
+        // The Depth points' own grade (the video's, on what they draw).
+        this.pointGrade = gradeUniforms();
         this.pointUniforms = {
             uFootage: { value: null },
             uHasFootage: { value: 0 },
@@ -249,6 +254,7 @@ export class DepthRig {
         this.flow.attach(geo, this.base, N, false);
         this.flow.hook(mat, false);
         punchByWindows(mat);
+        hookGrade(mat, this.pointGrade);
         this.wisps = new Wisps();
         this.overlay.add(this.wisps.object);
 
@@ -618,6 +624,7 @@ export class DepthRig {
         this.root.scale.setScalar(T.scale || 1);
 
         this.overlay.position.set(P?.overlayX || 0, P?.overlayY || 0, P?.overlayZ || 0);
+        setGradeUniforms(this.pointGrade, P);
 
         // This frame's depth, or the last one decoded until it comes.
         const f = this.frameAt(c.takeTime ?? 0);
@@ -699,7 +706,7 @@ export class DepthRig {
         }
         U.uCut.value.set(Math.max(0, P.nearCut || 0), Math.max(0, P.farCut || 0));
         if (m.sizeAttenuation !== !!P.attenuate) { m.sizeAttenuation = !!P.attenuate; m.needsUpdate = true; }
-        m.size = P.attenuate ? (P.size / 1000) * 4 : P.size * 1.5 * (c.ss || 1);
+        m.size = P.attenuate ? (P.size / 1000) * 4 * (c.zoom || 1) : P.size * 1.5 * (c.ss || 1);
         m.opacity = Math.max(0, Math.min(1, P.opacity ?? 1));
         const tr = m.opacity < 1;
         if (m.transparent !== tr) { m.transparent = tr; m.needsUpdate = true; }
@@ -827,6 +834,7 @@ export class DepthRig {
                     }`);
         };
         mat.customProgramCacheKey = () => 'depthWorld';
+        hookGrade(mat, this.pointGrade);
         const points = new THREE.Points(geo, mat);
         points.frustumCulled = false;
         points.visible = false;
@@ -997,6 +1005,7 @@ export class DepthRig {
         this.mapTex?.dispose();
         this.palette.tex?.dispose();
         this.camGroup.removeFromParent();
+        disposeGrade(this.pointGrade);
     }
 }
 

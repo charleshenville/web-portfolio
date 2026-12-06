@@ -1,4 +1,21 @@
 {
+  "acid": {
+    "mesh": {
+      "exposure": 0.98,
+      "contrast": 1,
+      "gamma": 1,
+      "saturation": 1,
+      "temperature": 0
+    },
+    "points": {
+      "exposure": 0,
+      "contrast": 1,
+      "gamma": 1,
+      "saturation": 1,
+      "temperature": 0
+    },
+    "updatedAt": 1796504339407
+  },
   "eyez": {
     "mesh": {
       "exposure": 0.18,
@@ -155,10 +172,10 @@
   "telephone": {
     "mesh": {
       "exposure": 1.83,
-      "contrast": 1.15,
-      "gamma": 1,
-      "saturation": 1,
-      "temperature": 0
+      "contrast": 1.18,
+      "gamma": 1.32,
+      "saturation": 1.98,
+      "temperature": 0.31
     },
     "points": {
       "exposure": 0,
@@ -167,7 +184,7 @@
       "saturation": 1,
       "temperature": 0
     },
-    "updatedAt": 1795932354079
+    "updatedAt": 1796251146103
   },
   "truck": {
     "mesh": {

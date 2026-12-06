@@ -26,7 +26,7 @@ import { MOD_DEFAULTS, modulate } from './modulate';
 import { bilinear, patchGeometry } from './props';
 import { sortPixels } from '../pixelSort';
 import { createSortPool } from '../pixelSortPool';
-import { MATTE_RAMP } from './roto';
+import { MATTE_RAMP, setCrop } from './roto';
 import { gradeUniforms, GRADE_PICTURE_DECL } from '../pictureGrade';
 
 /**
@@ -43,6 +43,8 @@ export const LAYER = {
     AT_DEPTH: 11,
     // What is laid over the frame (2D text, pictures, visualizers), drawn after the objects at depth so it stays on top of them.
     FLAT_LAST: 12,
+    // Glass (compositor engine/glass.js): drawn after the rest of the 3D, reading the frame behind it.
+    GLASS: 13,
 };
 
 /** A window's transform at rest: exactly as its corners were drawn. */
@@ -176,7 +178,7 @@ uniform float feather;
 uniform sampler2D tMatte;
 uniform float matteMode; // 0 none, 1 inside, -1 outside
 uniform vec2 matteRes;
-uniform vec2 matteCrop; // the footage's crop: (1, 1) when it fills the frame
+uniform mat3 matteCrop; // a point of the frame (0..1) to the footage's (roto.js setCrop)
 uniform sampler2D tScanDepth; // the scan's depth from this camera
 uniform float scanOcclude; // 1: hidden wherever the scan is in front
 uniform sampler2D tFrontDepth; // the 3D drawn in front of the footage (not the scan)
@@ -200,7 +202,7 @@ float edgeMask(vec2 uv) {
         if (fd < 1.0 && frontDist(fd) < frontDist(gl_FragCoord.z) * 0.985) return 0.0;
     }
     if (matteMode != 0.0) {
-        vec2 mu = (gl_FragCoord.xy / matteRes - 0.5) * matteCrop + 0.5;
+        vec2 mu = (matteCrop * vec3(gl_FragCoord.xy / matteRes, 1.0)).xy;
         float k = smoothstep(${MATTE_RAMP[0].toFixed(3)}, ${MATTE_RAMP[1].toFixed(3)}, texture2D(tMatte, mu).r);
         m *= matteMode > 0.0 ? k : 1.0 - k;
     }
@@ -211,7 +213,7 @@ const matteUniforms = () => ({
     tMatte: { value: null },
     matteMode: { value: 0 },
     matteRes: { value: new THREE.Vector2(1, 1) },
-    matteCrop: { value: new THREE.Vector2(1, 1) },
+    matteCrop: { value: new THREE.Matrix3() },
     tScanDepth: { value: null },
     scanOcclude: { value: 0 },
     tFrontDepth: { value: null },
@@ -740,7 +742,7 @@ export class WindowModel {
             u.matteMode.value = mode;
             u.tMatte.value = tex;
             u.matteRes.value.copy(size);
-            if (crop) u.matteCrop.value.copy(crop); else u.matteCrop.value.set(1, 1);
+            setCrop(u.matteCrop.value, crop);
         });
     }
 

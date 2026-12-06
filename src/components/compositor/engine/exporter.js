@@ -15,6 +15,7 @@ import { mattesFor } from '../../../lib/scanAssets/roto';
 import { programAt, clipSourceTime, clipEnd } from '../model/timeline';
 import { makeFrame, resolveTrack } from '../model/resolve';
 import { mixProject, mediaUrl, takeBase } from './media';
+import { whenReady } from './breakdownAudio';
 
 const SS = 2;
 
@@ -50,6 +51,8 @@ async function pickAudioCodec(rate, channels) {
  * pictures by media id, for renderAt's `exportFrame`; `close()` frees it all.
  */
 export async function openFrameSource(engine, project, t0, t1) {
+    // Sample breakdowns draw their sounds' waveforms: every one decoded before a frame is.
+    await Promise.all(project.media.filter((m) => m.breakdown).map((m) => whenReady(m.breakdown).catch(() => {})));
     const media = new Map(project.media.map((m) => [m.id, m]));
     const used = new Map();
     project.clips.forEach((c) => {

@@ -328,7 +328,7 @@ export const COMPOSITOR_OBJECT_GROUPS = OBJECT_GROUPS.map((g) => {
         ...g,
         hint: 'Its own sky, or the scene around it: the take’s scan and the 3D in front of the footage, captured from its middle every frame, with its sky wherever the scene has nothing.',
         params: [
-            select('reflect', 'Reflect', [['sky', 'Its own sky'], ['scene', 'The scene (its sky behind)']], 'sky'),
+            select('reflect', 'Reflect', [['sky', 'Its own sky'], ['scene', 'The scene (its Background, else its own sky, behind)']], 'sky'),
             num('reflectSize', 'Scene detail (px)', 32, 1024, 32, 256, { rebuilds: true, when: reflectsScene }),
             ...g.params.map((d) => (d.key === 'env'
                 // An image to reflect is the tool's alone (the compositor has no picture for it).

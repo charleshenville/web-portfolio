@@ -98,5 +98,21 @@
         "writtenAt": 1794113400
       }
     ]
+  },
+  "telephone": {
+    "objects": [
+      {
+        "color": "#ff5a5a",
+        "file": "telephone_matte_o1_8922i4e.mp4",
+        "fps": 29.97002997002997,
+        "frames": 525,
+        "height": 1080,
+        "id": "o1",
+        "name": "nuo",
+        "rev": "telephone_matte_o1_8922i4e_rev.mp4",
+        "width": 1920,
+        "writtenAt": 1796193048
+      }
+    ]
   }
 }
