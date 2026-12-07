@@ -1359,6 +1359,17 @@ export default function Compositor() {
         return t;
     }, [apply]);
 
+    /** Track `id` moved before or after track `at.before` / `at.after`, among the tracks of its own kind (top video track in front). */
+    const moveTrack = useCallback((id, at = {}) => apply((p) => {
+        const tr = p.tracks.find((t) => t.id === id);
+        const ref = p.tracks.find((t) => t.id === (at.before || at.after));
+        if (!tr || !ref || ref.id === id || ref.kind !== tr.kind) return p;
+        const rest = p.tracks.filter((t) => t.id !== id);
+        const i = rest.indexOf(ref) + (at.after ? 1 : 0);
+        const tracks = [...rest.slice(0, i), tr, ...rest.slice(i)];
+        return tracks.every((t, k) => t === p.tracks[k]) ? p : { ...p, tracks };
+    }, true), [apply]);
+
     /** Audio track `trackId`'s own controllers (TRACK_LISTENERS `keys`), listening to it alone, in its group (made if it has none). */
     const addTrackControllers = useCallback((trackId, keys) => {
         const tr = projRef.current.tracks.find((t) => t.id === trackId && t.kind === 'audio');
@@ -2064,6 +2075,7 @@ export default function Compositor() {
         updateTrack,
         renameTrack,
         addTrackControllers,
+        moveTrack,
         setTrackLink,
         addTrack,
         removeTrack,

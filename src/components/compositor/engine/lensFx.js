@@ -4,13 +4,15 @@
 // haze and grade.
 //
 // Every size is a fraction of the frame (given in the inspector as pixels at
-// 1280 wide), so the preview and an export at another size look alike. And
+// 1280 wide), so the preview and an export at another size look alike; the
+// flare's blurs run at a size set from the output's width, not the drawing's. And
 // everything is a function of the frame's time but for Motion Blur's frame
 // trails, which blend each frame into the last: an export renders its frames
 // in order from a clean start, so it trails alike every time.
 
 import * as THREE from 'three';
 import { Pass, FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
+import { boxGLSL, boxTaps, refSize } from '../../../lib/refBloom';
 
 const REF_W = 1280;
 const DEG = Math.PI / 180;
@@ -268,18 +270,22 @@ void main() { gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0); }`;
 
 const BRIGHT_FRAG = /* glsl */`
 uniform sampler2D tDiffuse;
-uniform float threshold, mode, aspect, size;
-uniform vec2 pos;
+uniform float threshold, mode, aspect, size, taps;
+uniform vec2 pos, dstTexel;
 uniform vec3 colour;
 varying vec2 vUv;
+// By luminance, so a saturated colour is not taken for a light.
+vec3 bright(vec2 uv) {
+    vec3 c = texture2D(tDiffuse, uv).rgb;
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float k = clamp((l - threshold) / max(1e-3, 1.0 - threshold), 0.0, 1.0);
+    return c * k * k;
+}
+${boxGLSL('bright')}
 void main() {
     vec3 c;
     if (mode < 0.5) {
-        // By luminance, so a saturated colour is not taken for a light.
-        c = texture2D(tDiffuse, vUv).rgb;
-        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        float k = clamp((l - threshold) / max(1e-3, 1.0 - threshold), 0.0, 1.0);
-        c *= k * k;
+        c = boxed(vUv);
     } else {
         vec2 d = (vUv - pos) * vec2(aspect, 1.0);
         c = colour * exp(-dot(d, d) / max(1e-6, size * size));
@@ -370,7 +376,12 @@ export class LensFlarePass extends Pass {
             size: { value: 0.02 },
             pos: { value: new THREE.Vector2(0.5, 0.5) },
             colour: { value: new THREE.Color(1, 1, 1) },
+            dstTexel: { value: new THREE.Vector2(1, 1) },
+            taps: { value: 1 },
         }, BRIGHT_FRAG);
+        // The width its blurs are measured against (the output's), or null
+        // for the frame's own: set by the host before it is sized.
+        this.refWidth = null;
         this.copyMat = material({ tDiffuse: { value: null } }, COPY_FRAG);
         this.blurMat = material({ tDiffuse: { value: null }, step: { value: new THREE.Vector2() } }, BLUR_FRAG);
         this.featureMat = material({
@@ -404,7 +415,10 @@ export class LensFlarePass extends Pass {
         this.quad = new FullScreenQuad(this.copyMat);
     }
 
-    setSize(w, h) {
+    setSize(fw, fh) {
+        // Its targets are sized from the reference width, not the frame's,
+        // so the blurs cover the same share of the frame at any drawing size.
+        const [w, h] = refSize(fw, fh, this.refWidth);
         const hw = Math.max(1, Math.round(w / 2));
         const hh = Math.max(1, Math.round(h / 2));
         const qw = Math.max(1, Math.round(w / 4));
@@ -432,8 +446,11 @@ export class LensFlarePass extends Pass {
     }
 
     render(renderer, writeBuffer, readBuffer) {
-        // The bright parts at half size (each read the mean of four pixels), then quarter, blurred.
-        this.brightMat.uniforms.tDiffuse.value = readBuffer.texture;
+        // The bright parts at half size (each the mean of the frame's pixels under it), then quarter, blurred.
+        const bu = this.brightMat.uniforms;
+        bu.tDiffuse.value = readBuffer.texture;
+        bu.dstTexel.value.set(1 / this.half.width, 1 / this.half.height);
+        bu.taps.value = boxTaps(readBuffer.width, readBuffer.height, this.half.width, this.half.height);
         this.draw(renderer, this.brightMat, this.half);
         this.copyMat.uniforms.tDiffuse.value = this.half.texture;
         this.draw(renderer, this.copyMat, this.bright);

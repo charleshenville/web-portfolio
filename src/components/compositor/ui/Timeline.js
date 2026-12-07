@@ -397,6 +397,8 @@ export default function Timeline() {
     // Controller lanes dragged by their heads: into a group, or to a new place.
     const dragCtl = useRef(null);
     const [ctlDrop, setCtlDrop] = useState(null); // { id, after } a lane, or { group } a group's head
+    const dragTrk = useRef(null); // the track being dragged by its head: { id, kind }
+    const [trkDrop, setTrkDrop] = useState(null); // { id, after } the lane it would land by
     const [renaming, setRenaming] = useState(null); // a group's id
     const scrollRef = useRef(null);
     // How wide the lanes' window is, for a breakdown's originals (drawn across it, not in time).
@@ -641,20 +643,55 @@ export default function Timeline() {
     const ticks = [];
     for (let t = 0; t < width / pps; t += step) ticks.push(t);
 
-    const laneHead = (key, label, on, onClick, extra) => (
-        <div key={`h${key}`} className={`${styles.laneHead} ${on ? styles.laneHeadOn : ''}`} onClick={onClick}>
+    const laneHead = (key, label, on, onClick, extra, props = {}) => (
+        <div key={`h${key}`} className={`${styles.laneHead} ${on ? styles.laneHeadOn : ''}`} onClick={onClick} {...props}>
             {extra}
             <span className={styles.laneName}>{label}</span>
         </div>
     );
+
+    // ---- Track lanes: dragged by their heads, among the tracks of their kind
+    const TRK_MIME = 'application/x-compositor-track';
+    const trkDragStart = (e, track) => {
+        dragTrk.current = { id: track.id, kind: track.kind };
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData(TRK_MIME, track.id);
+    };
+    const trkDragEnd = () => { dragTrk.current = null; setTrkDrop(null); };
+    const trkAfter = (e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        return e.clientY > r.top + r.height / 2;
+    };
+    const trkDragOver = (e, track) => {
+        const d = dragTrk.current;
+        if (!d || d.kind !== track.kind || !e.dataTransfer.types.includes(TRK_MIME)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const after = trkAfter(e);
+        if (trkDrop?.id !== track.id || trkDrop?.after !== after) setTrkDrop({ id: track.id, after });
+    };
+    const trkDropOn = (e, track) => {
+        const d = dragTrk.current;
+        trkDragEnd();
+        if (!d || d.kind !== track.kind || !e.dataTransfer.types.includes(TRK_MIME)) return;
+        e.preventDefault();
+        comp.moveTrack(d.id, trkAfter(e) ? { after: track.id } : { before: track.id });
+    };
 
     const trackRow = (track) => {
         const on = comp.selection?.kind === 'track' && comp.selection.id === track.id;
         const vis = track.params?.visible !== false;
         const linked = !!track.links?.visible;
         const clips = project.clips.filter((c) => c.trackId === track.id);
+        const dropHere = trkDrop?.id === track.id ? (trkDrop.after ? styles.laneDropAfter : styles.laneDropBefore) : '';
         return (
-            <div key={track.id} className={styles.lane}>
+            <div
+                key={track.id}
+                className={`${styles.lane} ${dropHere}`}
+                onDragOver={(e) => trkDragOver(e, track)}
+                onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setTrkDrop(null); }}
+                onDrop={(e) => trkDropOn(e, track)}
+            >
                 {laneHead(track.id, track.name, on, () => comp.select({ kind: 'track', id: track.id }), (
                     <>
                         <button
@@ -667,7 +704,12 @@ export default function Timeline() {
                         </button>
                         <span className={styles.olIcon}>{track.kind === 'audio' ? <Music size={11} /> : <Film size={11} />}</span>
                     </>
-                ))}
+                ), {
+                    draggable: true,
+                    onDragStart: (e) => trkDragStart(e, track),
+                    onDragEnd: trkDragEnd,
+                    title: `Drag up or down among the ${track.kind} tracks to reorder${track.kind === 'video' ? ' (the top one is in front)' : ''}`,
+                })}
                 <div
                     className={`${styles.laneBody} ${on ? styles.laneBodyOn : ''}`}
                     style={{ width }}

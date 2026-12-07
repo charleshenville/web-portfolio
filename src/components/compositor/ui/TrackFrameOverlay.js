@@ -6,8 +6,9 @@
 //   drag inside the box   move it (X / Y); with Snap on, its middle lands on
 //                         the frame's middle and its sides on the frame's sides
 //                         (two at once: a corner) when brought near (guides show)
-//   drag a corner         scale it about its middle (Snap: the corner onto the
-//                         frame's sides and middle lines)
+//   drag a corner         scale it, the opposite corner staying put (alt:
+//                         about its middle; Snap: the corner onto the frame's
+//                         sides and middle lines)
 //   drag an edge          crop that side: the rest stays where it is on
 //                         screen (its scale and place follow, when what is
 //                         left fills its box)
@@ -159,27 +160,36 @@ export default function TrackFrameOverlay({
                 setGuides(m.g);
                 write({ frameX: r5(f.frameX + m.dx / W), frameY: r5(f.frameY + m.dy / H) });
             } else if (d.kind === 'scale') {
-                const cx = d.rect.left + d.mid[0];
-                const cy = d.rect.top + d.mid[1];
-                const from = Math.hypot(d.x - cx, d.y - cy) || 1;
-                const to = Math.hypot(ev.clientX - cx, ev.clientY - cy);
-                let k = to / from;
-                // Snapped: the dragged corner (scaled about the middle) onto the frame's sides or middle lines.
-                if (snap && d.extra) {
-                    const v = [d.extra[0] - d.mid[0], d.extra[1] - d.mid[1]];
+                // About the opposite corner, which stays where it is (alt: about the middle).
+                const at = d.extra;
+                const pivot = ev.altKey ? d.mid : d.corners[(CORNERS.findIndex((c) => c[0] === at[0] && c[1] === at[1]) + 2) % 4];
+                const grab = d.corners[CORNERS.findIndex((c) => c[0] === at[0] && c[1] === at[1])];
+                const v = [grab[0] - pivot[0], grab[1] - pivot[1]];
+                const vv = Math.max(1e-6, v[0] * v[0] + v[1] * v[1]);
+                // How far along the pivot-to-corner line the pointer has come.
+                const px = ev.clientX - d.rect.left - pivot[0];
+                const py = ev.clientY - d.rect.top - pivot[1];
+                let k = (px * v[0] + py * v[1]) / vv;
+                // Snapped: the dragged corner onto the frame's sides or middle lines.
+                if (snap) {
                     let best = null;
                     [[0, W], [1, H]].forEach(([ax, size]) => {
                         if (Math.abs(v[ax]) < 1) return;
-                        const now = d.mid[ax] + v[ax] * k;
+                        const now = pivot[ax] + v[ax] * k;
                         [0, size / 2, size].forEach((t) => {
-                            const kt = (t - d.mid[ax]) / v[ax];
+                            const kt = (t - pivot[ax]) / v[ax];
                             if (kt > 0 && Math.abs(now - t) < SNAP_PX && (!best || Math.abs(now - t) < best.dist)) best = { k: kt, dist: Math.abs(now - t), ax, t };
                         });
                     });
                     if (best) k = best.k;
                     setGuides(best ? { x: best.ax === 0 ? best.t : null, y: best.ax === 1 ? best.t : null } : null);
                 }
-                write({ frameScale: r5(Math.max(0.01, Math.min(4, f.frameScale * k))) });
+                const q = { ...f, frameScale: Math.max(0.01, Math.min(4, f.frameScale * k)) };
+                // Scaling is about the middle: move the middle so the pivot is back where it was.
+                const s = q.frameScale / Math.max(1e-6, f.frameScale);
+                q.frameX = f.frameX + ((pivot[0] - d.mid[0]) * (1 - s)) / W;
+                q.frameY = f.frameY + ((pivot[1] - d.mid[1]) * (1 - s)) / H;
+                write({ frameScale: r5(q.frameScale), frameX: r5(q.frameX), frameY: r5(q.frameY) });
             } else if (d.kind === 'turn') {
                 const ax = ev.clientX - (d.rect.left + d.mid[0]);
                 const ay = ev.clientY - (d.rect.top + d.mid[1]);
@@ -275,7 +285,7 @@ export default function TrackFrameOverlay({
             <circle cx={knob[0]} cy={knob[1]} r={6} fill="#0b1014" stroke={COLOR} strokeWidth={1.5} style={{ pointerEvents: 'all', cursor: 'grab' }} onPointerDown={(e) => start('turn', e)}>
                 <title>Turn (shift: 15° steps)</title>
             </circle>
-            {CORNERS.map((at) => handle(`c${at.join()}`, at, 'scale', toPx(box, at[0], at[1]), edgeCursor(at), 'corner'))}
+            {CORNERS.map((at) => handle(`c${at.join()}`, at, 'scale', at, edgeCursor(at), 'corner'))}
             {EDGES.map(({ at, side }) => handle(`e${side}`, at, 'crop', sideAt(side), edgeCursor(at), 'edge'))}
             <SnapGuides guides={guides} W={W} H={H} />
         </svg>,

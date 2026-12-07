@@ -2041,15 +2041,16 @@ export const OBJECT_TYPES = {
     glow: {
         label: 'Glow',
         category: 'effect',
-        defaults: { visible: true, source: 'all', strength: 0.6, radius: 0.6, threshold: 0.8, bleed: 0, reach: 0.5 },
+        defaults: { visible: true, source: 'all', strength: 0.6, radius: 0.6, blurScale: 1, threshold: 0.8, bleed: 0, reach: 0.5 },
         groups: [{
             title: 'Glow',
-            hint: '3D objects only leaves out footage, video layers and 2D text.',
+            hint: '3D objects only leaves out footage, video layers and 2D text. Blur size: how wide its blurs are against the frame. At 1 they are as the output draws them; at 2 twice as wide, as a preview half the output\u2019s width used to show them (the old preview\u2019s look: about the output\u2019s width over the preview\u2019s drawn width). The preview and the export agree at any size.',
             params: [
                 VISIBLE,
                 select('source', 'Source', [['all', 'Whole frame'], ['scene', '3D objects only'], ['points', 'Points only']], 'all'),
                 num('strength', 'Strength', 0, 3, 0.01, 0.6),
                 num('radius', 'Spread', 0, 2, 0.01, 0.6),
+                num('blurScale', 'Blur size', 0.25, 4, 0.01, 1),
                 num('threshold', 'Floor', 0, 1, 0.01, 0.8, { when: (p) => p.source !== 'points' }),
                 num('bleed', 'Bleed', 0, 4, 0.01, 0, { when: (p) => p.source === 'points' || p.source === 'scene' }),
                 num('reach', 'Bleed reach', 0, 1, 0.01, 0.5, { when: (p) => p.source === 'points' || p.source === 'scene' }),
@@ -2220,11 +2221,12 @@ export const OBJECT_TYPES = {
             streakLength: 0.6,
             streakColor: '#9cc2ff',
             tint: '#ffffff',
+            blurScale: 1,
         },
         groups: [
             {
                 title: 'Lens flare',
-                hint: 'From what is bright in the picture, or a light of its own at a point (across and up, 0 to 1 of the frame).',
+                hint: 'From what is bright in the picture, or a light of its own at a point (across and up, 0 to 1 of the frame). Blur size: how wide its blurs are against the frame. At 1 they are as the output draws them; at 2 twice as wide, as a preview half the output\u2019s width used to show them (the old preview\u2019s look: about the output\u2019s width over the preview\u2019s drawn width). The preview and the export agree at any size.',
                 params: [
                     VISIBLE,
                     select('flareSource', 'Source', [['bright', 'Bright parts of the picture'], ['point', 'A light at a point']], 'bright'),
@@ -2235,6 +2237,7 @@ export const OBJECT_TYPES = {
                     num('flareSize', 'Light size', 0.002, 0.3, 0.001, 0.03, { when: (p) => p.flareSource === 'point' }),
                     color('flareColor', 'Light colour', '#fff1d6', { when: (p) => p.flareSource === 'point' }),
                     num('glow', 'Glow', 0, 3, 0.01, 0.3),
+                    num('blurScale', 'Blur size', 0.25, 4, 0.01, 1),
                     color('tint', 'Tint', '#ffffff'),
                 ],
             },

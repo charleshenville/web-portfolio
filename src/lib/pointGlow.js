@@ -18,7 +18,7 @@
 
 import * as THREE from 'three';
 import { Pass, FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { RefBloomPass } from './refBloom';
 
 const FRAG = /* glsl */`
 uniform sampler2D tDiffuse;
@@ -94,7 +94,8 @@ export class PointGlowPass extends Pass {
         this.source = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
         // Everything in the bloom's source passes its floor: the source is
         // only points, and a dim point should still light its surroundings.
-        this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 1, 0.6, 0);
+        // Its blurs are sized from `refWidth` (refBloom.js), so it glows alike at any drawing size.
+        this.bloom = new RefBloomPass(new THREE.Vector2(1, 1), 1, 0.6, 0);
         this.material = new THREE.ShaderMaterial({
             uniforms: {
                 tDiffuse: { value: null },
@@ -134,6 +135,11 @@ export class PointGlowPass extends Pass {
         this.black = new THREE.Color(0, 0, 0);
         this.prevClear = new THREE.Color();
     }
+
+    /** The width the bloom's blurs are measured against (the output's), or null for the frame's own. */
+    get refWidth() { return this.bloom.refWidth; }
+
+    set refWidth(w) { this.bloom.refWidth = w; }
 
     setSize(width, height) {
         this.source.setSize(width, height);

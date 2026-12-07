@@ -25,12 +25,12 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { GammaCorrectionShader } from 'three/examples/jsm/shaders/GammaCorrectionShader.js';
 import DreamHazeShader from '../../../lib/dreamHaze';
 import { PointGlowPass } from '../../../lib/pointGlow';
+import { RefBloomPass } from '../../../lib/refBloom';
 import {
     WindowCompositor, LAYER, cornersFacing, MESH_CUT, cutByWindows, setPointPunch, POINT_PUNCH,
 } from '../../../lib/scanAssets/windows';
@@ -873,7 +873,25 @@ export default class Engine {
         if (h > H) { h = H; w = h * aspect; }
         w = Math.max(2, Math.round(w));
         h = Math.max(2, Math.round(h));
-        this.renderer.setSize(w, h, true);
+        // In the output's shape the canvas draws at the output's own size,
+        // scaled to fit, so what is previewed is drawn at the pixels the
+        // export draws: blurs, glows and thin lines come out as previewed.
+        // Otherwise (a take's own shape, rotoscoping) at the screen's.
+        const out = this.project?.output;
+        const outShaped = !this.roto?.on && out?.width > 1 && out?.height > 1 && Math.abs(aspect - this.outputAspect) < 1e-4;
+        const c = this.renderer.domElement;
+        if (outShaped) {
+            this.renderer.setPixelRatio(1);
+            this.renderer.setSize(Math.round(out.width), Math.round(out.height), false);
+            c.style.width = `${w}px`;
+            c.style.height = `${h}px`;
+        } else {
+            this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            this.renderer.setSize(w, h, true);
+        }
+        // Drawing pixels to a CSS pixel, for furniture drawn a fixed size on screen.
+        this.displayRatio = c.width / Math.max(1, w);
+        this.fittedSize = `${w}x${h}|${c.width}x${c.height}`;
         Object.assign(this.stage.style, {
             left: `${Math.round((W - w) / 2)}px`, top: `${Math.round((H - h) / 2)}px`, width: `${w}px`, height: `${h}px`,
         });
@@ -1032,7 +1050,12 @@ export default class Engine {
         this.project = project;
         const out = project.output || {};
         const aspect = (out.width || 4) / (out.height || 3);
-        if (Math.abs(aspect - this.outputAspect) > 1e-4) { this.outputAspect = aspect; this.fit(); }
+        const outKey = `${out.width}x${out.height}`;
+        if (Math.abs(aspect - this.outputAspect) > 1e-4 || outKey !== this.outputKey) {
+            this.outputAspect = aspect;
+            this.outputKey = outKey;
+            this.fit();
+        }
         // Scenes: make what is new, drop what is gone.
         const wanted = new Set(project.scenes.map((s) => s.id));
         this.scenes.forEach((s, id) => { if (!wanted.has(id)) { this.dropScene(s); this.scenes.delete(id); } });
@@ -1103,7 +1126,7 @@ export default class Engine {
         c.addPass(this.matteSnap);
         this.glowPasses = effects.filter((e) => e.type === 'glow').map((e) => {
             const point = new PointGlowPass();
-            const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0, 0.6, 0.5);
+            const bloom = new RefBloomPass(new THREE.Vector2(1, 1), 0, 0.6, 0.5);
             point.enabled = false;
             bloom.enabled = false;
             c.addPass(point);
@@ -1131,7 +1154,8 @@ export default class Engine {
         const fx = this.mode !== 'edit';
         const effects = this.project.objects.filter((o) => !o.sceneId);
         let any = false;
-        this.glowPasses.forEach(({ id, bloom, point }) => {
+        this.glowPasses.forEach((g) => {
+            const { id, bloom, point } = g;
             const obj = effects.find((o) => o.id === id);
             // Resolved, so a glow whose visibility follows a controller turns on and off with it.
             const glow = obj ? resolveObject(obj, frame) : null;
@@ -1143,6 +1167,7 @@ export default class Engine {
             point.mode = glow?.source === 'scene' ? 'scene' : 'points';
             point.threshold = point.mode === 'scene' ? (glow.threshold ?? 0.8) : 0;
             if (on) {
+                g.blurScale = glow.blurScale ?? 1;
                 bloom.strength = glow.strength;
                 bloom.radius = glow.radius;
                 bloom.threshold = glow.threshold;
@@ -1161,6 +1186,7 @@ export default class Engine {
             if (!pass.enabled) return;
             const u = pass.uniforms;
             if (isLensFx(type)) {
+                if (type === 'flare') pass.blurScale = p.blurScale ?? 1;
                 pass.enabled = applyLensPass(type, pass, p, {
                     t: frame.t, aspect: size.x / Math.max(1, size.y), drawNo: this.drawNo,
                 });
@@ -1251,11 +1277,28 @@ export default class Engine {
         this.linesFx.forEach((l, id) => { if (!keepLines.has(id)) { l.dispose(); this.linesFx.delete(id); } });
         this.unwarp?.targets.forEach((rt, id) => { if (!keepQt.has(`win:${id}`)) { rt.dispose(); this.unwarp.targets.delete(id); } });
         const cur = this.composer.renderTarget1;
-        const sizeKey = `${size.x}x${size.y}`;
+        // Glows and the flare blur at sizes set from the output's width, not
+        // the drawing's, so the preview blurs as the export does; Blur size
+        // shrinks that width, which widens their blurs against the frame.
+        const refW = this.project.output?.width || 1440;
+        const refOf = (scale) => Math.round(refW / Math.max(0.25, Math.min(8, Number.isFinite(scale) ? scale : 1)));
+        const sized = [
+            ...this.glowPasses.flatMap((g) => [[g.bloom, refOf(g.blurScale)], [g.point, refOf(g.blurScale)]]),
+            ...this.postPasses.filter(({ type }) => type === 'flare').map(({ pass }) => [pass, refOf(pass.blurScale)]),
+        ];
+        const sizeKey = `${size.x}x${size.y}@${refW}`;
         if (cur.width !== size.x || cur.height !== size.y || this.composerSized !== sizeKey) {
             this.composerSized = sizeKey;
+            sized.forEach(([pass, w]) => { pass.refWidth = w; });
             this.composer.setPixelRatio(1);
             this.composer.setSize(size.x, size.y);
+        } else {
+            // A Blur size changed: only that pass is resized (resizing them all would restart motion blur's trails).
+            sized.forEach(([pass, w]) => {
+                if (pass.refWidth === w) return;
+                pass.refWidth = w;
+                pass.setSize(size.x, size.y);
+            });
         }
         return any;
     }

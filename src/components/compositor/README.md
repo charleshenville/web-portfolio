@@ -108,20 +108,23 @@ engine/     three.js and media, no React
   exporter.js     offline frame-exact MP4 export (WebCodecs), and stills: one frame as a PNG,
                   previewed and scrubbed in the Export dialog, as large as the browser will draw
                   (Chrome caps a WebGL canvas near 33 megapixels, so the sizes offered stop there)
-  lensFx.js       grain, lens flare, lens distortion, chromatic aberration, motion blur passes
+  lensFx.js       grain, lens flare, lens distortion, chromatic aberration, motion blur passes. The flare
+                  blurs at a size set from the output's width (Blur size widens it), as the glows do
+                  (lib/refBloom.js), so its blurs cover the same share of the frame at any drawing size
   pointCover.js   what stands in front of the points for their glow: the 3D nearer than the points
                   around each pixel (and the real scene, for points at depth), and the 2D laid so far
   cutout.js       depth-only and G-buffer passes keep text's and pictures' cut-outs (only the letters hide)
 ui/         React: Sidebar (outliner) + Inspector, Timeline (with the tempo grid behind its lanes and
             bar numbers under its seconds, the ruler button turning both off; Alt while dragging
-            places off the grid), Params (link menu),
+            places off the grid; tracks reordered by dragging their heads, among their own kind,
+            the top video track in front), Params (link menu),
             Maths (expression fields, spline points, variables), SoundSpline (its sound and keypoints),
             ManifoldPanel (a Manifold's look from a Manifolds preset, and its points),
             MeshEdit (the Scan mesh's Edit mesh panel), GradePanel (the colour grade, wherever one is),
             BreakdownPanel / BreakdownLanes / useBreakdowns (sample breakdowns: settings, the timeline's
             lanes to tweak matches, making them and running the matcher), SocialOverlay (a phone app's UI
             over the frame while editing), TrackFrameOverlay (a selected video track's picture over the
-            frame: drag to move, corners scale, edges crop with the rest held still, the knob turns),
+            frame: drag to move, corners scale with the opposite corner held (alt: about the middle), edges crop with the rest held still, the knob turns),
             Scripts (the Scripts section's rows, the script editor: a textarea over its coloured copy, with
             completion, smart indent and error marks; every object, track and controller's Script id, copied
             with a click, renamed with a dialog offering to change the scripts that use it; the "py" mark on
@@ -139,6 +142,10 @@ Rules of the road:
   values back into the project.
 - Controllers are pure functions of timeline time and the music analysis, so
   the preview and an export agree frame for frame.
+- In the output's shape the preview canvas draws at the output's own resolution,
+  scaled to fit on screen (Engine.fit), and glows and the flare blur at sizes set
+  from the output's width, so what pixels and blurs the preview shows are the
+  export's.
 - An audio track has two levels: Gain, what is heard and exported, and
   Visualizer gain, what the controllers and visualizers hear (media.js
   mixProject `music`). A kick or band listens to one audio track alone

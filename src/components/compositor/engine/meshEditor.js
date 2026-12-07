@@ -246,7 +246,7 @@ export class MeshEditor {
         const res = drawSize;
         [this.openLines, this.openXray, this.loopLines, this.chainLines].forEach((l) => l.material.resolution.set(res.x, res.y));
         this.openXray.visible = this.xray;
-        const pr = this.engine.renderer.getPixelRatio();
+        const pr = this.engine.displayRatio || this.engine.renderer.getPixelRatio();
         this.dots.material.uniforms.size.value = 9 * pr;
         [this.openLines, this.openXray, this.loopLines, this.chainLines].forEach((l) => {
             l.material.linewidth = (l === this.openXray ? 1.5 : l === this.openLines ? 2.5 : 3) * pr;
