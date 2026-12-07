@@ -8,7 +8,7 @@ import React, {
 } from 'react';
 import {
     Eye, EyeOff, Plus, ZoomIn, ZoomOut, Scissors, Magnet, Activity, LocateFixed,
-    ChevronDown, ChevronRight, FolderPlus, Ungroup, ChevronsDownUp, ChevronsUpDown,
+    ChevronDown, ChevronRight, FolderPlus, Ungroup, ChevronsDownUp, ChevronsUpDown, Grid3x3, Ruler, Settings2,
 } from 'lucide-react';
 import { Film, Music } from './icons';
 import { clipEnd, fits, sourceSpan } from '../model/timeline';
@@ -25,14 +25,149 @@ import {
 } from '../model/easing';
 import { NumberBox } from './Params';
 import EaseCurve from './EaseCurve';
+import {
+    gridOf, gridSnaps, snapToGrid, gridLines, barBeatAt, GRID_DIVS, GRID_TARGETS,
+} from '../model/grid';
 import styles from '../compositor.module.css';
 
 const HEAD_W = 132;
+// The ruler's seconds, and the bars under them.
+const RULER_H = 22;
+const BARS_H = 16;
 
 // Whether the view follows the playhead: the viewer's own choice, kept in the browser.
 const FOLLOW_KEY = 'compositor.followPlayhead';
 const readFollow = () => { try { return window.localStorage.getItem(FOLLOW_KEY) !== '0'; } catch (e) { return true; } };
 const writeFollow = (on) => { try { window.localStorage.setItem(FOLLOW_KEY, on ? '1' : '0'); } catch (e) { /* not kept */ } };
+// Whether bars and the tempo grid are shown: the same, on unless turned off.
+const BARS_KEY = 'compositor.barsView';
+const readBars = () => { try { return window.localStorage.getItem(BARS_KEY) !== '0'; } catch (e) { return true; } };
+const writeBars = (on) => { try { window.localStorage.setItem(BARS_KEY, on ? '1' : '0'); } catch (e) { /* not kept */ } };
+
+/** The lanes' visible stretch, in pixels from their start: `{ l, w }`, kept up as they scroll. */
+function useScrollView(scrollRef) {
+    const [view, setView] = useState({ l: 0, w: 1600 });
+    useEffect(() => {
+        const sc = scrollRef.current;
+        if (!sc) return undefined;
+        let raf = 0;
+        const update = () => {
+            raf = 0;
+            setView((v) => {
+                const l = sc.scrollLeft;
+                const w = sc.clientWidth;
+                return Math.abs(v.l - l) < 1 && v.w === w ? v : { l, w };
+            });
+        };
+        const later = () => { if (!raf) raf = requestAnimationFrame(update); };
+        update();
+        sc.addEventListener('scroll', later, { passive: true });
+        const ro = new ResizeObserver(later);
+        ro.observe(sc);
+        return () => { sc.removeEventListener('scroll', later); ro.disconnect(); if (raf) cancelAnimationFrame(raf); };
+    }, [scrollRef]);
+    return view;
+}
+
+/**
+ * The tempo grid behind the lanes: bar lines, beats, and the snapping
+ * division's lines when finer, each level left out where it would crowd.
+ * Only what's in view is drawn.
+ */
+function GridLayer({
+    grid, pps, width, scrollRef, top,
+}) {
+    const view = useScrollView(scrollRef);
+    const t0 = Math.max(0, (view.l - HEAD_W - 40) / pps);
+    const t1 = (view.l + view.w) / pps;
+    const lines = gridLines(grid, t0, t1, 6 / pps);
+    return (
+        <div className={styles.gridLayer} style={{ left: HEAD_W, width, top }} aria-hidden="true">
+            <svg width="100%" height="100%" shapeRendering="crispEdges">
+                {lines.map((l) => {
+                    const x = Math.round(l.t * pps) + 0.5;
+                    return <line key={l.t} x1={x} x2={x} y1="0" y2="100%" className={l.level === 'bar' ? styles.gridBar : l.level === 'beat' ? styles.gridBeat : styles.gridSub} />;
+                })}
+            </svg>
+        </div>
+    );
+}
+
+/** The ruler's bar numbers (and beats, zoomed in: 5.2), under its seconds. */
+function BarRuler({ grid, pps, scrollRef }) {
+    const view = useScrollView(scrollRef);
+    const t0 = Math.max(0, (view.l - HEAD_W - 60) / pps);
+    const t1 = (view.l + view.w) / pps;
+    // Labels no closer than about 30px: every beat, every bar, or every few bars.
+    const marks = gridLines({ ...grid, step: grid.beat }, t0, t1, 30 / pps);
+    return (
+        <div className={styles.barRow}>
+            {marks.map((m) => (
+                <span key={m.t} className={m.level === 'bar' ? styles.barMark : styles.beatMark} style={{ left: m.t * pps }}>
+                    {m.level === 'bar' ? m.bar : `${m.bar}.${m.beat}`}
+                </span>
+            ))}
+        </div>
+    );
+}
+
+/** The grid's settings: tempo, where bar 1 starts (to the hundredth of a millisecond), bar length, what snaps. */
+function GridMenu({
+    at, grid, onClose,
+}) {
+    const comp = useComp();
+    const ref = useRef(null);
+    useEffect(() => {
+        const away = (e) => { if (ref.current && !ref.current.contains(e.target) && !e.target.closest?.('[data-grid-menu-button]')) onClose(); };
+        const esc = (e) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('pointerdown', away, true);
+        window.addEventListener('keydown', esc);
+        return () => { window.removeEventListener('pointerdown', away, true); window.removeEventListener('keydown', esc); };
+    }, [onClose]);
+    const row = (label, control, title) => (
+        <div className={styles.gridMenuRow} title={title}>
+            <span>{label}</span>
+            {control}
+        </div>
+    );
+    // Bar 1 on the playhead (or the downbeat before it, a bar or more in).
+    const downbeatHere = () => {
+        const t = comp.now();
+        const ms = ((t % grid.bar) + grid.bar) % grid.bar;
+        comp.setGrid({ offsetMs: Math.round(ms * 1e9) / 1e6 });
+    };
+    return createPortal(
+        <div ref={ref} className={`${styles.menu} ${styles.gridMenu}`} style={{ left: Math.min(at.x, window.innerWidth - 290), bottom: Math.max(8, window.innerHeight - at.y + 4) }}>
+            <div className={styles.menuTitle}>Tempo grid</div>
+            {row('Tempo (BPM)', <NumberBox value={grid.bpm} step={0.001} onCommit={(v) => { if (v > 0) comp.setTempo(Math.min(999, v)); }} />, "The project's tempo (as in Output): tempo fields follow it too")}
+            {row('Bar 1 at (ms)', <NumberBox value={grid.offsetMs} step={0.01} onCommit={(v) => comp.setGrid({ offsetMs: v }, 'grid:offset')} />, "Where the first downbeat is: the silence a render starts with, if any")}
+            <div className={styles.gridMenuBtns}>
+                {[-1, -0.1, 0.1, 1].map((d) => (
+                    <button key={d} type="button" className={styles.btn} title={`Move bar 1 ${d > 0 ? 'later' : 'earlier'} by ${Math.abs(d)} ms`} onClick={() => comp.setGrid({ offsetMs: Math.round((grid.offsetMs + d) * 100) / 100 }, 'grid:offset')}>
+                        {d > 0 ? `+${d}` : d}
+                    </button>
+                ))}
+                <button type="button" className={styles.btn} title="Put a downbeat on the playhead (hold Alt while scrubbing to place it freely)" onClick={downbeatHere}>At playhead</button>
+            </div>
+            {row('Beats a bar', <NumberBox value={grid.beatsPerBar} step={1} onCommit={(v) => { if (v >= 1) comp.setGrid({ beatsPerBar: Math.min(32, Math.round(v)) }); }} />)}
+            <div className={styles.menuSep} />
+            <div className={styles.menuTitle}>What snaps to it</div>
+            {GRID_TARGETS.map(([key, label]) => (
+                <button
+                    key={key}
+                    type="button"
+                    className={styles.menuItem}
+                    onClick={() => comp.setGrid({ [key]: grid[key] === false })}
+                >
+                    <span className={`${styles.check} ${grid[key] !== false ? styles.checkOn : ''}`} style={{ gridColumn: 'auto', display: 'inline-block', flex: 'none' }} />
+                    {label}
+                </button>
+            ))}
+            <p className={styles.hint} style={{ padding: '4px 10px 2px', margin: 0 }}>Hold Alt while dragging to place something off the grid.</p>
+        </div>,
+        document.body,
+    );
+}
 
 function niceStep(pps) {
     const steps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
@@ -244,6 +379,11 @@ export default function Timeline() {
     const { project } = comp;
     const [pps, setPps] = useState(60); // pixels per second
     const [snap, setSnap] = useState(true);
+    const [bars, setBarsState] = useState(readBars);
+    const setBars = (on) => { setBarsState(on); writeBars(on); };
+    const [gridMenu, setGridMenu] = useState(null);
+    const grid = useMemo(() => gridOf(project), [project]);
+    const bbRef = useRef(null);
     const [follow, setFollowState] = useState(readFollow);
     const followRef = useRef(follow);
     followRef.current = follow;
@@ -280,6 +420,11 @@ export default function Timeline() {
 
     useTick((t) => {
         timeRef.current = t;
+        if (bbRef.current) {
+            const b = barBeatAt(t, grid);
+            const s = b.bar < 1 ? '–' : `${b.bar}.${b.beat}.${b.sixteenth}`;
+            if (bbRef.current.textContent !== s) bbRef.current.textContent = s;
+        }
         const x = HEAD_W + t * pps;
         if (playheadRef.current) playheadRef.current.style.transform = `translateX(${x}px)`;
         if (cueRef.current) {
@@ -342,23 +487,36 @@ export default function Timeline() {
         return Math.max(0, (clientX - box.left - HEAD_W + sc.scrollLeft) / pps);
     }, [pps]);
 
-    // Snap points: the playhead, 0, and every clip edge.
-    const snapTo = useCallback((t, ignoreId) => {
-        if (!snap) return t;
-        const cands = [0, timeRef.current];
-        project.clips.forEach((c) => { if (c.id !== ignoreId) cands.push(c.start, clipEnd(c)); });
-        const tol = 7 / pps;
-        let best = t;
-        let d = tol;
-        cands.forEach((x) => { if (Math.abs(x - t) < d) { d = Math.abs(x - t); best = x; } });
-        return best;
-    }, [snap, project.clips, pps]);
+    // Snap points: the playhead, 0, and every clip edge (when Snap is on);
+    // and the tempo grid, for `what` ('clips', 'keys', 'cuts') when it
+    // snaps there: on its nearest line, unless an edge is nearer still.
+    // Alt held (`ev.altKey`) places it freely.
+    const snapTo = useCallback((t, ignoreId = null, what = 'clips', ev = null) => {
+        if (ev?.altKey) return t;
+        let best = null;
+        if (snap) {
+            const cands = [0, timeRef.current];
+            project.clips.forEach((c) => { if (c.id !== ignoreId) cands.push(c.start, clipEnd(c)); });
+            let d = 7 / pps;
+            cands.forEach((x) => { if (Math.abs(x - t) < d) { d = Math.abs(x - t); best = x; } });
+        }
+        if (gridSnaps(grid, what)) {
+            const g = snapToGrid(t, grid);
+            return best !== null && Math.abs(best - t) < Math.abs(g - t) ? best : g;
+        }
+        return best ?? t;
+    }, [snap, project.clips, pps, grid]);
+    /** Where a scrub puts the playhead: on the grid when the playhead snaps to it (not with Alt). */
+    const scrubTime = (ev) => {
+        const t = timeAt(ev.clientX);
+        return gridSnaps(grid, 'playhead') && !ev.altKey ? snapToGrid(t, grid) : t;
+    };
 
     // ---- Scrubbing
     const scrub = (e) => {
         if (e.button !== 0) return;
-        comp.seek(timeAt(e.clientX));
-        const move = (ev) => comp.seek(timeAt(ev.clientX));
+        comp.seek(scrubTime(e));
+        const move = (ev) => comp.seek(scrubTime(ev));
         const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up);
@@ -382,8 +540,8 @@ export default function Timeline() {
             comp.updateClip(clip.id, (c) => {
                 if (mode === 'move') {
                     let start = Math.max(0, orig.start + dt);
-                    const s1 = snapTo(start, clip.id);
-                    const s2 = snapTo(start + orig.dur, clip.id) - orig.dur;
+                    const s1 = snapTo(start, clip.id, 'clips', ev);
+                    const s2 = snapTo(start + orig.dur, clip.id, 'clips', ev) - orig.dur;
                     start = Math.abs(s1 - start) <= Math.abs(s2 - start) ? s1 : s2;
                     // Up / down onto another track of the same kind.
                     const el = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-track]');
@@ -393,7 +551,7 @@ export default function Timeline() {
                     return { ...c, start, trackId };
                 }
                 if (mode === 'left') {
-                    let start = snapTo(Math.max(0, orig.start + dt), clip.id);
+                    let start = snapTo(Math.max(0, orig.start + dt), clip.id, 'clips', ev);
                     start = Math.min(start, clipEnd(orig) - 0.05);
                     const d = start - orig.start;
                     const inPt = m?.kind === 'stage' ? 0 : orig.in + d * (orig.rate || 1);
@@ -401,7 +559,7 @@ export default function Timeline() {
                     if (!fits(comp.project, c.trackId, start, clipEnd(orig) - start, clip.id)) return c;
                     return { ...c, start, in: inPt, dur: clipEnd(orig) - start };
                 }
-                let end = snapTo(clipEnd(orig) + dt, clip.id);
+                let end = snapTo(clipEnd(orig) + dt, clip.id, 'clips', ev);
                 end = Math.max(orig.start + 0.05, end);
                 if (!fits(comp.project, c.trackId, orig.start, end - orig.start, clip.id)) return c;
                 return { ...c, dur: end - orig.start };
@@ -421,21 +579,21 @@ export default function Timeline() {
         if (!e.dataTransfer.types.includes('application/x-compositor-media')) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = 'copy';
-        setDrop({ track: track.id, t: snapTo(timeAt(e.clientX)) });
+        setDrop({ track: track.id, t: snapTo(timeAt(e.clientX), null, 'clips', e) });
     };
     const onDrop = (e, track) => {
         const id = e.dataTransfer.getData('application/x-compositor-media');
         setDrop(null);
         if (!id) return;
         e.preventDefault();
-        comp.placeMedia(id, { trackId: track.id, at: snapTo(timeAt(e.clientX)) });
+        comp.placeMedia(id, { trackId: track.id, at: snapTo(timeAt(e.clientX), null, 'clips', e) });
     };
 
     // ---- Keyframe lanes
     const keyLaneDown = (e, ctrl) => {
         if (e.button !== 0 || e.target !== e.currentTarget) return;
         const box = e.currentTarget.getBoundingClientRect();
-        const t = snapTo(timeAt(e.clientX));
+        const t = snapTo(timeAt(e.clientX), null, 'keys', e);
         const v = 1 - Math.max(0, Math.min(1, (e.clientY - box.top - 4) / (box.height - 8)));
         comp.addKey(ctrl.id, t, Math.round(v * 100) / 100);
     };
@@ -445,7 +603,7 @@ export default function Timeline() {
         comp.select({ kind: 'controller', id: ctrl.id });
         const lane = e.currentTarget.parentElement.getBoundingClientRect();
         const move = (ev) => {
-            const t = snapTo(timeAt(ev.clientX));
+            const t = snapTo(timeAt(ev.clientX), null, 'keys', ev);
             const v = 1 - Math.max(0, Math.min(1, (ev.clientY - lane.top - 4) / (lane.height - 8)));
             comp.updateController(ctrl.id, (c) => ({
                 ...c,
@@ -462,7 +620,7 @@ export default function Timeline() {
         e.stopPropagation();
         if (e.button !== 0) return;
         const move = (ev) => {
-            const t = Math.max(0, snapTo(timeAt(ev.clientX)));
+            const t = Math.max(0, snapTo(timeAt(ev.clientX), null, 'cuts', ev));
             comp.updateController(ctrl.id, (c) => ({
                 ...c, cuts: c.cuts.map((k) => (k.id === cut.id ? { ...k, t } : k)).sort((a, b) => a.t - b.t),
             }), false, `cut:${cut.id}`);
@@ -819,6 +977,7 @@ export default function Timeline() {
                     />
                 );
             })()}
+            {gridMenu && <GridMenu at={gridMenu} grid={grid} onClose={() => setGridMenu(null)} />}
             <div className={styles.tlBar}>
                 <button type="button" className={styles.btn} title="Add video track" onClick={() => comp.addTrack('video')}><Plus size={12} /><Film size={12} /></button>
                 <button type="button" className={styles.btn} title="Add audio track" onClick={() => comp.addTrack('audio')}><Plus size={12} /><Music size={12} /></button>
@@ -833,6 +992,29 @@ export default function Timeline() {
                     <Scissors size={12} /> {selectedSwitch ? 'Cut' : 'Split'}
                 </button>
                 <button type="button" className={`${styles.btn} ${snap ? styles.btnOn : ''}`} title="Snap to edges and the playhead" onClick={() => setSnap(!snap)}><Magnet size={12} /></button>
+                <button
+                    type="button"
+                    className={`${styles.btn} ${grid.snap ? styles.btnOn : ''}`}
+                    title={grid.snap ? 'Snapping to the tempo grid (click to stop; Alt while dragging places freely)' : 'Snap to the tempo grid'}
+                    aria-pressed={grid.snap}
+                    onClick={() => comp.setGrid({ snap: !grid.snap })}
+                >
+                    <Grid3x3 size={12} />
+                </button>
+                <select className={styles.gridDiv} value={grid.div} title="What the grid snaps to" onChange={(e) => comp.setGrid({ div: e.target.value })}>
+                    {GRID_DIVS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+                <button
+                    type="button"
+                    data-grid-menu-button
+                    className={`${styles.btn} ${gridMenu ? styles.btnOn : ''}`}
+                    title={`Tempo grid: ${+grid.bpm.toFixed(3)} BPM, bar 1 at ${grid.offsetMs} ms, ${grid.beatsPerBar} beats a bar`}
+                    onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setGridMenu(gridMenu ? null : { x: r.left, y: r.top }); }}
+                >
+                    <Settings2 size={12} />
+                </button>
+                <button type="button" className={`${styles.btn} ${bars ? styles.btnOn : ''}`} title={bars ? 'Hide bars and the grid' : 'Show bars and the grid'} aria-pressed={bars} onClick={() => setBars(!bars)}><Ruler size={12} /></button>
+                <span ref={bbRef} className={styles.bbReadout} title="The playhead in bars: bar.beat.sixteenth" />
                 <button type="button" className={`${styles.btn} ${follow ? styles.btnOn : ''}`} title={follow ? 'Following the playhead while playing (click to stop)' : 'Follow the playhead while playing'} aria-pressed={follow} onClick={() => setFollow(!follow)}><LocateFixed size={12} /></button>
                 <span className={styles.barSep} />
                 <button
@@ -864,10 +1046,12 @@ export default function Timeline() {
             </div>
             <div ref={scrollRef} className={styles.lanes}>
                 <div className={styles.lanesInner} style={{ width: width + HEAD_W }}>
-                    <div className={styles.ruler}>
+                    {bars && <GridLayer grid={grid} pps={pps} width={width} scrollRef={scrollRef} top={RULER_H + BARS_H} />}
+                    <div className={`${styles.ruler} ${bars ? styles.rulerBars : ''}`}>
                         <div className={styles.rulerPad} />
                         <div className={styles.rulerTrack} style={{ width }} onPointerDown={scrub}>
                             {ticks.map((t) => <span key={t} className={styles.tick} style={{ left: t * pps }}>{fmtT(t)}</span>)}
+                            {bars && <BarRuler grid={grid} pps={pps} scrollRef={scrollRef} />}
                         </div>
                     </div>
                     {videoTracks.map(trackRow)}

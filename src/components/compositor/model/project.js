@@ -14,6 +14,11 @@
 //                linkable value (model/globals.js)
 //   tempo        the project's BPM, which every tempo field follows until it
 //                is given its own (model/tempo.js)
+//   grid         the tempo grid the timeline shows and snaps to: its
+//                division, first downbeat (ms) and bar length (model/grid.js)
+//   scripts      Python run every frame to override parameters
+//                (model/scripts.js); objects, tracks and controllers may
+//                carry a `sid`, the unique name scripts call them by
 //
 // Files that point at media this machine does not have still open; the
 // missing media is flagged and can be relocated.
@@ -24,6 +29,8 @@ import {
 } from './controllers';
 import { DEFAULT_TEMPO, projectTempo } from './tempo';
 import { normalizeBreakdown } from './breakdown';
+import { normalizeScript, dedupeScriptNames } from './scripts';
+import { normalizeGrid } from './grid';
 
 export const PROJECT_FORMAT = 'compositor-project';
 // v2: the sound-driven spline 'manifold' became 'soundSpline' (a Manifold is the Manifolds tool's object now).
@@ -107,6 +114,8 @@ export function createProject(name = 'Untitled') {
         controllers: [...trackControllers(() => newId('ctl'), a1, undefined, g1.id), ...stockControllers(() => newId('ctl'))],
         controllerGroups: [g1],
         variables: [],
+        scripts: [],
+        grid: normalizeGrid(null),
     };
 }
 
@@ -391,7 +400,7 @@ export function parseProject(text) {
         if (!breakdown) { dropped.add(m.id); return []; }
         return [{ ...m, breakdown }];
     });
-    return pruneScenes({
+    return dedupeScriptNames(pruneScenes({
         ...base,
         ...data,
         output: { ...base.output, ...(data.output || {}) },
@@ -406,7 +415,9 @@ export function parseProject(text) {
         variables: (data.variables || []).filter((v) => v && v.symbol).map((v) => ({
             sub: '', set: 'real', min: -10, max: 10, step: 0.01, ...v, params: { value: 0, ...(v.params || {}) }, links: v.links || {},
         })),
-    });
+        scripts: (data.scripts || []).filter((x) => x && typeof x === 'object').map(normalizeScript),
+        grid: normalizeGrid(data.grid),
+    }));
 }
 
 /** Every link in the project that points at a controller, for its usage list. */

@@ -19,6 +19,13 @@ model/      plain data and pure functions, no three.js, no React
                   a text variable's words fill their own {{…}} (values, other
                   text variables), a loop back to itself showing ?
   acoustics.js    a sound's features (STFT, once per sound) and a Sound spline's keypoints from them
+  script.js       scripts' language: a small Python (if/elif/else, assignment, f-strings, slices,
+                  builtins, math; no loops or functions), lexed losslessly so the editor colours what runs
+  scripts.js      script overrides (project.scripts): run once a frame after links (resolve.js's
+                  scriptRun), their writes winning; what names mean (objects, tracks and controllers
+                  by script id: `sid`, else their own id; variables by symbol, γ_0, or spelled, gamma_0;
+                  time, frame, beat…);
+                  script ids kept unique (a copy's becomes name_2) and renamed in scripts on request
   curvePresets.js ready-made equations (the Curve's shapes among them)
   splineLabels.js a spline's points as child objects (marker + LaTeX label), kept in step with its points
   stageCopy.js    copying clips; a 3D stage's clip copies its whole stage as a new one
@@ -33,6 +40,10 @@ model/      plain data and pure functions, no three.js, no React
   project.js      the project document, scenes, file format
   cuts.js         auto-cut: filling a Switch from kicks or a tempo grid
   tempo.js        the project's tempo, which every tempo field follows until given its own
+  grid.js         the timeline's tempo grid (project.grid): bars and beats at the project's tempo
+                  from a first downbeat set to the hundredth of a millisecond (a render's leading
+                  silence), its lines in a range, snapping at a division (bar … 1/64, triplets) for
+                  what's chosen to snap (clips, keys, cuts, the playhead), bar.beat.sixteenth
   meshEdits.js    a scan's mesh edits (holes filled, faces cut, vertices moved) as a patch on its triangles
   storage.js      save / open (dev server → compositor-projects/, or files)
 engine/     three.js and media, no React
@@ -101,7 +112,9 @@ engine/     three.js and media, no React
   pointCover.js   what stands in front of the points for their glow: the 3D nearer than the points
                   around each pixel (and the real scene, for points at depth), and the 2D laid so far
   cutout.js       depth-only and G-buffer passes keep text's and pictures' cut-outs (only the letters hide)
-ui/         React: Sidebar (outliner) + Inspector, Timeline, Params (link menu),
+ui/         React: Sidebar (outliner) + Inspector, Timeline (with the tempo grid behind its lanes and
+            bar numbers under its seconds, the ruler button turning both off; Alt while dragging
+            places off the grid), Params (link menu),
             Maths (expression fields, spline points, variables), SoundSpline (its sound and keypoints),
             ManifoldPanel (a Manifold's look from a Manifolds preset, and its points),
             MeshEdit (the Scan mesh's Edit mesh panel), GradePanel (the colour grade, wherever one is),
@@ -109,6 +122,10 @@ ui/         React: Sidebar (outliner) + Inspector, Timeline, Params (link menu),
             lanes to tweak matches, making them and running the matcher), SocialOverlay (a phone app's UI
             over the frame while editing), TrackFrameOverlay (a selected video track's picture over the
             frame: drag to move, corners scale, edges crop with the rest held still, the knob turns),
+            Scripts (the Scripts section's rows, the script editor: a textarea over its coloured copy, with
+            completion, smart indent and error marks; every object, track and controller's Script id, copied
+            with a click, renamed with a dialog offering to change the scripts that use it; the "py" mark on
+            a parameter a script sets now),
             FrameTextOverlay (2D text, pictures and visualizers over the frame: Box sizes its box, Stretch
             pulls what it draws, Warp moves each corner). With the toolbar's Snap on, both snap when
             brought near the frame: a move its middle to the frame's middle and its sides to the frame's

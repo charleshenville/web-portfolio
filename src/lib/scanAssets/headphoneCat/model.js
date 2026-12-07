@@ -263,6 +263,12 @@ export const CAT_DEFAULTS = {
     hipDrop: 0,
     ground: false, // lowered until his lowest point rests on the floor
     breathe: 0,
+    // Float & flail: lifted off the floor, arms windmilling, legs pedalling
+    // for a floor that isn't there, on top of any pose. Amount 0 is off.
+    flail: 0,
+    flailHeight: 0.25, // how high he floats, a share of his height
+    flailSpeed: 1,
+    flailWobble: 12, // degrees his body tumbles about
 
     // Two poses and how far from the first to the second (link Mix to a
     // controller to move between them). A preset that moves (Type) moves
@@ -874,6 +880,65 @@ export class CatModel extends SackboyModel {
         return { from: full(whole(op.poseFrom)), to: full(whole(op.poseTo)), mix, move };
     }
 
+    /**
+     * Float & flail at time `t`, into `offs` (joint -> quaternion, body
+     * frame): arms windmilling out to his sides, never quite in step; legs
+     * pedalling and feet dabbing down for a floor that isn't there; his body
+     * tumbling slowly, chest and head righting against it; head looking down
+     * and about for somewhere to stand; ears out, tail swishing for balance.
+     * Everything scales with `op.flail`. Returns how far to lift his hips,
+     * in the rig's own space: a bob, and a little more on each downstroke.
+     */
+    flailLayer(op, t, offs) {
+        const a = Math.max(0, Math.min(1.5, op.flail));
+        const u = t * Math.max(0, op.flailSpeed ?? 1);
+        const W = (op.flailWobble ?? 12) * a;
+        const s = (hz, ph = 0) => Math.sin(TAU * hz * u + ph);
+        const e = new THREE.Euler();
+        const add = (j, x, y, z) => {
+            const q = new THREE.Quaternion().setFromEuler(e.set(x * a * D2R, y * a * D2R, z * a * D2R, 'XYZ'));
+            offs[j] = offs[j] ? offs[j].multiply(q) : q;
+        };
+        const addRaw = (j, x, y, z) => {
+            const q = new THREE.Quaternion().setFromEuler(e.set(x * D2R, y * D2R, z * D2R, 'XYZ'));
+            offs[j] = offs[j] ? offs[j].multiply(q) : q;
+        };
+        // Arms: out to the sides and windmilling, the paws tracing loops,
+        // each arm on its own beat and swinging wider and narrower.
+        const ARM = 2.1;
+        [['L', 1, 0], ['R', -1, 2.4]].forEach(([sd, m, ph]) => {
+            const wide = 0.75 + 0.25 * s(0.43, ph * 1.7);
+            const flap = s(ARM, ph) + 0.3 * s(ARM * 2.3, ph * 1.9);
+            add(`arm${sd}`, 50 * wide * Math.cos(TAU * ARM * u + ph), 0, m * (70 + 50 * wide * flap));
+            add(`hand${sd}`, 0, 0, m * 35 * s(ARM, ph - 1.1));
+        });
+        // Legs: pedalling, out of step, splaying and closing; the feet
+        // pointing down after them, feeling for the ground.
+        const LEG = 1.5;
+        [['L', 1, 0], ['R', -1, Math.PI + 0.5]].forEach(([sd, m, ph]) => {
+            const kick = s(LEG, ph) + 0.35 * s(LEG * 2.7, ph * 1.3);
+            add(`leg${sd}`, -15 + 45 * kick, 0, m * (16 + 12 * s(0.9, ph)));
+            add(`foot${sd}`, 25 + 30 * s(LEG, ph - 1.3), 0, 0);
+        });
+        // His body tumbles slowly; chest and head right themselves against it.
+        const tipX = W * (s(0.31) + 0.4 * s(0.73, 1.3));
+        const tipZ = W * 0.8 * (s(0.47, 1) + 0.3 * s(1.1, 0.4));
+        addRaw('hips', tipX, W * 0.6 * s(0.19, 2), tipZ);
+        addRaw('spine', -0.25 * tipX, 0, -0.3 * tipZ);
+        addRaw('chest', -0.2 * tipX + 6 * a * s(ARM, 0.8), 0, -0.3 * tipZ);
+        // Looking down and about for his footing.
+        add('neck', 3, 0, 0);
+        add('head', 6 + 6 * s(0.6, 0.5), 24 * s(0.35) + 9 * s(1.1, 2), 0);
+        addRaw('head', -0.3 * tipX, 0, -0.4 * tipZ);
+        // Ears out and fluttering, tail swishing for balance.
+        add('earL', 0, 0, -(16 + 9 * s(ARM * 1.3)));
+        add('earR', 0, 0, 16 + 9 * s(ARM * 1.3, 1));
+        add('tail', -8, 14 * s(0.9, 0.7), 0);
+        // Floating, bobbing, and lifted a little on each downstroke.
+        const H = Math.max(0, op.flailHeight ?? 0.25) * this.rig.height;
+        return a * H * (1 + 0.12 * s(0.55) + 0.06 * Math.max(0, -Math.cos(TAU * ARM * u)));
+    }
+
     /** Sample clip `name` at `t` into `out` (bone -> { q, p }). */
     sampleClip(name, t, out) {
         const c = this.clips[name];
@@ -948,6 +1013,7 @@ export class CatModel extends SackboyModel {
         // Ear flicks: positive folds the ear outward.
         addOff('earL', Z, -op.earL * D2R);
         addOff('earR', Z, op.earR * D2R);
+        const floatLift = op.flail > 0 ? this.flailLayer(op, ctx.musicTime ?? this.clock, offs) : 0;
         this.offsets = offs;
 
         // Bones: rest, then clip, pose and layers.
@@ -1021,6 +1087,8 @@ export class CatModel extends SackboyModel {
             this.scene.updateMatrixWorld(true);
             rig.bone.hips.position.y -= this.lowestY();
         }
+        // Floating: lifted off wherever he'd stand (off the floor, when he rests on it).
+        if (floatLift) rig.bone.hips.position.y += floatLift;
 
         // The face.
         const want = this.faceTargets(op);

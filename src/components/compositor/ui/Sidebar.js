@@ -31,6 +31,7 @@ import {
 } from '../model/stack';
 import { projectTempo } from '../model/tempo';
 import Inspector from './Inspector';
+import { ScriptRow } from './Scripts';
 import styles from '../compositor.module.css';
 
 const ICONS = {
@@ -593,6 +594,18 @@ function Outliner() {
                         ...(open ? members.map((c) => ctrlRow(c, 2)) : []),
                     ];
                 })}
+            </Section>
+
+            <Section
+                id="scripts"
+                folds={folds}
+                title="Scripts"
+                actions={(
+                    <span><button type="button" className={styles.btn} title="Add script" aria-label="Add script" onClick={() => comp.addScript()}><Plus size={13} /></button></span>
+                )}
+            >
+                {!(project.scripts || []).length && <div className={styles.empty}>Python run every frame to override what anything shows: if a text says one thing at some moment, make it say another.</div>}
+                {(project.scripts || []).map((s) => <ScriptRow key={s.id} s={s} />)}
             </Section>
         </div>
     );

@@ -2135,3 +2135,379 @@ input.rotoBtn {
 .socialPlus svg {
     filter: none;
 }
+
+/* ---- Scripts ----
+   A code editor in the inspector: a transparent textarea over its coloured
+   copy (the same font, size and spacing, so the caret sits on the letters),
+   line numbers beside it. Colours from the controller palette. */
+
+.code {
+    position: relative;
+    display: flex;
+    border: 1px solid var(--line);
+    background: #0b0b0b;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 17px;
+    overflow: hidden;
+}
+
+.code:focus-within {
+    border-color: var(--line-strong);
+}
+
+.codeGutter {
+    flex: none;
+    width: 30px;
+    overflow: hidden;
+    padding: 7px 0;
+    border-right: 1px solid var(--line);
+    color: var(--faint);
+    text-align: right;
+    user-select: none;
+}
+
+.codeNum {
+    height: 17px;
+    padding-right: 6px;
+    font-size: 10px;
+}
+
+.codeNumBad {
+    color: var(--rec);
+}
+
+.codeBody {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.codeHl,
+.codeInput {
+    font: inherit;
+    line-height: 17px;
+    tab-size: 4;
+    white-space: pre;
+    letter-spacing: 0;
+}
+
+.codeHl {
+    position: absolute;
+    top: 0;
+    left: 0;
+    padding: 7px 8px;
+    min-width: 100%;
+    pointer-events: none;
+    color: var(--fg);
+}
+
+.codeLine {
+    height: 17px;
+}
+
+.codeHint {
+    color: var(--faint);
+    font-style: italic;
+}
+
+.codeInput {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 7px 8px;
+    border: none;
+    outline: none;
+    resize: none;
+    background: transparent;
+    color: transparent;
+    caret-color: var(--fg);
+    overflow: auto;
+}
+
+.codeInput::selection {
+    background: rgba(91, 156, 245, 0.35);
+    color: transparent;
+}
+
+.codeInput::placeholder {
+    color: var(--faint);
+}
+
+.codeInput::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+.cKw { color: #5b9cf5; }
+.cConst { color: #a58bff; }
+.cNum { color: #a58bff; }
+.cStr { color: #3fcf98; }
+.cComment { color: var(--faint); font-style: italic; }
+.cOp { color: var(--dim); }
+.cRef { color: #8ccff5; }
+.cVar { color: #a8e6c4; }
+.cAttr { color: #c4e1ff; }
+.cBuiltin { color: #7fa6ff; }
+.cBad { color: var(--rec); }
+
+.cErr {
+    text-decoration: underline wavy var(--rec);
+    text-decoration-skip-ink: none;
+    text-underline-offset: 3px;
+}
+
+.cWarn {
+    text-decoration: underline wavy #ffb347;
+    text-decoration-skip-ink: none;
+    text-underline-offset: 3px;
+}
+
+.codeStatus {
+    margin-top: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.codeErr { color: var(--rec); }
+.codeErrOld { color: var(--rec); opacity: 0.7; }
+.codeWarn { color: #ffb347; }
+.codeDim { color: var(--faint); }
+.codeWrite { color: var(--fg); padding-left: 8px; white-space: pre-wrap; }
+
+.kbd {
+    border: 1px solid var(--line);
+    padding: 0 3px;
+    color: var(--dim);
+}
+
+.hint code {
+    font-family: var(--mono);
+    color: var(--dim);
+}
+
+/* The completion list, at the caret. */
+.complete {
+    min-width: 240px;
+    max-width: 340px;
+    max-height: 200px;
+    padding: 2px 0;
+}
+
+.completeItem {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    height: 20px;
+    padding: 0 8px;
+    background: none;
+    border: none;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: 11px;
+}
+
+.completeOn {
+    background: var(--hover);
+    box-shadow: inset 2px 0 0 #5b9cf5;
+}
+
+.completeKind {
+    flex: none;
+    width: 12px;
+    text-align: center;
+    color: var(--dim);
+}
+
+.completeLabel {
+    flex: none;
+    max-width: 60%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--fg);
+}
+
+.completeSub {
+    color: var(--faint);
+}
+
+.completeDetail {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: right;
+    color: var(--faint);
+}
+
+/* Script id, under an inspector's name. */
+.sidRow {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px 0;
+}
+
+.sidLabel {
+    flex: none;
+    white-space: nowrap;
+    color: var(--faint);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.sidInput {
+    flex: 1;
+    min-width: 0;
+    background: none;
+    border: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #8ccff5;
+    padding: 2px 4px;
+}
+
+.sidInput:focus {
+    border-color: var(--line-strong);
+    outline: none;
+}
+
+.sidBad,
+.sidBad:focus {
+    border-color: var(--rec);
+}
+
+/* On a parameter a script is setting now. */
+.scriptMark {
+    font-family: var(--mono);
+    font-size: 9px;
+    line-height: 1;
+    padding: 1px 2px;
+    border: 1px solid #7fa6ff;
+    color: #7fa6ff;
+}
+
+.olDot {
+    width: 7px;
+    height: 7px;
+    border: 1px solid currentColor;
+    display: inline-block;
+}
+
+/* ---- Tempo grid ----
+   Behind the lanes like a DAW's playlist: bars, then beats, then the
+   snapping division, each fainter. The ruler numbers bars under its seconds. */
+
+.gridLayer {
+    position: absolute;
+    bottom: 0;
+    z-index: 0;
+    pointer-events: none;
+}
+
+.gridLayer svg {
+    display: block;
+}
+
+.gridBar { stroke: rgba(236, 235, 230, 0.2); stroke-width: 1; }
+.gridBeat { stroke: rgba(236, 235, 230, 0.09); stroke-width: 1; }
+.gridSub { stroke: rgba(236, 235, 230, 0.045); stroke-width: 1; }
+
+.rulerBars {
+    height: 38px;
+}
+
+.rulerBars .tick {
+    bottom: auto;
+    height: 22px;
+}
+
+.barRow {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 22px;
+    height: 16px;
+    border-top: 1px solid var(--line);
+    pointer-events: none;
+}
+
+.barMark,
+.beatMark {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    padding-left: 3px;
+    font-size: 9px;
+    line-height: 15px;
+    white-space: nowrap;
+}
+
+.barMark {
+    border-left: 1px solid var(--line-strong);
+    color: var(--fg);
+}
+
+.beatMark {
+    border-left: 1px solid var(--line);
+    color: var(--faint);
+}
+
+.gridDiv {
+    height: 28px;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--fg);
+    font: inherit;
+    font-size: 10px;
+    padding: 0 2px;
+}
+
+.gridDiv option {
+    background: var(--raised);
+}
+
+.bbReadout {
+    min-width: 52px;
+    color: var(--dim);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    padding: 0 4px;
+}
+
+.gridMenu {
+    min-width: 260px;
+    max-width: 290px;
+}
+
+.gridMenuRow {
+    display: grid;
+    grid-template-columns: 1fr 96px;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 10px;
+    color: var(--dim);
+}
+
+.gridMenuBtns {
+    display: flex;
+    gap: 3px;
+    padding: 2px 10px 6px;
+}
+
+.gridMenuBtns .btn {
+    flex: 1 1 auto;
+    height: 22px;
+    border: 1px solid var(--line);
+    font-size: 10px;
+    padding: 0 4px;
+}

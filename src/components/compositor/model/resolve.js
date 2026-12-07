@@ -8,6 +8,7 @@ import {
 import { applyMap, mixColor } from './maps';
 import { paramDefs, trackDefs } from './schema';
 import { projectTempo, withTempo } from './tempo';
+import { runScripts } from './scripts';
 
 /**
  * A per-frame evaluation context: controller values are worked out once a
@@ -95,7 +96,28 @@ function tempoKeys(defs) {
     return k;
 }
 
-function resolveWith(owner, defs, frame) {
+/**
+ * What the project's scripts set at `frame` (model/scripts.js), run once a
+ * frame, the first time anything is resolved.
+ */
+export function scriptRun(frame) {
+    if (!frame.scriptRun) {
+        // Set first: what the scripts read is resolved without them.
+        frame.scriptRun = { over: new Map(), report: new Map() };
+        // eslint-disable-next-line no-use-before-define
+        frame.scriptRun = runScripts(frame, (owner, defs) => resolveWith(owner, defs, frame, false));
+    }
+    return frame.scriptRun;
+}
+
+function resolveWith(owner, defs, frame, scripted = true) {
+    const params = resolveLinks(owner, defs, frame);
+    if (!scripted || !frame?.project?.scripts?.length) return params;
+    const ov = scriptRun(frame).over.get(owner.id);
+    return ov ? { ...params, ...ov } : params;
+}
+
+function resolveLinks(owner, defs, frame) {
     const links = owner.links;
     const tempos = tempoKeys(defs).filter((key) => !(Number.isFinite(owner.params[key]) && owner.params[key] > 0));
     if (tempos.length) {

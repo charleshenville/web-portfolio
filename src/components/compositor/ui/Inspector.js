@@ -39,6 +39,8 @@ import { MODEL_EXT, uploadName } from '../engine/modelFormats';
 import { listPresets, loadPreset, readPresetFile } from '../../quadtree/presets';
 import { presetToParams } from '../../quadtree/fxParams';
 import { ParamRow, NumberBox, StatePicker } from './Params';
+import { ScriptInspector, ScriptIdRow } from './Scripts';
+import { gridOf, gridSnaps, onGridLine } from '../model/grid';
 import {
     EquationEditor, SplineEditor, TextDynamic, CurveConvert, UsedVariables, VariableInspector, SplinePointList, PointOf,
 } from './Maths';
@@ -904,6 +906,7 @@ function ObjectInspector({ obj }) {
                     </>
                 )}
             </div>
+            <ScriptIdRow kind="objects" entity={obj} />
             {type.groups.map((g) => {
                 if (g.screenOnly && !isScreen) return null;
                 if (g.when && !g.when(p)) return null;
@@ -933,6 +936,7 @@ function ObjectInspector({ obj }) {
                                 key={d.key}
                                 def={d}
                                 value={p[d.key]}
+                                owner={obj.id}
                                 link={obj.links?.[d.key]}
                                 onChange={(v) => comp.setParam(obj.id, d.key, v)}
                                 onLink={(l) => comp.setLink(obj.id, d.key, l)}
@@ -1106,7 +1110,18 @@ function KeyTools({ ctrl }) {
                 onChange={setV}
             />
             <div className={styles.wideRow}>
-                <button type="button" className={styles.btn} onClick={() => comp.addKey(ctrl.id, comp.now(), v)}>Key at playhead</button>
+                <button
+                    type="button"
+                    className={styles.btn}
+                    onClick={() => {
+                        // On the tempo grid's line, exactly, when the playhead is on one and keys snap to it.
+                        const g = gridOf(comp.project);
+                        const now = comp.now();
+                        comp.addKey(ctrl.id, (gridSnaps(g, 'keys') ? onGridLine(now, g) : null) ?? now, v);
+                    }}
+                >
+                    Key at playhead
+                </button>
                 <button type="button" className={styles.btn} onClick={() => comp.updateController(ctrl.id, (c) => ({ ...c, keys: [] }), true)}>Clear</button>
             </div>
             <Field label="Keys">{ctrl.keys.length}</Field>
@@ -1327,6 +1342,7 @@ function ControllerInspector({ ctrl }) {
                 <button type="button" className={styles.olToggle} title="Duplicate, linked to nothing (⌘D; or ⌘C, ⌘V)" onClick={() => comp.duplicateController(ctrl.id)}><Copy size={12} /></button>
                 <button type="button" className={styles.olToggle} title="Delete" onClick={() => comp.removeController(ctrl.id)}><Trash2 size={12} /></button>
             </div>
+            <ScriptIdRow kind="controllers" entity={ctrl} />
             <div className={styles.groupBody} style={{ paddingTop: 8 }}>
                 <Meter ctrl={ctrl} />
                 <div style={{ display: 'flex', gap: 4 }}>
@@ -1740,6 +1756,7 @@ function TrackInspector({ track }) {
             key={d.key}
             def={d}
             value={params[d.key]}
+            owner={track.id}
             link={track.links?.[d.key]}
             onChange={(v) => comp.updateTrack(track.id, (t) => ({ ...t, params: { ...t.params, [d.key]: v } }), false, `tp:${track.id}:${d.key}`)}
             onLink={(l) => comp.setTrackLink(track.id, d.key, l)}
@@ -1753,6 +1770,7 @@ function TrackInspector({ track }) {
                 <span className={styles.insKind}>{track.kind} track</span>
                 <button type="button" className={styles.olToggle} title="Delete track and its clips" onClick={() => comp.removeTrack(track.id)}><Trash2 size={12} /></button>
             </div>
+            <ScriptIdRow kind="tracks" entity={track} />
             <div className={styles.groupBody} style={{ paddingTop: 8 }}>
                 {track.kind === 'video' && (
                     <p className={styles.hint}>Link Visible to a Switch to cut between tracks.</p>
@@ -1902,6 +1920,10 @@ export default function Inspector() {
     if (sel?.kind === 'controller') {
         const c = P.controllers.find((x) => x.id === sel.id);
         if (c) return <ControllerInspector key={c.id} ctrl={c} />;
+    }
+    if (sel?.kind === 'script') {
+        const s = (P.scripts || []).find((x) => x.id === sel.id);
+        if (s) return <ScriptInspector key={s.id} script={s} />;
     }
     if (sel?.kind === 'clip') {
         const c = P.clips.find((x) => x.id === sel.id);

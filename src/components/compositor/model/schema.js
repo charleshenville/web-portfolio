@@ -1303,6 +1303,16 @@ export const OBJECT_TYPES = {
                 ],
             },
             {
+                title: 'Float & flail',
+                hint: 'Floating off the ground and flailing to find his footing: arms windmilling, legs pedalling, feet feeling for the floor, his body tumbling about, on top of any pose. Amount 0 is off; link it to a controller to ease him in and out. Height is a share of his height, above where he would stand (above the floor with Rest on the floor). It follows the timeline, so it plays the same every time.',
+                params: [
+                    num('flail', 'Amount', 0, 1.5, 0.01, 0),
+                    num('flailHeight', 'Height', 0, 2, 0.005, CAT_DEFAULTS.flailHeight, { when: (p) => p.flail > 0 }),
+                    num('flailSpeed', 'Speed', 0, 3, 0.01, CAT_DEFAULTS.flailSpeed, { when: (p) => p.flail > 0 }),
+                    num('flailWobble', 'Tumble (\u00b0)', 0, 45, 0.5, CAT_DEFAULTS.flailWobble, { when: (p) => p.flail > 0 }),
+                ],
+            },
+            {
                 title: 'Sleep Z\u2019s',
                 hint: 'Letters floating up off his head in an S, each shrinking away to nothing as it climbs. Size, rise, S width, drift and where they start are shares of his height. Drift leans them off to one side (negative: the other). Pairs with the Sleep pose, but any pose can have them.',
                 params: [

@@ -14,6 +14,7 @@ import {
 import { linkValue } from '../model/resolve';
 import { projectTempo } from '../model/tempo';
 import { useComp, useTick } from './context';
+import { ScriptMark } from './Scripts';
 import ColorPicker, { isPickerEvent } from '../../ui/ColorPicker';
 import styles from '../compositor.module.css';
 
@@ -291,7 +292,9 @@ export function LinkMenu({ at, def, value, link, onLink, onReset, onClose }) {
  * One parameter. `owner` is whatever holds it (an object or a track), so
  * a linked control can show where its controller has it right now.
  */
-export function ParamRow({ def, value, link, onChange, onLink, onCommit }) {
+export function ParamRow({
+    def, value, link, onChange, onLink, onCommit, owner = null,
+}) {
     const comp = useComp();
     const [menu, setMenu] = useState(null);
     const tickRef = useRef(null);
@@ -433,6 +436,7 @@ export function ParamRow({ def, value, link, onChange, onLink, onCommit }) {
             <span className={styles.rowLabel}>
                 {linked && <span className={styles.linkDot} style={{ background: ctrl.color }} />}
                 {def.label}
+                {owner && <ScriptMark owner={owner} param={def.key} />}
                 {def.tempo && (follows
                     ? <span className={styles.tempoTag} title="Follows the project's tempo (Output). Type a value to give this its own.">project</span>
                     : <button type="button" className={styles.tempoTag} title="Follow the project's tempo again" onClick={() => { onChange(null); onCommit?.(); }}>use project</button>)}

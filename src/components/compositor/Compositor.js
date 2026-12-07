@@ -36,6 +36,10 @@ import {
     makeController, isCut, nthColor, trackControllers,
 } from './model/controllers';
 import { makeVariable, splineSymbol, isSplineObject } from './model/globals';
+import { makeScript, dedupeScriptNames, renameInSource } from './model/scripts';
+import {
+    normalizeGrid, gridOf, gridSnaps, onGridLine,
+} from './model/grid';
 import { VARIABLE_LETTERS, SPLINE_LETTERS } from './model/expr';
 import { CURVE_FORMULAS } from './model/curvePresets';
 import { ALL_POINTS } from './model/spline';
@@ -218,6 +222,8 @@ export default function Compositor() {
         if (!next || next === prev) return prev;
         // Children go with their parents; spline labels keep up with their points.
         if (next.objects !== prev.objects) next = syncSplineLabels(next);
+        // Script ids stay unique: a copy brought along gets one of its own.
+        if (next.objects !== prev.objects || next.tracks !== prev.tracks || next.controllers !== prev.controllers) next = dedupeScriptNames(next, prev);
         const h = history.current;
         const now = performance.now();
         const folding = coalesce && h.coalesce === coalesce && now - h.at < 4000;
@@ -759,11 +765,67 @@ export default function Compositor() {
         return { ...v, links };
     }, false, `vl:${id}`), [updateVariable]);
 
+    // ---- Scripts: Python run every frame to override parameters ---------------------------
+
+    const updateScript = useCallback((id, fn, done = false, coalesce = null) => apply((p) => ({
+        ...p, scripts: (p.scripts || []).map((s) => (s.id === id ? fn(s) : s)),
+    }), done, coalesce), [apply]);
+
+    const addScript = useCallback(() => {
+        const n = (projRef.current.scripts || []).length + 1;
+        const s = makeScript(`Script ${n}`, '');
+        apply((p) => ({ ...p, scripts: [...(p.scripts || []), s] }), true);
+        setSelection({ kind: 'script', id: s.id });
+        return s;
+    }, [apply]);
+
+    const removeScript = useCallback((id) => {
+        apply((p) => ({ ...p, scripts: (p.scripts || []).filter((s) => s.id !== id) }), true);
+        setSelection(null);
+    }, [apply]);
+
+    /** Script `id` moved `by` places in the running order (earlier runs first; later writes win). */
+    const moveScript = useCallback((id, by) => apply((p) => {
+        const list = (p.scripts || []).slice();
+        const i = list.findIndex((s) => s.id === id);
+        const j = Math.max(0, Math.min(list.length - 1, i + by));
+        if (i < 0 || i === j) return p;
+        const [s] = list.splice(i, 1);
+        list.splice(j, 0, s);
+        return { ...p, scripts: list };
+    }, true), [apply]);
+
+    /**
+     * The name scripts call an object, track or controller by (`kind`
+     * 'objects' | 'tracks' | 'controllers'); empty goes back to its own id.
+     * `rewrite` changes the scripts that named it by `from` too, in the same
+     * undo step.
+     */
+    const setScriptId = useCallback((kind, id, sid, rewrite = null) => apply((p) => {
+        const list = (p[kind] || []).map((e) => {
+            if (e.id !== id) return e;
+            const out = { ...e };
+            if (sid && sid !== e.id) out.sid = sid; else delete out.sid;
+            return out;
+        });
+        const scripts = rewrite
+            ? (p.scripts || []).map((s) => {
+                const src = renameInSource(s.src, rewrite.from, rewrite.to);
+                return src === s.src ? s : { ...s, src };
+            })
+            : p.scripts;
+        return { ...p, [kind]: list, scripts };
+    }, true), [apply]);
+
     const newCutId = useCallback(() => newId('cut'), []);
 
     const cutSwitch = useCallback((id, state) => {
-        // Down, never up, so the cut is in force at the playhead it was made at.
-        const t = Math.floor(transportRef.current.now() * 1000) / 1000;
+        // Down, never up, so the cut is in force at the playhead it was made at;
+        // exactly on the tempo grid's line when the playhead is on one and cuts snap to it.
+        const now = transportRef.current.now();
+        const grid = gridOf(projRef.current);
+        const line = gridSnaps(grid, 'cuts') ? onGridLine(now, grid) : null;
+        const t = line ?? Math.floor(now * 1000) / 1000;
         updateController(id, (c) => {
             const cuts = c.cuts.filter((k) => Math.abs(k.t - t) > 1e-3);
             const s = state ?? ((c.cuts.filter((k) => k.t <= t).pop()?.s ?? 0) + 1) % c.states.length;
@@ -778,7 +840,8 @@ export default function Compositor() {
 
     const addKey = useCallback((id, t, v) => updateController(id, (c) => ({
         ...c,
-        keys: [...c.keys.filter((k) => Math.abs(k.t - t) > 1e-3), { id: newId('key'), t: Math.round(t * 1000) / 1000, v }].sort((a, b) => a.t - b.t),
+        // To the microsecond, so a key put on the tempo grid stays on it.
+        keys: [...c.keys.filter((k) => Math.abs(k.t - t) > 1e-3), { id: newId('key'), t: Math.round(t * 1e6) / 1e6, v }].sort((a, b) => a.t - b.t),
     }), true), [updateController]);
 
     // Where something new should stand: the middle of the scan.
@@ -1819,6 +1882,7 @@ export default function Compositor() {
             if ((e.key === 'Delete' || e.key === 'Backspace') && sel) {
                 if (sel.kind === 'clip') removeClip(sel.id);
                 else if (sel.kind === 'variable') removeVariable(sel.id);
+                else if (sel.kind === 'script') removeScript(sel.id);
                 else if (sel.kind === 'object' && !OBJECT_TYPES[projRef.current.objects.find((o) => o.id === sel.id)?.type]?.unique) removeObject(sel.id);
                 return;
             }
@@ -1851,7 +1915,7 @@ export default function Compositor() {
         // Capture phase, ahead of the engine's fly keys.
         window.addEventListener('keydown', onKey, true);
         return () => window.removeEventListener('keydown', onKey, true);
-    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, duplicateController, pasteObjects]);
+    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, removeScript, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, duplicateController, pasteObjects]);
 
     // ---- Timeline splitter ----------------------------------------------------------------------
 
@@ -1958,6 +2022,11 @@ export default function Compositor() {
         updateVariable,
         removeVariable,
         setVariableLink,
+        addScript,
+        updateScript,
+        removeScript,
+        moveScript,
+        setScriptId,
         moveEffect,
         restack,
         // The colour on the frame at a point, with `owner`'s grade left out (a grade's eyedropper).
@@ -2015,6 +2084,8 @@ export default function Compositor() {
         replaceModel,
         setOutput: (patch) => apply((p) => ({ ...p, output: { ...p.output, ...patch } }), true),
         setTempo: (bpm) => apply((p) => ({ ...p, tempo: bpm }), true),
+        // The timeline's tempo grid (model/grid.js); a run of edits to one field is one undo step.
+        setGrid: (patch, coalesce = null) => apply((p) => ({ ...p, grid: normalizeGrid({ ...p.grid, ...patch }) }), !coalesce, coalesce),
         toggleRecord,
         cameraFromView,
         viewFromCamera,
