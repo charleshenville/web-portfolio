@@ -31,6 +31,92 @@ async function pickCodec(w, h, bitrate, fps) {
     return null;
 }
 
+// An AAC encoder starts its output with a lead-in of 2112 samples (Apple's
+// AudioToolbox, which Chrome's encoder is on a Mac, and the usual figure
+// elsewhere): decoded, the sound comes that much late. An MP4 says to skip
+// it with an edit list, which mp4-muxer doesn't write, so withEditList adds
+// one; without it every export's sound was 48 ms behind its picture.
+const AAC_PRIMING = 2112;
+
+/**
+ * `buf` (a finished MP4, its moov before its mdat) with an edit list on its
+ * sound track that starts the sound `skip` seconds in: the encoder's lead-in
+ * left out. The moov grows by the new boxes, so every chunk offset into the
+ * mdat after it moves on by as much. Returns `buf` itself if it isn't laid
+ * out that way.
+ */
+function withEditList(buf, skip) {
+    const u8 = new Uint8Array(buf);
+    const dv = new DataView(buf);
+    const type = (o) => String.fromCharCode(u8[o + 4], u8[o + 5], u8[o + 6], u8[o + 7]);
+    const boxes = (from, to) => {
+        const out = [];
+        for (let o = from; o + 8 <= to;) {
+            const size = dv.getUint32(o);
+            if (size < 8 || o + size > to) break;
+            out.push({ o, size, type: type(o) });
+            o += size;
+        }
+        return out;
+    };
+    const top = boxes(0, u8.length);
+    const moov = top.find((b) => b.type === 'moov');
+    const mdat = top.find((b) => b.type === 'mdat');
+    if (!moov || !mdat || mdat.o < moov.o) return buf;
+    const inside = (b) => boxes(b.o + 8, b.o + b.size);
+    const mvhd = inside(moov).find((b) => b.type === 'mvhd');
+    const movieScale = dv.getUint32(mvhd.o + 8 + (u8[mvhd.o + 8] === 1 ? 20 : 12));
+    const traks = inside(moov).filter((b) => b.type === 'trak');
+    const mediaOf = (trak) => inside(inside(trak).find((b) => b.type === 'mdia'));
+    const sound = traks.find((t) => {
+        const hdlr = mediaOf(t).find((b) => b.type === 'hdlr');
+        return hdlr && String.fromCharCode(...u8.subarray(hdlr.o + 16, hdlr.o + 20)) === 'soun';
+    });
+    if (!sound || inside(sound).some((b) => b.type === 'edts')) return buf;
+    const mdhd = mediaOf(sound).find((b) => b.type === 'mdhd');
+    const v1 = u8[mdhd.o + 8] === 1;
+    const scale = dv.getUint32(mdhd.o + 8 + (v1 ? 20 : 12));
+    const dur = v1 ? Number(dv.getBigUint64(mdhd.o + 8 + 24)) : dv.getUint32(mdhd.o + 8 + 16);
+    // edts > elst (version 0, one entry): play from `skip` for the rest of the sound.
+    const add = 36;
+    const edts = new DataView(new ArrayBuffer(add));
+    edts.setUint32(0, add);
+    edts.setUint32(4, 0x65647473); // 'edts'
+    edts.setUint32(8, 28);
+    edts.setUint32(12, 0x656c7374); // 'elst'
+    edts.setUint32(16, 0);
+    edts.setUint32(20, 1);
+    edts.setUint32(24, Math.max(0, Math.round((dur / scale - skip) * movieScale)));
+    edts.setInt32(28, Math.round(skip * scale));
+    edts.setUint16(32, 1);
+    edts.setUint16(34, 0);
+    // In after the sound track's tkhd.
+    const tkhd = inside(sound).find((b) => b.type === 'tkhd');
+    const at = tkhd.o + tkhd.size;
+    const out = new Uint8Array(u8.length + add);
+    out.set(u8.subarray(0, at), 0);
+    out.set(new Uint8Array(edts.buffer), at);
+    out.set(u8.subarray(at), at + add);
+    const odv = new DataView(out.buffer);
+    odv.setUint32(moov.o, moov.size + add);
+    odv.setUint32(sound.o, sound.size + add);
+    // Every chunk offset (they point past the moov) moves on by the boxes put in.
+    const ob = (b) => (b.o >= at ? b.o + add : b.o);
+    traks.forEach((t) => {
+        const stbl = inside(inside(mediaOf(t).find((b) => b.type === 'minf')).find((b) => b.type === 'stbl'));
+        stbl.filter((b) => b.type === 'stco' || b.type === 'co64').forEach((b) => {
+            const o = ob(b);
+            const n = odv.getUint32(o + 12);
+            for (let i = 0; i < n; i++) {
+                if (b.type === 'stco') odv.setUint32(o + 16 + i * 4, odv.getUint32(o + 16 + i * 4) + add);
+                // eslint-disable-next-line no-undef
+                else odv.setBigUint64(o + 16 + i * 8, odv.getBigUint64(o + 16 + i * 8) + BigInt(add));
+            }
+        });
+    });
+    return out.buffer;
+}
+
 async function pickAudioCodec(rate, channels) {
     if (typeof window.AudioEncoder === 'undefined') return null;
     for (const [enc, box] of [['mp4a.40.2', 'aac'], ['opus', 'opus']]) {
@@ -82,7 +168,9 @@ export async function openFrameSource(engine, project, t0, t1) {
     const prepare = async (t) => {
         const frame = makeFrame(project, t, engine.analysis);
         const prog = programAt(project, t, (tr) => resolveTrack(tr, frame).visible !== false);
-        const shown = [prog.base, ...prog.overlays].filter((x) => x && x.media.kind !== 'stage');
+        // What is under the base shows only through a Transparent Background (and on through the scenes under it).
+        const under = engine.allShownUnder(prog, frame);
+        const shown = [prog.base, ...prog.overlays, ...under].filter((x) => x && x.media.kind !== 'stage');
         const ready = new Map();
         for (const x of shown) {
             const r = readers.get(x.media.id);
@@ -113,49 +201,60 @@ export async function openFrameSource(engine, project, t0, t1) {
                 r.tex.needsUpdate = true;
                 ready.set(x.media.id, r.tex);
             } else {
-                // No decoder for this file: seek the preview's element.
+                // No decoder for this file: seek the preview's element, and
+                // wait for the picture itself, as a screen's video does
+                // (screenVideo exportPicture): 'seeked' can fire before the
+                // new frame is up, which would upload the old one.
                 const it = engine.pool.get(x.media);
                 if (it) {
+                    const el = it.el;
                     // eslint-disable-next-line no-await-in-loop
                     await new Promise((res) => {
-                        if (Math.abs(it.el.currentTime - st.time) < 1 / 240 && it.el.readyState >= 2) { res(); return; }
-                        const tm = setTimeout(res, 2000);
-                        it.el.addEventListener('seeked', () => { clearTimeout(tm); res(); }, { once: true });
-                        it.el.currentTime = st.time;
+                        if (Math.abs(el.currentTime - st.time) < 1 / 240 && el.readyState >= 2) { res(); return; }
+                        let tm = null;
+                        const done = () => { clearTimeout(tm); el.removeEventListener('seeked', seeked); res(); };
+                        const seeked = () => {
+                            clearTimeout(tm);
+                            if (el.requestVideoFrameCallback) {
+                                tm = setTimeout(done, 250);
+                                el.requestVideoFrameCallback(() => done());
+                            } else done();
+                        };
+                        tm = setTimeout(done, 2000);
+                        el.addEventListener('seeked', seeked);
+                        el.currentTime = st.time;
                     });
                     it.tex.needsUpdate = true;
                     ready.set(x.media.id, it.tex);
                 }
             }
         }
-        // Mattes on their exact frame.
-        const base = prog.base;
-        if (base?.media.kind === 'take') {
-            const scene = project.scenes.find((s) => s.take === base.media.src.take);
+        // Each take drawn (the base's, and any scene's under it): its mattes,
+        // and a depth take's depth, on their exact frame.
+        const takes = [prog.base, ...under].filter((x) => x?.media.kind === 'take');
+        for (const x of takes) {
+            const scene = project.scenes.find((s) => s.take === x.media.src.take);
             const rig = engine.rig(scene?.id);
+            const st = clipSourceTime(x.clip, x.media, t);
             const takeObj = project.objects.find((o) => o.sceneId === scene?.id && o.type === 'take');
             // Objects hidden behind the mattes want them all, holdouts or not.
             const hiding = project.objects.some((o) => o.sceneId === scene?.id && o.params?.matteHold === 'hidden');
             const holding = takeObj?.params.mattesOn !== false;
             if (rig?.track && !rig.track.unsolved && (holding || hiding)) {
-                const st = clipSourceTime(base.clip, base.media, t);
                 const hold = takeObj?.extra?.matteHoldout || {};
                 const all = mattesFor(scene.take).map((m) => m.id);
                 const ids = holding ? all.filter((id) => hold[id] !== false) : [];
                 if (holding) project.objects.forEach((o) => { if (o.sceneId === scene.id && o.type === 'window' && o.params.matte) ids.push(o.params.matte); });
                 if (hiding) ids.push(...all);
                 if (ids.length && st) {
-                    engine.mattes.set(scene.take, mattesFor(scene.take));
+                    const set = engine.matteSet(scene.take);
+                    set.set(scene.take, mattesFor(scene.take));
                     const idx = Math.max(0, Math.min(rig.track.frame_count - 1, Math.floor(st.time * rig.track.fps + 1e-3)));
-                    await engine.mattes.exact(Array.from(new Set(ids)), idx, st.dir < 0);
+                    // eslint-disable-next-line no-await-in-loop
+                    await set.exact(Array.from(new Set(ids)), idx, st.dir < 0);
                 }
             }
-        }
-        // A depth take's depth on its exact frame.
-        if (base?.media.kind === 'take') {
-            const scene = project.scenes.find((s) => s.take === base.media.src.take);
-            const rig = engine.rig(scene?.id);
-            const st = clipSourceTime(base.clip, base.media, t);
+            // eslint-disable-next-line no-await-in-loop
             if (rig?.isDepth && st) await rig.ready(st.time);
         }
         await Promise.all(adapters.map((a) => a.exportFrame(t)));
@@ -314,13 +413,18 @@ export async function exportProject({
         });
         audioEncoder.configure({ codec: audioCodec[0], sampleRate: pcm.sampleRate, numberOfChannels: pcm.channels, bitrate: 192000 });
     }
+    // The encoder's lead-in: skipped by an edit list (withEditList) in a file
+    // made in memory; written straight to disk there is no going back to add
+    // one, so the sound goes in that much early instead (its first 48 ms lost).
+    const aac = audioCodec?.[1] === 'aac';
+    const lead = aac && fileStream ? AAC_PRIMING : 0;
     let audioCursor = 0;
     const pumpAudio = (until) => {
         if (!audioEncoder) return;
-        while (audioCursor < Math.min(until, pcm.length)) {
-            const n = Math.min(1024, pcm.length - audioCursor);
+        while (audioCursor < Math.min(until, pcm.length - lead)) {
+            const n = Math.min(1024, pcm.length - lead - audioCursor);
             const planar = new Float32Array(n * pcm.channels);
-            for (let c = 0; c < pcm.channels; c++) planar.set(pcm.data[c].subarray(audioCursor, audioCursor + n), c * n);
+            for (let c = 0; c < pcm.channels; c++) planar.set(pcm.data[c].subarray(lead + audioCursor, lead + audioCursor + n), c * n);
             const data = new window.AudioData({
                 format: 'f32-planar', sampleRate: pcm.sampleRate, numberOfFrames: n, numberOfChannels: pcm.channels,
                 timestamp: Math.round((audioCursor / pcm.sampleRate) * 1e6), data: planar,
@@ -387,5 +491,5 @@ export async function exportProject({
     if (failed) throw failed;
     if (!done) { if (fileStream) await fileStream.close(); return null; }
     if (fileStream) { await fileStream.close(); return { savedToDisk: true }; }
-    return { blob: new Blob([target.buffer], { type: 'video/mp4' }) };
+    return { blob: new Blob([aac ? withEditList(target.buffer, AAC_PRIMING / pcm.sampleRate) : target.buffer], { type: 'video/mp4' }) };
 }

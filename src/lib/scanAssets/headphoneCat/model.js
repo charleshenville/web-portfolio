@@ -260,6 +260,14 @@ export const CAT_DEFAULTS = {
     anim: 'Idle',
     animSpeed: 1,
     animFade: 0.3,
+    // Hop's timing, on the timeline: on the beat (hopsPerBeat a beat at
+    // hopBpm, landing on it) or every hopEvery seconds; hopPhase shifts it
+    // (a share of the gap between jumps).
+    hopTiming: 'beat',
+    hopsPerBeat: 1,
+    hopBpm: null, // the project's tempo, in the compositor
+    hopEvery: 1,
+    hopPhase: 0,
     hipDrop: 0,
     ground: false, // lowered until his lowest point rests on the floor
     breathe: 0,
@@ -940,6 +948,28 @@ export class CatModel extends SackboyModel {
     }
 
     /** Sample clip `name` at `t` into `out` (bone -> { q, p }). */
+    /**
+     * Where in the Hop clip he is now (seconds into it), on the timeline
+     * (`ctx.musicTime`, or his own clock): a jump each gap (hopTiming), as
+     * long as the clip at his Speed (or the gap, if that is shorter), landing
+     * on the beat, resting on the ground in between.
+     */
+    hopTime(ctx) {
+        const op = this.op;
+        const D = this.clips.Hop?.clip.duration;
+        if (!D) return 0;
+        const t = ctx.musicTime ?? this.clock;
+        const bpm = op.hopBpm > 0 ? op.hopBpm : 120;
+        const gap = op.hopTiming === 'free'
+            ? Math.max(0.05, op.hopEvery || 1)
+            : 60 / bpm / Math.max(1 / 64, op.hopsPerBeat || 1);
+        const jump = Math.min(gap, D / Math.max(0.05, op.animSpeed || 1));
+        const x = t / gap + (op.hopPhase || 0);
+        // Half a jump on, so the beat is where he lands (halfway through the clip).
+        const s = (((x - Math.floor(x)) * gap) + jump / 2) % gap;
+        return s < jump ? (s / jump) * D : 0;
+    }
+
     sampleClip(name, t, out) {
         const c = this.clips[name];
         if (!c) return;
@@ -977,8 +1007,10 @@ export class CatModel extends SackboyModel {
         this.animMix = Math.min(1, (this.animMix ?? 1) + (op.animFade > 0 ? dt / op.animFade : 1));
         const from = new Map();
         const to = new Map();
-        if (this.animMix < 1) this.sampleClip(this.animFrom, this.animFromT, from);
-        this.sampleClip(anim, this.animT, to);
+        // Hop keeps to the beat (or its gap), not to how long it has played.
+        const clipT = (name, t) => (name === 'Hop' ? this.hopTime(ctx) : t);
+        if (this.animMix < 1) this.sampleClip(this.animFrom, clipT(this.animFrom, this.animFromT), from);
+        this.sampleClip(anim, clipT(anim, this.animT), to);
         const mix = this.animMix;
 
         // Procedural layers, in the body frame, on top of the pose.

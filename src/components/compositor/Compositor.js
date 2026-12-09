@@ -15,7 +15,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
     Play, Pause, SkipBack, Eye, Orbit, Pencil, PanelRight, Undo2, Redo2, Save, FolderOpen,
     Download, Upload, FilePlus, Move3d, Rotate3d, Scale3d, Volume2, VolumeX, Repeat, Copy, Trash2,
-    Video, Ghost, Pyramid, Square, Smartphone, Magnet, RectangleVertical,
+    Video, Ghost, Pyramid, Square, Smartphone, Scan, Magnet, RectangleVertical,
 } from 'lucide-react';
 import { Film } from './ui/icons';
 import Engine, { cameraPoseAt } from './engine/Engine';
@@ -27,7 +27,7 @@ import {
 import { breakdownSoundKey } from './engine/breakdownAudio';
 import useBreakdowns from './ui/useBreakdowns';
 import { PairDialog } from './ui/BreakdownPanel';
-import SocialOverlay, { SOCIAL_UIS } from './ui/SocialOverlay';
+import SocialOverlay, { SOCIAL_UIS, SafeZoneGuide } from './ui/SocialOverlay';
 import {
     createProject, ensureTakeScene, addStageScene, takeMedia, takeKind, makeObject, newId, pruneScenes, removeScenes as dropScenes, migrateSuns, migrateProjectOverlays,
     outputForFirstVideo,
@@ -52,7 +52,7 @@ import {
     addGroup, ungroup, renameGroup, moveController, nextGroupName, groupFoldKey, groupsOf,
 } from './model/controllerGroups';
 import {
-    projectDuration, firstFit, clipEnd, is3D, clipSourceTime,
+    projectDuration, firstFit, clipEnd, is3D, clipSourceTime, retimeClips, semitoneRate,
 } from './model/timeline';
 import { OBJECT_TYPES, SHAPE_KINDS, defaultParams, isPatchType } from './model/schema';
 import {
@@ -406,7 +406,18 @@ export default function Compositor() {
         engineRef.current?.setEditView(editView);
         try { localStorage.setItem(EDIT_VIEW_KEY, JSON.stringify(editView)); } catch (e) { /* kept for this visit only */ }
     }, [editView]);
-    useEffect(() => { engineRef.current?.setSelection(selection?.kind === 'object' ? selection.id : null); }, [selection]);
+    useEffect(() => {
+        const engine = engineRef.current;
+        if (!engine) return;
+        // A take's or stage's clip picked: its scene is the one orbited.
+        let scene = null;
+        if (selection?.kind === 'clip') {
+            const P = projRef.current;
+            const clip = P.clips.find((c) => c.id === selection.id);
+            scene = engine.sceneOfMedia(P.media.find((m) => m.id === clip?.mediaId));
+        }
+        engine.setSelection(selection?.kind === 'object' ? selection.id : null, scene);
+    }, [selection]);
     useEffect(() => { engineRef.current?.setGizmoMode(gizmoMode); }, [gizmoMode]);
 
     // ---- The library ------------------------------------------------------------
@@ -540,9 +551,11 @@ export default function Compositor() {
 
     const audioKey = useMemo(() => JSON.stringify({
         c: project.clips.map((c) => [c.trackId, c.mediaId, c.start, c.in, c.dur, c.rate, c.loop, c.withAudio]),
-        t: project.tracks.map((t) => [t.id, t.kind, t.params?.visible, t.params?.gain, t.params?.vizGain]),
+        t: project.tracks.map((t) => [t.id, t.kind, t.params?.visible, t.params?.gain, t.params?.vizGain, t.params?.soundHidden]),
+        // The video tracks some controller listens to (their sound is analysed alone).
+        l: [...new Set(project.controllers.map((c) => c.track).filter(Boolean))].sort(),
         m: project.media.map((m) => [m.id, m.src && JSON.stringify(m.src), m.breakdown ? breakdownSoundKey(m.breakdown) : null]),
-    }), [project.clips, project.tracks, project.media]);
+    }), [project.clips, project.tracks, project.media, project.controllers]);
 
     useEffect(() => {
         let alive = true;
@@ -552,7 +565,9 @@ export default function Compositor() {
                 // audio track, at its Visualizer gain); and each audio track's own,
                 // for the controllers that listen to one.
                 const P0 = projRef.current;
-                const audioTracks = P0.tracks.filter((t) => t.kind === 'audio');
+                // (And each video track a controller listens to: its clips' own sound.)
+                const heard = new Set(P0.controllers.map((c) => c.track).filter(Boolean));
+                const audioTracks = P0.tracks.filter((t) => t.kind === 'audio' || (t.kind === 'video' && heard.has(t.id)));
                 const [program, music, ...own] = await Promise.all([
                     mixProject(P0),
                     mixProject(P0, { music: true }),
@@ -565,7 +580,8 @@ export default function Compositor() {
                 if (!alive) return;
                 const tracks = new Map();
                 audioTracks.forEach((t, i) => { if (own[i]) tracks.set(t.id, own[i]); });
-                setAnalysis(music ? analyse(music, tracks) : null);
+                // (A track's own sound is heard by its controllers without any music.)
+                setAnalysis(music || tracks.size ? analyse(music, tracks) : null);
                 setStatus('');
             } catch (e) {
                 if (alive) setStatus(`Audio: ${e.message}`);
@@ -1321,6 +1337,21 @@ export default function Compositor() {
         ...p, clips: p.clips.map((c) => (c.id === id ? fn(c) : c)),
     }), done, coalesce), [apply]);
 
+    /**
+     * Semitones (speed and pitch together) for clip `clipId`, or for every
+     * clip on track `trackId`: each stretches to play the same stretch of its
+     * source, and the clips after it on the track move along with it.
+     */
+    const setSemitones = useCallback(({ clipId = null, trackId = null }, st, done = false) => apply((p) => {
+        const clip = clipId ? p.clips.find((c) => c.id === clipId) : null;
+        const tid = clip ? clip.trackId : trackId;
+        if (!tid) return p;
+        const kinds = new Map(p.media.map((m) => [m.id, m.kind]));
+        const rate = semitoneRate(st);
+        const clips = retimeClips(p.clips, tid, (c) => ((clipId ? c.id === clipId : true) && kinds.get(c.mediaId) !== 'stage' ? rate : null));
+        return clips === p.clips ? p : { ...p, clips };
+    }, done, `semitones:${clipId || trackId}`), [apply]);
+
     const splitClip = useCallback((id) => {
         const t = transportRef.current.now();
         const c = projRef.current.clips.find((x) => x.id === id);
@@ -1370,9 +1401,9 @@ export default function Compositor() {
         return tracks.every((t, k) => t === p.tracks[k]) ? p : { ...p, tracks };
     }, true), [apply]);
 
-    /** Audio track `trackId`'s own controllers (TRACK_LISTENERS `keys`), listening to it alone, in its group (made if it has none). */
+    /** Track `trackId`'s own controllers (TRACK_LISTENERS `keys`), listening to it alone (an audio track, or a video track's clips' own sound), in its group (made if it has none). */
     const addTrackControllers = useCallback((trackId, keys) => {
-        const tr = projRef.current.tracks.find((t) => t.id === trackId && t.kind === 'audio');
+        const tr = projRef.current.tracks.find((t) => t.id === trackId);
         if (!tr || !keys?.length) return;
         apply((p) => {
             let g = (p.controllerGroups || []).find((x) => x.track === tr.id);
@@ -2066,6 +2097,7 @@ export default function Compositor() {
         addKey,
         newCutId,
         updateClip,
+        setSemitones,
         removeClip,
         splitClip,
         duplicateClip,
@@ -2217,6 +2249,14 @@ export default function Compositor() {
                     >
                         <Smartphone size={14} />
                     </button>
+                    <button
+                        type="button"
+                        className={`${styles.btn} ${social.guide ? styles.btnOn : ''}`}
+                        title={`${social.guide ? 'Hide' : 'Show'} the safe zones of Reels, TikTok and Shorts at once: what their buttons, caption and tabs cover, shaded; keep text inside the solid line (only while editing: never in an export)`}
+                        onClick={() => setSocial({ guide: !social.guide })}
+                    >
+                        <Scan size={14} />
+                    </button>
                     <button type="button" className={`${styles.btn} ${sideOpen ? styles.btnOn : ''}`} title="Sidebar" onClick={() => setSideOpen(!sideOpen)}><PanelRight size={14} /></button>
                 </header>
 
@@ -2233,8 +2273,10 @@ export default function Compositor() {
                         const tr = project.tracks.find((x) => x.id === selection.id && x.kind === 'video');
                         return tr ? <TrackFrameOverlay track={tr} mount={engineRef.current?.stage} engine={engineRef.current} snap={snap} /> : null;
                     })()}
-                    {social.on && hasBase && <SocialOverlay mount={engineRef.current?.stage} kind={social.kind} safe={social.safe} />}
-                    {!hasBase && <span className={styles.viewHint}>Add a take or a 3D stage from Media to start.</span>}
+                    {/* Over any frame: one of video tracks alone too. */}
+                    {social.on && <SocialOverlay mount={engineRef.current?.stage} kind={social.kind} safe={social.safe} />}
+                    {social.guide && <SafeZoneGuide mount={engineRef.current?.stage} />}
+                    {!project.clips.length && <span className={styles.viewHint}>Add a take, a 3D stage or a video from Media to start.</span>}
                     {hasBase && meshEdit.on && <span className={styles.viewHint}>Mesh edit · 1 Connect · 2 Hole · 3 Move · 4 Erase · Enter fills (⇧ round a centre point) · Esc clears · Alt-drag orbits</span>}
                     {hasBase && mode !== 'preview' && !meshEdit.on && <span className={styles.viewHint}>Drag to orbit · WASD / Q E to fly · F to frame · click to select · G R Y gizmo</span>}
                 </div>

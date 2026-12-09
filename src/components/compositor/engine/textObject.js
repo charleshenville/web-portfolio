@@ -654,7 +654,8 @@ export default class TextObject {
         const family = fontStack(p);
         const latex = p.textMode === 'latex' && !texFailed();
         const key = JSON.stringify([w, h, p.text, family, p.fontSize, p.weight, p.italic, p.color, p.align, p.valign,
-            p.letterSpacing, p.lineHeight, p.bgColor, p.bgOpacity, p.padding, this.fontTick, latex, p.outline, p.outlineColor]);
+            p.letterSpacing, p.lineHeight, p.bgColor, p.bgOpacity, p.padding, this.fontTick, latex, p.outline, p.outlineColor,
+            p.bgFit, p.bgMargin, p.bgRadius]);
         if (key === this.drawKey) return;
         this.drawKey = key;
         const c = this.canvas;
@@ -666,7 +667,9 @@ export default class TextObject {
         }
         const g = c.getContext('2d');
         g.clearRect(0, 0, w, h);
-        if ((p.bgOpacity ?? 0) > 0) {
+        // The fill: the whole box, or (fitted) only round the words, drawn with them below.
+        const fitted = (p.bgOpacity ?? 0) > 0 && (p.bgFit === 'lines' || p.bgFit === 'text') && !latex;
+        if ((p.bgOpacity ?? 0) > 0 && !fitted) {
             g.globalAlpha = p.bgOpacity;
             g.fillStyle = p.bgColor || '#000000';
             g.fillRect(0, 0, w, h);
@@ -689,7 +692,9 @@ export default class TextObject {
         // font size; the letters move in by it, so it isn't cut off at the box.
         const ow = Math.max(0, p.outline || 0) * px;
         const outline = ow > 0 ? { width: ow, color: p.outlineColor || '#000000' } : null;
-        const pad = (p.padding || 0) * REF + ow;
+        // A fitted fill's margin stays inside the box: the words keep at least that far from its edge.
+        const margin = fitted ? Math.max(0, p.bgMargin ?? 0.15) * px : 0;
+        const pad = Math.max((p.padding || 0) * REF + ow, fitted ? margin + ow : 0);
         if (latex) {
             this.drawLatex(g, p, px, pad, W0, REF, outline);
             g.setTransform(1, 0, 0, 1, 0, 0);
@@ -705,6 +710,7 @@ export default class TextObject {
         y += lh * 0.5 + px * 0.35; // baseline within the first line
         g.textAlign = p.align || 'center';
         const x = p.align === 'left' ? pad : p.align === 'right' ? W0 - pad : W0 / 2;
+        if (fitted) this.fillFitted(g, p, lines, x, y, lh, px, margin + ow);
         // Every line's outline first, then the letters, so no outline covers a letter.
         if (outline) {
             g.save();
@@ -723,6 +729,42 @@ export default class TextObject {
             this.fontsWaited.add(font);
             document.fonts.load(font, p.text || 'A').then(() => { this.fontTick = (this.fontTick || 0) + 1; this.drawKey = null; }).catch(() => {});
         }
+    }
+
+    /**
+     * The box's fill fitted to the words (Fill covers): a rounded box round
+     * each line's ink ('lines'), or one round all of them ('text'), `m` out
+     * from it. Every line's is as tall as the font's ascenders and
+     * descenders, whatever letters it has, so the lines match. Filled as one
+     * shape, so where two meet the fill isn't doubled.
+     */
+    fillFitted(g, p, lines, x, y0, lh, px, m) {
+        const ref = g.measureText('Hhdgjpqy');
+        const asc = ref.actualBoundingBoxAscent;
+        const desc = ref.actualBoundingBoxDescent;
+        const boxes = [];
+        lines.forEach((line, i) => {
+            if (!line.trim()) return;
+            const mt = g.measureText(line);
+            const y = y0 + i * lh;
+            boxes.push([x - mt.actualBoundingBoxLeft - m, y - asc - m, x + mt.actualBoundingBoxRight + m, y + desc + m]);
+        });
+        if (!boxes.length) return;
+        const rects = p.bgFit === 'text'
+            ? [[Math.min(...boxes.map((b) => b[0])), boxes[0][1], Math.max(...boxes.map((b) => b[2])), boxes[boxes.length - 1][3]]]
+            : boxes;
+        const r = Math.max(0, p.bgRadius || 0) * px;
+        g.save();
+        g.globalAlpha = Math.min(1, p.bgOpacity);
+        g.fillStyle = p.bgColor || '#000000';
+        g.beginPath();
+        rects.forEach(([l, t, rr, b]) => {
+            const rad = Math.min(r, (rr - l) / 2, (b - t) / 2);
+            if (rad > 0 && g.roundRect) g.roundRect(l, t, rr - l, b - t, rad);
+            else g.rect(l, t, rr - l, b - t);
+        });
+        g.fill('nonzero');
+        g.restore();
     }
 
     /**

@@ -520,6 +520,10 @@ function fxMaterial() {
             useQt: { value: 0 },
             qtPlane: { value: 0 },
             qtOnly: { value: 0 },
+            tBlob: { value: null },
+            blobRect: { value: new THREE.Vector4(0, 0, 1, 1) },
+            useBlob: { value: 0 },
+            blobPlane: { value: 0 },
             hueOn: { value: 0 },
             hue: { value: 0 },
             sat: { value: 1 },
@@ -539,6 +543,10 @@ function fxMaterial() {
             uniform float useQt;
             uniform float qtPlane;
             uniform float qtOnly;
+            uniform sampler2D tBlob;
+            uniform vec4 blobRect;
+            uniform float useBlob;
+            uniform float blobPlane;
             uniform float hueOn;
             uniform float hue;
             uniform float sat;
@@ -572,6 +580,17 @@ function fxMaterial() {
                     }
                 }
                 if (hueOn > 0.5 && qtOnly < 0.5) c = toLinear(clamp(hueRotate(toSrgb(c), hue), 0.0, 1.0));
+                // A Blob Tracker's boxes and labels (premultiplied), over all of that:
+                // on the window plane through its UVs, or over its box on screen.
+                if (useBlob > 0.5) {
+                    vec4 o = vec4(0.0);
+                    if (blobPlane > 0.5) o = texture2D(tBlob, vUv);
+                    else {
+                        vec2 bu = (gl_FragCoord.xy - blobRect.xy) / blobRect.zw;
+                        if (bu.x >= 0.0 && bu.y >= 0.0 && bu.x <= 1.0 && bu.y <= 1.0) o = texture2D(tBlob, bu);
+                    }
+                    c = c * (1.0 - o.a) + o.rgb;
+                }
                 gl_FragColor = vec4(c, edgeMask(vUv));
                 #include <encodings_fragment>
             }`,
@@ -1011,6 +1030,14 @@ export class WindowCompositor {
         if (u.useQt.value) {
             u.tQt.value = qt.tex;
             if (qt.rect) u.qtRect.value.set(qt.rect.x, qt.rect.y, qt.rect.w, qt.rect.h);
+        }
+        // Its Blob Tracker's overlay, drawn with the quad tree (on the frame behind it).
+        const blob = stage !== 'early' ? win.blob : null;
+        u.useBlob.value = win.op.blob_on && blob?.tex && (blob.rect || blob.plane) ? 1 : 0;
+        u.blobPlane.value = blob?.plane ? 1 : 0;
+        if (u.useBlob.value) {
+            u.tBlob.value = blob.tex;
+            if (blob.rect) u.blobRect.value.set(blob.rect.x, blob.rect.y, blob.rect.w, blob.rect.h);
         }
     }
 

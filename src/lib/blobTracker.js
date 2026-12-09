@@ -26,6 +26,7 @@ export const BLOB_DEFAULTS = {
     // Boxes
     showBoxes: true,
     boxStyle: 'corners', // 'corners' | 'box' | 'cross'
+    crossSize: 6, // a cross's arm, centre to tip (px at 1280 wide)
     boxColor: '#f2f0e6',
     lineWidth: 2,
     boxOpacity: 0.9,
@@ -435,7 +436,7 @@ export function drawOverlay(ctx, vw, vh, aw, ah, tracks, pairs, s, opts = {}) {
                 ctx.moveTo(x + w, y + h - cl); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w - cl, y + h);
                 ctx.moveTo(x + cl, y + h); ctx.lineTo(x, y + h); ctx.lineTo(x, y + h - cl);
             } else {
-                const r = 6 * u;
+                const r = Math.max(0.5, Number.isFinite(s.crossSize) ? s.crossSize : 6) * u;
                 ctx.moveTo(b.cx - r, b.cy); ctx.lineTo(b.cx + r, b.cy);
                 ctx.moveTo(b.cx, b.cy - r); ctx.lineTo(b.cx, b.cy + r);
             }

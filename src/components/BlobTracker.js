@@ -620,6 +620,7 @@ function BlobTracker() {
                             ))}
                         </div>
                         {switchRow('Show Boxes', 'showBoxes')}
+                        {settings.boxStyle === 'cross' && sliderRow('Cross Size', 'crossSize', 1, 80, 0.5)}
                         {sliderRow('Line Width', 'lineWidth', 1, 6, 0.5)}
                         {sliderRow('Opacity', 'boxOpacity', 0.1, 1, 0.05)}
                         {sliderRow('Radius', 'borderRadius', 0, 24, 1)}

@@ -337,7 +337,7 @@ function LayersSection({ folds }) {
     });
     const dropAt = (id) => (drag && drag.over === id ? drag.where : null);
     const tagOf = (o) => {
-        if (is2D(o)) return manyScenes ? `2D · ${sceneName.get(o.sceneId) || ''}` : '2D';
+        if (is2D(o)) return `${manyScenes ? `2D · ${sceneName.get(o.sceneId) || ''}` : '2D'}${o.params?.frameBehind ? ' · behind the 3D' : ''}`;
         const target = effectTarget(o);
         if (target !== 'program') return `on ${project.tracks.find((t) => t.id === target)?.name || 'a track'}`;
         return null;

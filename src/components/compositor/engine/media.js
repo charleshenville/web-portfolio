@@ -103,12 +103,17 @@ export async function mixProject(project, { music = false, trackId = null } = {}
     const media = new Map(project.media.map((m) => [m.id, m]));
     const wanted = project.clips.filter((c) => {
         const tr = tracks.get(c.trackId);
-        if (!tr || tr.params?.visible === false) return false;
+        // A hidden track is silent, unless a video track keeps its sound (Sound when hidden).
+        if (!tr || (tr.params?.visible === false && !(tr.kind === 'video' && tr.params?.soundHidden))) return false;
         if (trackId && c.trackId !== trackId) return false;
         const m = media.get(c.mediaId);
         if (!m || m.kind === 'stage') return false;
         if (tr.kind === 'audio') return true;
-        return !music && c.withAudio !== false;
+        if (c.withAudio === false) return false;
+        // A video track's own sound: in what is heard, and in what its own
+        // controllers hear (`trackId`, that track alone), not in the music
+        // every audio track makes.
+        return !music || c.trackId === trackId;
     });
     if (!wanted.length) return null;
     const bufs = await Promise.all(wanted.map((c) => mediaBuffer(media.get(c.mediaId))));
@@ -125,10 +130,11 @@ export async function mixProject(project, { music = false, trackId = null } = {}
         const span = Math.min(sourceSpan(c, m), buf.duration - (c.in || 0));
         if (!(span > 0)) return;
         const gain = off.createGain();
-        // What is heard takes the track's Gain; what the controllers and
-        // visualizers hear (`music`), its Visualizer gain instead.
-        const level = music ? tr.params?.vizGain : tr.params?.gain;
-        gain.gain.value = tr.kind === 'audio' ? (Number.isFinite(level) ? level : 1) : 1;
+        // What is heard takes the track's Gain (a video track's too, for its
+        // clips' own sound); what the controllers and visualizers hear
+        // (`music`, audio tracks only), its Visualizer gain instead.
+        const level = music ? (tr.kind === 'audio' ? tr.params?.vizGain : 1) : tr.params?.gain;
+        gain.gain.value = Number.isFinite(level) ? Math.max(0, level) : 1;
         gain.connect(off.destination);
         const src = off.createBufferSource();
         src.buffer = buf;
@@ -160,7 +166,7 @@ export const SPECTRUM_FPS = 60;
  */
 export function analyse(music, tracks = null) {
     // `tracks`: each audio track's own (as `music` is), for the controllers that listen to one.
-    if (!music) return { music: null, spectrum: null, tracks: tracks || new Map() };
+    if (!music) return { music: null, spectrum: null, tracks: tracks || new Map(), spectrumAt: () => null };
     const frameCount = Math.max(1, Math.ceil(music.duration * SPECTRUM_FPS));
     const spectrum = computeSpectrogram(music, { fps: SPECTRUM_FPS, frameCount });
     return {

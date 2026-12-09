@@ -336,7 +336,11 @@ function usePicker(owner, onPick) {
             setPicking(false);
         };
         function down(e) {
-            if (e.target !== canvas) { done(); return; }
+            // On the frame: on the canvas, or on what is laid over it there
+            // (a selected track's outline, the phone's UI).
+            const b = canvas.getBoundingClientRect();
+            const onFrame = e.clientX >= b.left && e.clientX <= b.right && e.clientY >= b.top && e.clientY <= b.bottom;
+            if (!onFrame) { done(); return; }
             e.preventDefault();
             e.stopPropagation();
             const rgb = comp.pickColor(e.clientX, e.clientY, owner);

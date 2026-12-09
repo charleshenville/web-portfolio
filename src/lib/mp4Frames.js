@@ -192,12 +192,16 @@ function parseVideoTrack(buf) {
     }
     const ctts = child(view, stbl, 'ctts');
     if (ctts) {
-        const signed = view.getUint8(ctts.body) === 1;
         s = 0;
         for (let r = 0, n = view.getUint32(ctts.body + 4); r < n; r++) {
             const e = ctts.body + 8 + r * 8;
             const k = view.getUint32(e);
-            const off = signed ? view.getInt32(e + 4) : view.getUint32(e + 4);
+            // Always signed. Version 0 says unsigned, but QuickTime (.mov from
+            // a Mac or an iPhone) writes negative offsets there too; read as
+            // unsigned they become ~4e9 and every B-frame sorts to the end,
+            // so frames come back out of order (exports stutter from one
+            // keyframe to the next). No real offset is anywhere near 2^31.
+            const off = view.getInt32(e + 4);
             for (let j = 0; j < k && s < count; j++) cts[s++] += off;
         }
     }

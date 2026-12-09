@@ -35,7 +35,9 @@ model/      plain data and pure functions, no three.js, no React
                   (project.controllerGroups, a controller's `group`); open or folded is UI state
   controllerCopy.js copying controllers: the paste is the same controller (inputs and all) linked
                   to nothing yet; into another project, what its inputs read comes along
-  timeline.js     clips, source time (hold / loop / ping-pong), the program at t
+  timeline.js     clips, source time (hold / loop / ping-pong), the program at t; semitones
+                  (a clip or a whole track: speed and pitch together, retimeClips stretching
+                  each to play the same source and moving the later ones along)
   stack.js        the Layers: the video tracks, 2D objects and effects over the 3D picture, in one order
   project.js      the project document, scenes, file format
   cuts.js         auto-cut: filling a Switch from kicks or a tempo grid
@@ -107,7 +109,9 @@ engine/     three.js and media, no React
   transport.js    the clock (the audio hardware's while sound plays)
   exporter.js     offline frame-exact MP4 export (WebCodecs), and stills: one frame as a PNG,
                   previewed and scrubbed in the Export dialog, as large as the browser will draw
-                  (Chrome caps a WebGL canvas near 33 megapixels, so the sizes offered stop there)
+                  (Chrome caps a WebGL canvas near 33 megapixels, so the sizes offered stop there).
+                  AAC sound gets an edit list skipping the encoder's 2112-sample lead-in (withEditList;
+                  mp4-muxer writes none), or it plays 48 ms behind the picture
   lensFx.js       grain, lens flare, lens distortion, chromatic aberration, motion blur passes. The flare
                   blurs at a size set from the output's width (Blur size widens it), as the glows do
                   (lib/refBloom.js), so its blurs cover the same share of the frame at any drawing size
@@ -146,6 +150,39 @@ Rules of the road:
   scaled to fit on screen (Engine.fit), and glows and the flare blur at sizes set
   from the output's width, so what pixels and blurs the preview shows are the
   export's.
+- A video track's Gain is the level of its clips' own sound (Its own sound on);
+  a hidden track is silent unless Sound when hidden is on (media.js mixProject).
+  A video track can have its own kick and bands too (its inspector's
+  Controllers): they hear its clips' own sound alone, analysed only for the
+  video tracks some controller listens to.
+- A 2D object (text, picture, visualizer laid over the frame) can be Behind
+  the 3D: it leaves the Layers order and is drawn into the scene's
+  background (Engine.renderBack), over its colour or world and the video
+  tracks under a Transparent one, with the scene's 3D drawn over it.
+- Under a scene whose Background is Transparent shows what is on the tracks
+  under it, another scene too (Engine.underShown): that scene is drawn first,
+  as if it were the base (its camera, footage, mattes, windows, its base
+  track's framing, quad trees and sorts, its own 2D), into a picture of its
+  own (renderAt with `opts.sub`), laid under the one above as a video track
+  would be, with the post effects aimed at its track. The program's effects
+  run once, over everything. If it is Transparent too, what is under it shows
+  in turn (up to 4 deep). Each scene keeps its own mattes (matteSet) and
+  Background world (backdropFor), so two drawn every frame don't thrash one.
+- A window can run its own Blob Tracker (its `blob_` settings, made by
+  schema.js blobGroups as the effect's are) on the frame behind it, with its
+  quad tree: on the window plane (unwarped, as the quad tree's plane) or its
+  box on screen; after the quad tree, on its output and in its layout, when
+  that is on (Engine.windowQuadTree, windowBlobs). The boxes and labels go
+  into an overlay the window's effect pass lays over everything else it does
+  (windows.js fxMaterial tBlob). The Blob Tracker effect's own windows don't
+  get one.
+- A post effect (glow, grade, haze, grain, the lens effects, motion blur) works
+  on the whole program or, by its Apply to, one video track: it then runs on
+  that track's picture alone as the track is laid (Engine.runTrackPost, in the
+  Layers' order), over nothing, and is laid premultiplied with the track's own
+  coverage, its light (a glow's) going past it, what it makes of black (a
+  lift, grain) kept off where the track isn't. A distortion on a track that
+  doesn't fill the frame bends its picture inside its own outline.
 - An audio track has two levels: Gain, what is heard and exported, and
   Visualizer gain, what the controllers and visualizers hear (media.js
   mixProject `music`). A kick or band listens to one audio track alone
@@ -289,3 +326,6 @@ Rules of the road:
   projects are dropped when a project is opened.)
 - The phone overlay (ui/SocialOverlay.js, the phone button) is page
   elements over the engine's stage: it is never in a render or a still.
+  The safe-zone guide beside it (SafeZoneGuide, the scan button) is the
+  same, for all three apps at once: each one's clear area (SAFE) outlined,
+  and what any of them covers shaded.

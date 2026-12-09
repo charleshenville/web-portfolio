@@ -15,7 +15,7 @@ import {
     CONTROLLER_TYPES, CONTROLLER_COLORS, controllerValue, switchAt, isSwitch, isCut, dependsOn, exprInput, exprRange, musicFor, TRACK_LISTENERS,
     isNumberInput, LOGIC_CMPS, LOGIC_TOL, withStates,
 } from '../model/controllers';
-import { LOOP_MODES, clipEnd } from '../model/timeline';
+import { LOOP_MODES, clipEnd, rateSemitones } from '../model/timeline';
 import { linksTo } from '../model/project';
 import { groupOf, groupsOf } from '../model/controllerGroups';
 import { assignStates, kickCutTimes, gridCutTimes, mergeCuts } from '../model/cuts';
@@ -1029,12 +1029,23 @@ function SwitchTools({ ctrl }) {
                 {ctrl.states.map((s, i) => (
                     <div key={i} className={styles.row}>
                         <span className={styles.rowLabel}>{i === now ? '▶ ' : ''}{ctrl.type === 'text' ? 'Text' : 'State'} {i + 1}</span>
-                        <input
-                            className={styles.num}
-                            style={{ textAlign: 'left' }}
-                            value={s}
-                            onChange={(e) => setStates(ctrl.states.map((x, k) => (k === i ? e.target.value : x)))}
-                        />
+                        {ctrl.type === 'text' ? (
+                            // A text's words can run over lines: Enter starts a new one (an input would drop them).
+                            <textarea
+                                className={styles.num}
+                                style={{ textAlign: 'left', resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.35 }}
+                                rows={Math.max(1, String(s).split('\n').length)}
+                                value={s}
+                                onChange={(e) => setStates(ctrl.states.map((x, k) => (k === i ? e.target.value : x)))}
+                            />
+                        ) : (
+                            <input
+                                className={styles.num}
+                                style={{ textAlign: 'left' }}
+                                value={s}
+                                onChange={(e) => setStates(ctrl.states.map((x, k) => (k === i ? e.target.value : x)))}
+                            />
+                        )}
                         <button type="button" className={styles.olToggle} disabled={ctrl.states.length <= 2} onClick={() => setStates(ctrl.states.filter((_, k) => k !== i))} title="Remove state">
                             <Trash2 size={11} />
                         </button>
@@ -1379,7 +1390,7 @@ function ControllerInspector({ ctrl }) {
                 <Group owner={ctrl.id} title="Signal">
                     {(ctrl.type === 'kick' || ctrl.type === 'band') && <ListensTo ctrl={ctrl} />}
                     {(ctrl.type === 'kick' || ctrl.type === 'band') && !musicFor(ctrl, comp.analysis) && (
-                        <p className={styles.hint}>{ctrl.track ? 'Its track has no audio on it (or is gone).' : 'Put music on an audio track.'}</p>
+                        <p className={styles.hint}>{ctrl.track ? 'Its track has no sound on it (or is gone).' : 'Put music on an audio track.'}</p>
                     )}
                     {params.map((d) => (
                         <ParamRow
@@ -1642,6 +1653,9 @@ function ClipInspector({ clip }) {
                     <>
                         <Field label="In (s)"><NumberBox value={clip.in} step={0.001} onCommit={(v) => { set('in')(Math.max(0, v)); comp.commit(); }} /></Field>
                         <Field label="Rate"><NumberBox value={clip.rate} step={0.01} onCommit={(v) => { set('rate')(Math.max(0.05, v)); comp.commit(); }} /></Field>
+                        <Field label="Semitones">
+                            <NumberBox value={rateSemitones(clip.rate)} step={1} onCommit={(v) => comp.setSemitones({ clipId: clip.id }, v)} />
+                        </Field>
                         <Field label="At the end">
                             <select className={styles.select} value={clip.loop} onChange={(e) => { set('loop')(e.target.value); comp.commit(); }}>
                                 {LOOP_MODES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
@@ -1691,7 +1705,14 @@ function TrackListeners({ track }) {
         return n;
     });
     return (
-        <Group title="Controllers" id="listeners" owner={track.id} hint={`Controllers that listen to ${track.name} alone (at its Visualizer gain), grouped under its name.`}>
+        <Group
+            title="Controllers"
+            id="listeners"
+            owner={track.id}
+            hint={track.kind === 'video'
+                ? `Controllers that listen to ${track.name}'s own sound alone (its clips with Its own sound on, as they are, before its Gain), grouped under its name.`
+                : `Controllers that listen to ${track.name} alone (at its Visualizer gain), grouped under its name.`}
+        >
             {mine.length > 0 && (
                 <p className={styles.hint}>{`Listening to it: ${mine.map((c) => c.name).join(', ')}.`}</p>
             )}
@@ -1721,10 +1742,10 @@ function TrackListeners({ track }) {
     );
 }
 
-/** What an audio controller hears: one audio track alone, or them all mixed. */
+/** What an audio controller hears: one track alone (an audio track, or a video track's own sound), or every audio track mixed. */
 function ListensTo({ ctrl }) {
     const comp = useComp();
-    const audio = comp.project.tracks.filter((t) => t.kind === 'audio');
+    const audio = comp.project.tracks.filter((t) => t.kind === 'audio' || t.kind === 'video');
     return (
         <div className={styles.row}>
             <span className={styles.rowLabel}>Listens to</span>
@@ -1739,10 +1760,32 @@ function ListensTo({ ctrl }) {
                 }, true)}
             >
                 <option value="">Every audio track (mixed)</option>
-                {audio.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                {audio.map((t) => <option key={t.id} value={t.id}>{t.kind === 'video' ? `${t.name} (its video's sound)` : t.name}</option>)}
                 {ctrl.track && !audio.some((t) => t.id === ctrl.track) && <option value={ctrl.track}>(a deleted track)</option>}
             </select>
         </div>
+    );
+}
+
+/**
+ * Semitones for a whole track: every clip on it at that rate (speed and
+ * pitch together), each stretched to play the same stretch of its source,
+ * the later ones moved along so they still follow on.
+ */
+function TrackSemitones({ track }) {
+    const comp = useComp();
+    const kinds = new Map(comp.project.media.map((m) => [m.id, m.kind]));
+    const clips = comp.project.clips.filter((c) => c.trackId === track.id && kinds.get(c.mediaId) !== 'stage');
+    if (!clips.length) return null;
+    const sts = [...new Set(clips.map((c) => rateSemitones(c.rate)))];
+    return (
+        <>
+            <Field label="Semitones">
+                <NumberBox value={sts.length === 1 ? sts[0] : NaN} step={1} onCommit={(v) => comp.setSemitones({ trackId: track.id }, v)} />
+                {sts.length > 1 && <span className={styles.olTag}>mixed</span>}
+            </Field>
+            <p className={styles.hint}>Speed and pitch together, on every clip of the track (-12 is an octave down at half speed). Each clip stretches to play the same part of its source, and the ones after it move along.</p>
+        </>
     );
 }
 
@@ -1776,9 +1819,11 @@ function TrackInspector({ track }) {
                     <p className={styles.hint}>Link Visible to a Switch to cut between tracks.</p>
                 )}
                 {defs.filter((d) => !d.group).map(row)}
+                <TrackSemitones track={track} />
                 {track.kind === 'audio' && <p className={styles.hint}>Gain is what you hear (and export); Visualizer gain is what the controllers and visualizers hear of it.</p>}
+                {track.kind === 'video' && <p className={styles.hint}>Gain is the level of its clips' own sound (those with Its own sound on), as you hear it and in the export. Sound when hidden keeps that sound while Visible is off.</p>}
             </div>
-            {track.kind === 'audio' && <TrackListeners key={track.id} track={track} />}
+            <TrackListeners key={track.id} track={track} />
             {track.kind === 'video' && TRACK_GROUPS.map((g) => (
                 <Group key={g.id} title={g.title} id={g.id} owner={track.id} hint={g.hint}>
                     {defs.filter((d) => d.group === g.id && (!d.when || d.when(params))).map(row)}
@@ -1897,6 +1942,9 @@ function OutputInspector() {
                 </Field>
                 <Field label="Area left clear">
                     <input type="checkbox" checked={social.safe !== false} onChange={() => setSocial({ safe: social.safe === false })} />
+                </Field>
+                <Field label="Safe zones, all apps">
+                    <input type="checkbox" checked={!!social.guide} onChange={() => setSocial({ guide: !social.guide })} />
                 </Field>
                 {o.width / o.height > 0.7 && <p className={`${styles.hint} ${styles.warn}`}>The frame isn&apos;t vertical: Reels / TikTok above makes it 1080×1920.</p>}
             </Group>

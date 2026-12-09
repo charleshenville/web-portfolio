@@ -18,9 +18,13 @@ import { ScriptMark } from './Scripts';
 import ColorPicker, { isPickerEvent } from '../../ui/ColorPicker';
 import styles from '../compositor.module.css';
 
+// A number as it is: at least the step's decimals, and as many more as the
+// value itself has (0.25 stays 0.25 with a step of 0.1), up to six, so what
+// was typed is what shows. Float noise (0.30000000000000004) is left off.
 const fmt = (v, step) => {
     if (!Number.isFinite(v)) return '';
-    const d = step >= 1 ? 0 : Math.min(4, Math.max(0, Math.ceil(-Math.log10(step))));
+    let d = step >= 1 ? 0 : Math.min(4, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)));
+    while (d < 6 && Math.abs(Number(v.toFixed(d)) - v) > 1e-9 * Math.max(1, Math.abs(v))) d++;
     return v.toFixed(d);
 };
 

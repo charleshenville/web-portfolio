@@ -45,7 +45,7 @@ import { switchAt as switchStateAt, isSwitch } from '../model/controllers';
 import {
     isPatchType, matteModeOf, paramDefs,
 } from '../model/schema';
-import { programAt, clipSourceTime } from '../model/timeline';
+import { programAt, clipSourceTime, is3D } from '../model/timeline';
 import { TakeRig, poseAt, applyIntrinsics, intrinsicsAt } from './takeRig';
 import { DepthRig } from './depthRig';
 import DepthMapLayer from './depthMapLayer';
@@ -70,6 +70,7 @@ import QuadTreeFx from '../../quadtree/engine/threeFx';
 import { SceneGBuffer, LinesRunner } from './linesFx';
 import SortFx from './sortFx';
 import BlobFx from './blobFx';
+import { BLOB_DEFAULTS } from '../../../lib/blobTracker';
 import { setReactSeed } from '../../../lib/audioScene';
 import { quadAspect } from '../../../lib/scanAssets/props';
 
@@ -438,6 +439,24 @@ function saveViews(views) {
     }
 }
 
+// A track's picture after the post effects aimed at it (Engine.runTrackPost),
+// premultiplied: P over where the track is, less what the effects made of
+// nothing where it isn't (Z), its own coverage (A's alpha) as alpha.
+const TRACK_POST_FRAG = /* glsl */`
+uniform sampler2D tP, tA, tZ;
+uniform float hasZ, opacity;
+varying vec2 vUv;
+void main() {
+    float a = texture2D(tA, vUv).a;
+    vec3 c = texture2D(tP, vUv).rgb;
+    if (hasZ > 0.5) c -= (1.0 - a) * texture2D(tZ, vUv).rgb;
+    gl_FragColor = vec4(max(c, 0.0), a) * opacity;
+}`;
+
+// Post effects that make something of black (a grade's lift, haze, grain):
+// on a track, that is taken back out where the track isn't.
+const MAKES_LIGHT = new Set(['grade', 'haze', 'grain']);
+
 export default class Engine {
     constructor() {
         this.project = null;
@@ -636,6 +655,21 @@ export default class Engine {
         });
         // The finished frame onto the screen as it is (already display colour).
         this.copyQuad = fsq('uniform sampler2D tSrc; varying vec2 vUv; void main() { gl_FragColor = texture2D(tSrc, vUv); }', { tSrc: { value: null } });
+        // A track's picture after the post effects aimed at it (runTrackPost),
+        // laid premultiplied: its colour where the track is (and its light,
+        // a glow's, where it isn't), its own coverage as alpha. What those
+        // effects make of nothing (a grade's lift, grain) is taken back out
+        // where the track isn't, so they stay on it.
+        this.trackPostQuad = fsq(TRACK_POST_FRAG, {
+            tP: { value: null }, tA: { value: null }, tZ: { value: null }, hasZ: { value: 0 }, opacity: { value: 1 },
+        }, {
+            transparent: true,
+            blending: THREE.CustomBlending,
+            blendSrc: THREE.OneFactor,
+            blendDst: THREE.OneMinusSrcAlphaFactor,
+            blendSrcAlpha: THREE.OneFactor,
+            blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+        });
         this.flatNow = new Map(); // the 2D objects drawn this frame: id -> { a, p }
         this.stackNow = []; // the stack as it runs this frame (applyEffects)
         // Mattes over the glows: the frame before them, laid back where a matte is.
@@ -827,6 +861,9 @@ export default class Engine {
         this.scanDepthCutRT?.dispose();
         this.blackTex?.dispose();
         this.mattes?.dispose();
+        this.matteSets?.forEach((m) => m.dispose());
+        this.subRTs?.forEach((rt) => rt?.dispose());
+        this.backRTs?.forEach((rt) => rt.dispose());
         this.composer?.dispose();
         this.glowPasses?.forEach((g) => { g.bloom.dispose(); g.point.dispose(); });
         this.postPasses?.forEach(({ pass }) => pass.dispose?.());
@@ -835,6 +872,7 @@ export default class Engine {
         this.sortFx?.forEach((fx) => fx.dispose());
         this.sortFx?.clear();
         this.blobFx?.forEach((fx) => fx.dispose());
+        this.winBlobs?.forEach((e) => { e.fx.dispose(); e.over.dispose(); e.crop?.dispose(); });
         this.blobFx?.clear();
         this.linesFx?.forEach((fx) => fx.dispose());
         this.linesFx?.clear();
@@ -843,6 +881,7 @@ export default class Engine {
         this.trackRT?.dispose();
         this.glassBgRT?.dispose();
         this.bgWorld?.dispose();
+        this.bgWorlds?.forEach((b) => { if (b !== this.bgWorld) b.dispose(); });
         this.unwarp?.targets.forEach((rt) => rt.dispose());
         this.unwarp?.mat.dispose();
         this.renderer?.dispose();
@@ -990,8 +1029,15 @@ export default class Engine {
         if (this.mode !== 'preview') this.frameActive();
     }
 
-    setSelection(id) {
+    /**
+     * Select object `id` (or none). The scene it is in (or `sceneId`, a 3D
+     * clip's, picked on the timeline) is the one the free camera then shows
+     * (renderAt), until something in another scene is picked.
+     */
+    setSelection(id, sceneId = null) {
         this.selectedId = id;
+        const s = sceneId || (id && this.project?.objects.find((o) => o.id === id)?.sceneId);
+        if (s) this.pickedScene = s;
         this.dirty = true;
     }
 
@@ -1100,6 +1146,12 @@ export default class Engine {
     }
 
     dropScene(s) {
+        const world = this.bgWorlds?.get(s.id);
+        if (world) {
+            world.dispose();
+            this.bgWorlds.delete(s.id);
+            if (this.bgWorld === world) this.bgWorld = null;
+        }
         s.rig?.glowCatcher?.material.dispose();
         s.adapters.forEach((a) => a.dispose());
         s.adapters.clear();
@@ -1150,18 +1202,27 @@ export default class Engine {
     }
 
     /** Push the effects' parameters onto the passes; returns whether any pass runs. */
-    applyEffects(frame) {
+    applyEffects(frame, sub = false) {
         const fx = this.mode !== 'edit';
         const effects = this.project.objects.filter((o) => !o.sceneId);
         let any = false;
+        // What a post effect works on: the program, or one video track's
+        // picture alone ('none': a track no longer there; it then does nothing).
+        const videoTracks = new Set(this.project.tracks.filter((t) => t.kind === 'video').map((t) => t.id));
+        const aimOf = (p) => {
+            const t = p?.target || 'program';
+            return t === 'program' || videoTracks.has(t) ? t : 'none';
+        };
         this.glowPasses.forEach((g) => {
             const { id, bloom, point } = g;
             const obj = effects.find((o) => o.id === id);
             // Resolved, so a glow whose visibility follows a controller turns on and off with it.
             const glow = obj ? resolveObject(obj, frame) : null;
-            const on = fx && !!glow && glow.visible !== false;
+            g.target = aimOf(glow);
+            const on = fx && !!glow && glow.visible !== false && g.target !== 'none';
             // Points only, or the 3D objects only: their own source, bloomed and laid over the frame.
-            const own = on && (glow.source === 'points' || glow.source === 'scene');
+            // (On a track, its picture is the source.)
+            const own = on && g.target === 'program' && (glow.source === 'points' || glow.source === 'scene');
             bloom.enabled = on && !own && glow.strength > 0;
             point.enabled = own && (glow.strength > 0 || glow.bleed > 0);
             point.mode = glow?.source === 'scene' ? 'scene' : 'points';
@@ -1179,10 +1240,12 @@ export default class Engine {
             any = any || bloom.enabled || point.enabled;
         });
         const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
-        this.postPasses.forEach(({ id, type, pass }) => {
+        this.postPasses.forEach((x) => {
+            const { id, type, pass } = x;
             const obj = effects.find((o) => o.id === id);
             const p = obj ? resolveObject(obj, frame) : null;
-            pass.enabled = fx && !!p && p.visible !== false;
+            x.target = aimOf(p);
+            pass.enabled = fx && !!p && p.visible !== false && x.target !== 'none';
             if (!pass.enabled) return;
             const u = pass.uniforms;
             if (isLensFx(type)) {
@@ -1237,10 +1300,17 @@ export default class Engine {
         }));
         this.scenes.forEach((sc) => sc.adapters.forEach((a, id) => {
             const op = a.model?.op;
-            if (!op?.qt_on) return;
+            if (!op?.qt_on && !op?.blob_on) return;
             keepQt.add(`win:${id}`);
-            if (sc.id === this.activeSceneId && (this.exporting || op.qt_preview !== false)) winQt = true;
+            if (sc.id === this.activeSceneId && this.winPictureOn(op)) winQt = true;
         }));
+        this.winBlobs?.forEach((e, id) => {
+            if (keepQt.has(`win:${id}`)) return;
+            e.fx.dispose();
+            e.over.dispose();
+            e.crop?.dispose();
+            this.winBlobs.delete(id);
+        });
         any = any || winQt || (fx && !!this.frameWanted);
         this.qtFx.forEach((q, id) => { if (!keepQt.has(id)) { q.dispose(); this.qtFx.delete(id); } });
         // Manifolds in the scene on now with lines of their own (resolved at their sync this frame).
@@ -1261,19 +1331,40 @@ export default class Engine {
         this.stackNow = this.stackIds.map((id, index) => {
             if (id === TRACKS) return { kind: 'tracks', id, index };
             const flat = this.flatNow.get(id);
-            if (flat) return { kind: '2d', id, index, ...flat };
+            if (flat) return flat.p.frameBehind ? null : { kind: '2d', id, index, ...flat };
             const g = glowOf.get(id);
-            if (g) return g.point.enabled || g.bloom.enabled ? { kind: 'glow', index, ...g } : null;
+            if (g) return g.target === 'program' && (g.point.enabled || g.bloom.enabled) ? { kind: 'glow', index, ...g } : null;
             const pic = pictureOf.get(id);
             if (pic) return { kind: 'picture', id, index, fx: pic };
             const pass = passOf.get(id);
-            if (pass?.pass.enabled) return { kind: 'pass', index, ...pass };
+            if (pass?.pass.enabled && pass.target === 'program') return { kind: 'pass', index, ...pass };
             return null;
-        }).filter(Boolean);
+        // A scene under the program's: its own 2D only (the effects are the program's, run once over everything).
+        }).filter((it) => it && (!sub || it.kind === '2d'));
+        if (sub) any = true;
+        // 2D objects laid behind the 3D (Behind the 3D), in the stack's order:
+        // drawn into the scene's background (compose), not in the stack.
+        this.flatBehind = this.stackIds.filter((id) => this.flatNow.get(id)?.p.frameBehind).map((id) => ({ id, ...this.flatNow.get(id) }));
+        this.flatBehindIds = new Set(this.flatBehind.map((x) => x.id));
+        // The post effects aimed at one track, by track, in the stack's order:
+        // run on its picture alone as it is laid (drawTracks).
+        this.trackPost = new Map();
+        this.stackIds.forEach((id, index) => {
+            const g = glowOf.get(id);
+            const x = passOf.get(id);
+            let it = null;
+            if (g && g.target !== 'program' && g.bloom.enabled) it = { kind: 'glow', index, ...g };
+            else if (x && x.target !== 'program' && x.pass.enabled) it = { kind: 'pass', index, ...x };
+            if (!it) return;
+            if (!this.trackPost.has(it.target)) this.trackPost.set(it.target, []);
+            this.trackPost.get(it.target).push(it);
+        });
         const keepLines = new Set([
             ...this.pictureFx.filter((e) => e.kind === 'lines').map((e) => e.obj.id),
             ...this.objectLines.map((a) => `obj:${a.obj.id}`),
         ]);
+        // (And those of a scene drawn under this one, kept between its draws.)
+        this.scenes.forEach((sc) => sc.adapters.forEach((a) => { if (a.isManifold && a.obj) keepLines.add(`obj:${a.obj.id}`); }));
         this.linesFx.forEach((l, id) => { if (!keepLines.has(id)) { l.dispose(); this.linesFx.delete(id); } });
         this.unwarp?.targets.forEach((rt, id) => { if (!keepQt.has(`win:${id}`)) { rt.dispose(); this.unwarp.targets.delete(id); } });
         const cur = this.composer.renderTarget1;
@@ -1330,7 +1421,8 @@ export default class Engine {
      */
     lensWarps(id = null) {
         if (this.mode === 'edit' || this.exporting || !this.stackNow) return [];
-        const at = id ? this.stackIds?.indexOf(id) ?? -1 : -1;
+        // What is behind the 3D is bent as the 3D picture is: by all of them.
+        const at = id && !this.flatBehindIds?.has(id) ? this.stackIds?.indexOf(id) ?? -1 : -1;
         return this.stackNow
             .filter((x) => x.kind === 'pass' && x.type === 'distort' && x.pass.enabled && (at < 0 || x.index < at))
             .map((x) => x.pass.uniforms)
@@ -2030,57 +2122,71 @@ export default class Engine {
      * transport is running (video elements play rather than seek), `opts.dt`
      * the seconds since the last frame, `opts.exportFrame` supplies decoded
      * pictures by media id during an export.
+     *
+     * `opts.sub` draws, instead of the program, a scene under it (one that
+     * shows behind a scene whose Background is Transparent): `{ program,
+     * frame, depth, into }`, its clip as the base of `program`, drawn into
+     * target `into` as its picture is before the stack (with its own 2D),
+     * in linear light; nothing on the screen, the editor left as it is.
      */
     renderAt(t, opts = {}) {
         const P = this.project;
         if (!this.renderer || !P) return;
         const dt = opts.dt ?? 0;
         const exporting = !!opts.exporting;
-        this.lastPlaying = !!opts.playing;
-        // Flying runs on the wall clock: the timeline's step is zero while
-        // it is paused, which is when you most want to look around.
-        const now = performance.now();
-        const flyDt = Math.min(0.1, (now - (this.lastDrawAt || now)) / 1000);
-        this.lastDrawAt = now;
-        if (this.roto?.on && this.mode !== 'preview') this.setMode('preview');
-        if (!exporting) this.fly(flyDt);
-        // Self-healing: a gizmo detached mid-drag (its object went with a
-        // scene change) never says the drag ended, which would leave the
-        // camera controls off for good.
-        if (this.dragging && !this.gizmo.dragging) this.dragging = false;
-        this.controls.enabled = !this.programView && !this.dragging && !this.roto?.on;
-        if (this.mode !== 'preview') this.controls.update();
+        const sub = opts.sub || null;
+        if (!sub) {
+            this.lastPlaying = !!opts.playing;
+            // Flying runs on the wall clock: the timeline's step is zero while
+            // it is paused, which is when you most want to look around.
+            const now = performance.now();
+            const flyDt = Math.min(0.1, (now - (this.lastDrawAt || now)) / 1000);
+            this.lastDrawAt = now;
+            if (this.roto?.on && this.mode !== 'preview') this.setMode('preview');
+            if (!exporting) this.fly(flyDt);
+            // Self-healing: a gizmo detached mid-drag (its object went with a
+            // scene change) never says the drag ended, which would leave the
+            // camera controls off for good.
+            if (this.dragging && !this.gizmo.dragging) this.dragging = false;
+            this.controls.enabled = !this.programView && !this.dragging && !this.roto?.on;
+            if (this.mode !== 'preview') this.controls.update();
+        }
 
-        const frame = makeFrame(P, t, this.analysis);
-        this.lastFrame = frame;
-        this.drawNo++;
-        const program = programAt(P, t, (tr) => resolveTrack(tr, frame).visible !== false);
+        const frame = sub ? sub.frame : makeFrame(P, t, this.analysis);
+        if (!sub) {
+            this.lastFrame = frame;
+            this.drawNo++;
+        }
+        const program = sub ? sub.program : programAt(P, t, (tr) => resolveTrack(tr, frame).visible !== false);
         const base = program.base;
 
         // Which scene is on: the base clip's, or (between clips, while
         // editing) whatever the selection belongs to.
-        let sceneId = null;
-        if (base) {
-            sceneId = base.media.kind === 'stage'
-                ? base.media.sceneId
-                : P.scenes.find((s) => s.take === base.media.src?.take)?.id;
+        let sceneId = base ? this.sceneOfMedia(base.media) : null;
+        // Orbiting (or editing with the free camera): the scene of what was
+        // picked last, whatever scene the program shows now (one under it, say).
+        if (!sub && !this.programView && this.pickedScene && this.scenes.has(this.pickedScene)) sceneId = this.pickedScene;
+        if (sub) {
+            // A scene under another: on only while it is drawn.
+            sub.prevScene = this.activeSceneId;
+            this.activeSceneId = sceneId;
         }
-        if (!sceneId && this.mode !== 'preview') {
+        if (!sceneId && this.mode !== 'preview' && !sub) {
             const sel = P.objects.find((o) => o.id === this.selectedId);
             sceneId = sel?.sceneId || this.activeSceneId;
         }
         // Editing a scan's mesh with a free camera shows that scan, wherever the playhead is.
-        const meshEditing = !!this.meshEdit?.on && !exporting;
+        const meshEditing = !!this.meshEdit?.on && !exporting && !sub;
         if (meshEditing && this.mode !== 'preview' && this.scenes.has(this.meshEdit.sceneId)) sceneId = this.meshEdit.sceneId;
-        if (sceneId !== this.activeSceneId) {
+        if (sceneId !== this.activeSceneId && !sub) {
             // The scene left keeps its view; the one come to gets its own back.
             this.rememberView(this.activeSceneId);
             this.activeSceneId = sceneId;
         }
         // (Again each frame until it takes: a scene whose scan is still loading can't be framed yet.)
-        this.viewActive();
+        if (!sub) this.viewActive();
         // While editing, the view is kept as it moves too (a second apart at most), so a reload comes back to it.
-        if (this.mode !== 'preview' && sceneId && this.viewScene === sceneId) {
+        if (this.mode !== 'preview' && sceneId && this.viewScene === sceneId && !sub) {
             const v = this.currentView();
             const key = `${v.p.join(',')}|${v.t.join(',')}|${v.fov}`;
             if (key !== this.viewKept.key && v.at - this.viewKept.at > 1000) {
@@ -2088,12 +2194,48 @@ export default class Engine {
                 this.rememberView(sceneId);
             }
         }
+        // Each track's picture this frame, for the editor's handles (ui/TrackFrameOverlay.js).
+        if (!sub) {
+            this.trackPics = new Map();
+            // Media followed this frame (and kept playing), the scenes under this one's too.
+            this.keepMedia = new Set();
+        }
+        // The scenes under this one, when its Background is Transparent:
+        // each drawn first, on its own, into a picture laid behind it as a
+        // video track under it would be (renderUnder).
+        const shownUnder = this.programView && base ? this.underShown(program, frame) : [];
+        const subPics = new Map();
+        const below = shownUnder.findIndex((u) => is3D(u.media));
+        if (below >= 0) {
+            const u = shownUnder[below];
+            const depth = (sub?.depth || 0) + 1;
+            // (One into another, a scene deep: a scene under a scene under a scene...)
+            if (depth <= 4) {
+                if (!this.subRTs) this.subRTs = [];
+                const bs = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+                let into = this.subRTs[depth];
+                if (!into) {
+                    into = new THREE.WebGLRenderTarget(bs.x, bs.y, { type: THREE.HalfFloatType, depthBuffer: false });
+                    this.subRTs[depth] = into;
+                }
+                if (into.width !== bs.x || into.height !== bs.y) into.setSize(bs.x, bs.y);
+                const subProgram = { base: u, overlays: [], underlays: program.underlays.slice(0, program.underlays.indexOf(u)) };
+                const drawn = this.renderAt(t, {
+                    ...opts, sub: { program: subProgram, frame, depth, into },
+                });
+                if (drawn) subPics.set(u.clip.id, into.texture);
+            }
+        }
         this.scenes.forEach((s, id) => { s.root.visible = id === sceneId; });
         const S = this.scenes.get(sceneId);
-        // Orbiting or editing a take, the canvas is its own resolution's shape (viewAspect).
-        const intr0 = S?.rig?.track?.intrinsics;
-        this.takeAspect = intr0?.width && intr0?.height ? intr0.width / intr0.height : null;
-        if (!exporting && Math.abs(this.viewAspect() - (this.fittedAspect || 0)) > 1e-4) this.fit();
+        // Its Background's world (a scene's own: two drawn at once don't remake one between them).
+        this.bgWorld = this.backdropFor(sceneId);
+        if (!sub) {
+            // Orbiting or editing a take, the canvas is its own resolution's shape (viewAspect).
+            const intr0 = S?.rig?.track?.intrinsics;
+            this.takeAspect = intr0?.width && intr0?.height ? intr0.width / intr0.height : null;
+            if (!exporting && Math.abs(this.viewAspect() - (this.fittedAspect || 0)) > 1e-4) this.fit();
+        }
         const objects = S ? P.objects.filter((o) => o.sceneId === sceneId) : [];
         // Editing with hidden objects shown: each 3D object (and window) drawn as if Visible.
         const showHidden = this.mode === 'edit' && !!this.editView?.showHidden && !exporting;
@@ -2136,7 +2278,7 @@ export default class Engine {
         // The take's solve at this moment: what the 'solve' camera and any
         // camera object following it film through.
         const solve = this.solveView(rig, takeTime, takeP);
-        this.lastSolve = solve;
+        if (!sub) this.lastSolve = solve;
         // The base track's picture (engine/videoFrame.js basePicture): the
         // output's shape, or a picture of its own (the take's resolution, or
         // one set) that the camera films at and that is then placed on the
@@ -2213,8 +2355,6 @@ export default class Engine {
         // the footage as shot.
         this.baseCrop = null;
         this.baseBg = baseP?.canvasColor || '#000000';
-        // Each shown track's picture this frame, for the editor's handles (ui/TrackFrameOverlay.js).
-        this.trackPics = new Map();
         if (baseP) {
             this.trackPics.set(base.track.id, {
                 picAspect: camAspect, own: pic.own ? [pic.w / pic.outH, pic.h / pic.outH] : null, aspect, p: baseP, base: true,
@@ -2232,10 +2372,10 @@ export default class Engine {
         this.pictureZoom = zoom;
         cam.updateMatrixWorld(true);
         this.activeCamera = cam;
-        this.gizmo.camera = cam;
+        if (!sub) this.gizmo.camera = cam;
 
         // Recording a path: the free camera, sampled on the timeline.
-        if (this.recording && opts.playing && this.mode !== 'preview') {
+        if (this.recording && opts.playing && this.mode !== 'preview' && !sub) {
             this.recording.samples.push({
                 t: Math.round(t * 1000) / 1000,
                 p: this.freeCamera.position.toArray().map((v) => Math.round(v * 1e4) / 1e4),
@@ -2367,10 +2507,12 @@ export default class Engine {
         });
         this.placeSun(S, sunP);
         this.placeEmission(S, rig, ofType);
-        this.syncHelpers(objects, resolved, S, takeTime);
-        this.syncCorners(this.cornerTarget(objects, S), cam);
-        this.syncGizmo();
-        this.meshEditor.frame(meshEditing && S && S.id === this.meshEdit.sceneId ? rig : null, cam, drawSize);
+        if (!sub) {
+            this.syncHelpers(objects, resolved, S, takeTime);
+            this.syncCorners(this.cornerTarget(objects, S), cam);
+            this.syncGizmo();
+            this.meshEditor.frame(meshEditing && S && S.id === this.meshEdit.sceneId ? rig : null, cam, drawSize);
+        }
 
         // ---- Layers: behind or in front of the footage
         let behindCount = rig ? rig.assignLayers(behind, takeMatte) : 0;
@@ -2446,36 +2588,45 @@ export default class Engine {
         // Whether the real scene is in the picture: objects at depth are behind it only then.
         this.realShown = this.bgQuad.visible || !!mapShown;
 
-        // Plain video layers over the base (preview only).
-        const layers = [];
-        if (this.programView) {
-            program.overlays.forEach((ov) => {
-                const tex = opts.exportFrame ? opts.exportFrame(ov.media.id) : this.pool.follow(ov.clip, ov.media, t, { playing: !!opts.playing });
-                if (!tex) return;
+        // Plain video layers over the base (preview only); and under it, those
+        // that show behind a scene whose Background is Transparent (and the
+        // scene under them, drawn above into a picture of its own: framed,
+        // graded and with its quad trees and sorts as its base track is).
+        const layerOf = (ov) => {
+            const scenePic = subPics.get(ov.clip.id);
+            if (is3D(ov.media)) {
+                if (!scenePic) return null;
                 const tr = resolveTrack(ov.track, frame);
-                const L = {
-                    tex, opacity: tr.opacity ?? 1, media: ov.media, trackId: ov.track.id, grade: ov.track.id === this.gradeBypass ? null : tr, p: tr,
+                return {
+                    tex: scenePic, opacity: tr.opacity ?? 1, media: ov.media, trackId: ov.track.id, grade: null, p: tr, scene: true,
                 };
-                layers.push(L);
-                const [w, h] = this.layerDims(L);
-                const outH = P.output?.height || 0;
-                this.trackPics.set(ov.track.id, {
-                    picAspect: w / h, own: outH > 0 ? [w / outH, h / outH] : null, aspect, p: tr, base: false,
-                });
+            }
+            const tex = opts.exportFrame ? opts.exportFrame(ov.media.id) : this.pool.follow(ov.clip, ov.media, t, { playing: !!opts.playing });
+            if (!tex) return null;
+            const tr = resolveTrack(ov.track, frame);
+            const L = {
+                tex, opacity: tr.opacity ?? 1, media: ov.media, trackId: ov.track.id, grade: ov.track.id === this.gradeBypass ? null : tr, p: tr,
+            };
+            const [w, h] = this.layerDims(L);
+            const outH = P.output?.height || 0;
+            this.trackPics.set(ov.track.id, {
+                picAspect: w / h, own: outH > 0 ? [w / outH, h / outH] : null, aspect, p: tr, base: false,
             });
-        }
+            return L;
+        };
+        const layers = this.programView ? program.overlays.map(layerOf).filter(Boolean) : [];
+        const underLayers = shownUnder.map(layerOf).filter(Boolean);
         // A layer laid with a blend other than Normal is drawn alone and
         // blended in the stack, which needs the frame in a target.
         this.tracksBlend = layers.some((L) => blendsOver(L.p));
-        if (!exporting) {
-            const keep = new Set();
-            if (showFootage || matteOnly || depthFootage) keep.add(base.media.id);
-            program.overlays.forEach((o) => keep.add(o.media.id));
-            this.pool.park(keep);
-        }
+        const keep = this.keepMedia;
+        if (showFootage || matteOnly || depthFootage) keep.add(base.media.id);
+        program.overlays.forEach((o) => keep.add(o.media.id));
+        shownUnder.forEach((o) => { if (!is3D(o.media)) keep.add(o.media.id); });
+        if (!exporting && !sub) this.pool.park(keep);
 
         // Rotoscoping on plain footage: the frame and nothing over it.
-        if (this.roto?.on && this.roto.plain) {
+        if (this.roto?.on && this.roto.plain && !sub) {
             const r0 = this.renderer;
             r0.setRenderTarget(null);
             r0.setClearColor(0x000000, 1);
@@ -2499,6 +2650,8 @@ export default class Engine {
         const hiding = hiddenCount > 0 && this.mode === 'preview' && base?.media.kind === 'take' && !!rig?.track && !rig.track.unsolved;
         let holdTex = [];
         let hideTex = [];
+        // Each take's mattes their own (two takes on at once don't fight over one set).
+        this.mattes = this.matteSet(S?.take);
         if (S?.take) {
             this.mattes.set(S.take, mattesFor(S.take));
             if (mattesOn || hiding) {
@@ -2523,11 +2676,86 @@ export default class Engine {
         this.frameWanted = hideTex.length > 0;
 
         this.compose({
-            cam, behindCount, footage: this.bgQuad.visible || this.depthMap.mesh.visible, matteFootage: matteOnly && !!footageTex, holdTex, hideTex, layers, S, frame, sortNow: exporting, objects,
-            baseTrack: base?.track?.id || null,
+            cam, behindCount, footage: this.bgQuad.visible || this.depthMap.mesh.visible, matteFootage: matteOnly && !!footageTex, holdTex, hideTex, layers, underLayers, S, frame, sortNow: exporting, objects,
+            baseTrack: base?.track?.id || null, into: sub?.into || null,
         });
+        if (sub) {
+            this.activeSceneId = sub.prevScene;
+            return true;
+        }
         this.lastTime = t;
         this.dirty = false;
+        return true;
+    }
+
+    /** Scene `sceneId`'s Background world (engine/backdrop.js), made on first use. */
+    backdropFor(sceneId) {
+        if (!this.bgWorlds) this.bgWorlds = new Map();
+        const key = sceneId || '';
+        let b = this.bgWorlds.get(key);
+        if (!b) {
+            b = new Backdrop(this.renderer);
+            b.onLoad = () => { this.dirty = true; };
+            this.bgWorlds.set(key, b);
+        }
+        return b;
+    }
+
+    /** The scene a take's or stage's media is (its id), or null. */
+    sceneOfMedia(m) {
+        if (!m) return null;
+        if (m.kind === 'stage') return m.sceneId || null;
+        if (m.kind === 'take') return this.project.scenes.find((s) => s.take === m.src?.take)?.id || null;
+        return null;
+    }
+
+    /** Whether a scene's Background is Transparent now. */
+    sceneClear(sceneId, frame) {
+        const o = sceneId && this.project.objects.find((x) => x.sceneId === sceneId && (x.type === 'take' || x.type === 'stage'));
+        return !!o && resolveObject(o, frame).bgMode === 'clear';
+    }
+
+    /**
+     * What shows under the base of `program` (bottom first): nothing, unless
+     * its scene's Background is Transparent; then the clips under it, down
+     * to and including the first other scene (whose own Transparent
+     * Background shows what is under it in turn: underShown again, when
+     * that scene is drawn).
+     */
+    underShown(program, frame) {
+        const { base, underlays } = program;
+        if (!base || !underlays.length || !this.sceneClear(this.sceneOfMedia(base.media), frame)) return [];
+        const out = [];
+        for (let i = underlays.length - 1; i >= 0; i--) {
+            out.unshift(underlays[i]);
+            if (is3D(underlays[i].media)) break;
+        }
+        return out;
+    }
+
+    /**
+     * Every clip showing under the base of `program`, through the scenes
+     * under it that show what is under them (the exporter decodes these).
+     */
+    allShownUnder(program, frame) {
+        const out = [];
+        let prog = program;
+        for (let depth = 0; depth < 4; depth++) {
+            const shown = this.underShown(prog, frame);
+            out.push(...shown);
+            const u = shown.find((x) => is3D(x.media));
+            if (!u) break;
+            prog = { base: u, overlays: [], underlays: prog.underlays.slice(0, prog.underlays.indexOf(u)) };
+        }
+        return out;
+    }
+
+    /** The mattes of take `take` (a set each, kept while the engine lives). */
+    matteSet(take) {
+        if (!this.matteSets) this.matteSets = new Map();
+        const key = take || '';
+        if (!this.matteSets.has(key)) this.matteSets.set(key, new MatteSet());
+        return this.matteSets.get(key);
     }
 
     /**
@@ -3543,6 +3771,8 @@ export default class Engine {
 
     /** Frame quad `q` (a frameMaterial's) as video layer `L` is laid on the drawing buffer: cropped, fitted, placed and keyed (engine/videoFrame.js). */
     layerScale(L, q, bufSize) {
+        // A scene under the program's: drawn framed already (as its base track), over the whole frame.
+        if (L.scene) { unframe(q); return; }
         const [w, h] = this.layerDims(L);
         placeLayer(q, w, h, bufSize.x / Math.max(1, bufSize.y), L.p, this.project?.output?.height || 0);
     }
@@ -3632,7 +3862,7 @@ export default class Engine {
             r.render(bf.scene, cam);
         }
         const qtOn = (w) => w.op.qt_on && (this.exporting || w.op.qt_preview !== false);
-        wins.forEach((w) => { if (!qtOn(w)) w.qt = null; });
+        wins.forEach((w) => { if (!qtOn(w)) w.qt = null; w.blob = null; });
         const fxWins = wins.filter((w) => w.op.hueOn || w.op.sortOn || qtOn(w));
         if (fxWins.length) {
             r.setRenderTarget(comp.compRT);
@@ -3753,41 +3983,136 @@ export default class Engine {
         return rt;
     }
 
+    /** Whether a window's quad tree is drawn now (exports always; the preview unless it says not). */
+    winQtOn(op) { return !!op?.qt_on && (this.exporting || op.qt_preview !== false); }
+
+    /** Whether a window's Blob Tracker is drawn now (as winQtOn). */
+    winBlobOn(op) { return !!op?.blob_on && (this.exporting || op.blob_preview !== false); }
+
+    /** Whether a window works on its picture now: a quad tree, a Blob Tracker. */
+    winPictureOn(op) { return this.winQtOn(op) || this.winBlobOn(op); }
+
     /**
-     * A window's quad tree, for its effect pass. On the window plane: the
-     * picture is unwarped into the window's own space, subdivided there at
-     * the plane resolution, and drawn back through the window's UVs, so the
-     * quads lie on the plane in perspective and follow it frame by frame.
-     * On the screen: subdivided over the window's box on screen, as drawn.
+     * A window's quad tree and Blob Tracker, for its effect pass. On the
+     * window plane: the picture is unwarped into the window's own space,
+     * worked on there at the plane resolution, and drawn back through the
+     * window's UVs, so the quads and boxes lie on the plane in perspective
+     * and follow it frame by frame. On the screen: over the window's box on
+     * screen, as drawn. The Blob Tracker looks at the quad tree, when there
+     * is one, laid out as that is; its boxes and labels go over everything
+     * the window does (win.blob, an overlay).
      */
     windowQuadTree(win, cam, t) {
         const op = win.op;
         const id = win.item?.id || win.object.userData.itemId;
-        if (op.qt_space === 'plane') {
+        const qtOn = this.winQtOn(op);
+        const btOn = this.winBlobOn(op);
+        win.qt = null;
+        win.blob = null;
+        const plane = qtOn ? op.qt_space === 'plane' : op.blob_space !== 'screen';
+        if (plane) {
             const aspect = Math.max(0.05, Math.min(20, quadAspect(win.corners || op.corners)));
-            const res = Math.max(64, Math.min(4096, Math.round(op.qt_planeRes || 768)));
+            const res = Math.max(64, Math.min(4096, Math.round((qtOn ? op.qt_planeRes : op.blob_planeRes) || 768)));
             let h = res;
             let w = Math.round(res * aspect);
             if (w > 4096) { w = 4096; h = Math.round(4096 / aspect); }
-            const flat = this.unwarpWindow(win, cam, id, Math.max(2, w), Math.max(2, h));
-            const res2 = this.qtRunner(`win:${id}`).run({
-                src: flat, params: op, outW: flat.width, outH: flat.height, time: t,
-            });
-            win.qt = { tex: res2.texture, rect: null, plane: true };
+            let pic = this.unwarpWindow(win, cam, id, Math.max(2, w), Math.max(2, h));
+            if (qtOn) {
+                pic = this.qtRunner(`win:${id}`).run({
+                    src: pic, params: op, outW: pic.width, outH: pic.height, time: t,
+                });
+                win.qt = { tex: pic.texture, rect: null, plane: true };
+            }
+            // Its own picture, at its own size: labels are sized as if it were the output.
+            if (btOn) win.blob = { tex: this.windowBlobs(id, pic, op, t, pic.width, pic.height).texture, rect: null, plane: true };
             return;
         }
         const rect = this.windows.screenRect(win, cam);
-        if (!rect) { win.qt = null; return; }
+        if (!rect) return;
         const out = this.project.output || {};
         const k = (out.width || 1440) / Math.max(1, this.windows.size.x);
-        const res = this.qtRunner(`win:${id}`).run({
-            src: this.windows.compRT, rect, params: win.op, outW: rect.w * k, outH: rect.h * k, time: t,
-        });
-        win.qt = { tex: res.texture, rect, plane: false };
+        let pic = null;
+        if (qtOn) {
+            pic = this.qtRunner(`win:${id}`).run({
+                src: this.windows.compRT, rect, params: win.op, outW: rect.w * k, outH: rect.h * k, time: t,
+            });
+            win.qt = { tex: pic.texture, rect, plane: false };
+        }
+        if (btOn) {
+            if (!pic) pic = this.windowCrop(id, rect);
+            win.blob = { tex: this.windowBlobs(id, pic, op, t, rect.w * k, rect.h * k).texture, rect, plane: false };
+        }
+    }
+
+    /** The frame behind the window (compRT) inside `rect` (drawing-buffer pixels), in a target of that size. */
+    windowCrop(id, rect) {
+        const e = this.winBlobEntry(id);
+        if (!e.crop) {
+            e.crop = new THREE.WebGLRenderTarget(2, 2, {
+                type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+            });
+        }
+        if (e.crop.width !== rect.w || e.crop.height !== rect.h) e.crop.setSize(rect.w, rect.h);
+        const { x: W, y: H } = this.windows.size;
+        this.renderer.setRenderTarget(e.crop);
+        this.windows.blit(this.windows.compRT.texture, new THREE.Vector4(rect.x / W, rect.y / H, rect.w / W, rect.h / H));
+        return e.crop;
+    }
+
+    /** A window's Blob Tracker: its runner and overlay, made on first use. */
+    winBlobEntry(id) {
+        if (!this.winBlobs) this.winBlobs = new Map();
+        let e = this.winBlobs.get(id);
+        if (!e) {
+            e = {
+                fx: new BlobFx(this.renderer, this.windows, `win:${id}`),
+                over: new THREE.WebGLRenderTarget(2, 2, {
+                    type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+                }),
+                crop: null,
+                op: null,
+                key: '',
+                p: null,
+            };
+            this.winBlobs.set(id, e);
+        }
+        return e;
+    }
+
+    /**
+     * Run window `id`'s Blob Tracker on `pic` (a target: its picture) and
+     * draw its boxes, labels and connections, alone, into its overlay (the
+     * target returned, premultiplied), at `pic`'s size; `labelW` x `labelH`
+     * is the size its labels count in. Its settings are the window's blob_ ones.
+     */
+    windowBlobs(id, pic, op, t, labelW, labelH) {
+        const r = this.renderer;
+        const e = this.winBlobEntry(id);
+        // The settings without their prefix, the same object while they don't change (the overlay is redrawn when they do).
+        if (e.op !== op) {
+            e.op = op;
+            const p = {};
+            Object.keys(BLOB_DEFAULTS).forEach((key) => { p[key] = op[`blob_${key}`] ?? BLOB_DEFAULTS[key]; });
+            const key = JSON.stringify(p);
+            if (key !== e.key) { e.key = key; e.p = p; }
+        }
+        const bf = e.fx;
+        bf.begin(this.drawNo);
+        bf.captureTexture(pic.texture, pic.width, pic.height, this.exporting);
+        bf.step(e.p, t);
+        if (e.over.width !== pic.width || e.over.height !== pic.height) e.over.setSize(pic.width, pic.height);
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        r.setRenderTarget(e.over);
+        r.setClearColor(0x000000, 0);
+        r.clear(true, false, false);
+        r.setClearColor(prevClear, prevAlpha);
+        bf.drawOver(e.over, e.p, Math.max(1, labelW), Math.max(1, labelH));
+        return e.over;
     }
 
     compose({
-        cam, behindCount, footage, matteFootage, holdTex, hideTex = [], layers, S, frame, sortNow, objects, baseTrack,
+        cam, behindCount, footage, matteFootage, holdTex, hideTex = [], layers, underLayers = [], S, frame, sortNow, objects, baseTrack, into = null,
     }) {
         const r = this.renderer;
         // A take's backdrop, or a stage's. Resolved, so one linked to a controller follows it.
@@ -3796,14 +4121,12 @@ export default class Engine {
         const bgColor = bgP?.bgColor || '#000000';
         // Its Background as a world (a sky, or a 360° picture or HDRI: engine/backdrop.js),
         // drawn first, behind everything; and, if asked, lighting the shiny objects.
-        if (!this.bgWorld) {
-            this.bgWorld = new Backdrop(r);
-            this.bgWorld.onLoad = () => { this.dirty = true; };
-        }
+        if (!this.bgWorld) this.bgWorld = this.backdropFor(S?.id);
         const world = S ? this.bgWorld.sync(bgP) : null;
         const envLight = world ? this.bgWorld.lighting(bgP) : null;
         if (this.scene.environment !== envLight) this.scene.environment = envLight;
-        const fx = this.applyEffects(frame);
+        // (A scene under the program's is always drawn into a target: `into`, through the stack's 2D.)
+        const fx = this.applyEffects(frame, !!into);
         this.glowPasses.forEach(({ point }) => {
             if (!point.enabled) { point.drawSource = null; point.drawCover = null; return; }
             point.drawSource = point.mode === 'scene' ? (rr) => this.drawSceneSource(rr, cam) : (rr) => this.drawPointSource(rr, cam);
@@ -3896,15 +4219,36 @@ export default class Engine {
         const lateWins = wins.filter(late);
         // Quad trees and late sorts read the finished frame, so they keep a
         // copy of it from before the 3D in front was drawn, to read past that.
-        const readsFrame = (w) => (w.op.qt_on && (this.exporting || w.op.qt_preview !== false)) || (late(w) && w.op.sortOn);
+        const readsFrame = (w) => this.winPictureOn(w.op) || (late(w) && w.op.sortOn);
         const needPre = !!out && drawScene && wins.some(readsFrame);
         let pre = null;
 
         const bg = this.backdrop || (this.backdrop = new THREE.Color());
         bg.set(bgColor);
         const clearTo = (tg) => { r.setRenderTarget(tg); r.setClearColor(bg, 1); r.clear(); };
-        // Cleared to the backdrop, and the Background's world drawn over it.
-        const clearBack = (tg) => { clearTo(tg); if (world) this.bgWorld.draw(cam); };
+        // A Transparent Background: the video tracks under the scene's, behind it (over black).
+        const clearBg = bgP?.bgMode === 'clear';
+        if (clearBg) bg.set(0x000000);
+        // The background, when there is more to it than a colour or a world:
+        // the tracks under the scene (when it is Transparent, with their own
+        // effects) and the 2D laid behind the 3D, drawn once, laid wherever
+        // the backdrop would be.
+        const under = clearBg ? underLayers : [];
+        const flatsBehind = drawScene && out ? this.flatBehind || [] : [];
+        const backTex = under.length || flatsBehind.length
+            ? this.renderBack({
+                bg, world, under, flats: flatsBehind, cam, bufSize, t: frame.t,
+            })
+            : null;
+        // Cleared to the backdrop, and the Background's world drawn over it
+        // (or all of that, and what is behind the 3D, as renderBack drew it).
+        const clearBack = (tg) => {
+            clearTo(tg);
+            if (backTex) {
+                this.copyQuad.material.uniforms.tSrc.value = backTex;
+                this.copyQuad.render(r);
+            } else if (world) this.bgWorld.draw(cam);
+        };
 
         if (!behindCount && !wins.length) {
             clearBack(target);
@@ -3978,7 +4322,8 @@ export default class Engine {
         // drawn over it and held to each window's shape. Quad trees are left
         // out of the preview when asked; exports always have them.
         const lateCut = lateWins.filter((w) => w.op.cut);
-        const qtWins = out ? wins.filter((w) => w.op.qt_on && (this.exporting || w.op.qt_preview !== false)) : [];
+        // (A window's quad tree and its Blob Tracker: on its picture, the frame behind it.)
+        const qtWins = out ? wins.filter((w) => this.winPictureOn(w.op)) : [];
         const lateFx = lateWins.filter((w) => w.op.hueOn || w.op.sortOn);
         // What is in front of a window stays as it is: the points, props and
         // shapes nearer the camera than it are left out of what it does.
@@ -3991,7 +4336,7 @@ export default class Engine {
             cam.layers.set(LAYER.WIN_CUT);
             r.render(this.scene, cam);
         }
-        wins.forEach((w) => { if (!qtWins.includes(w)) w.qt = null; });
+        wins.forEach((w) => { if (!qtWins.includes(w)) { w.qt = null; w.blob = null; } });
         if (qtWins.length || lateFx.length) {
             const comp = this.windows;
             // Each window's quad tree and sort read the frame as it is behind
@@ -4033,10 +4378,10 @@ export default class Engine {
         // effects, in their order. Without a target (editing, nothing over
         // it but the tracks), the tracks go straight onto the screen.
         this.composeTracks = { layers, bufSize, fxOn };
-        if (out) this.runStack(cam, frame);
+        if (out) this.runStack(cam, frame, into);
         else if (layers.length) this.drawTracks(null, frame.t);
 
-        if (!this.exporting) {
+        if (!this.exporting && !into) {
             r.setRenderTarget(null);
             // The mesh editor's shell hides what is behind the scan from its
             // lines: against its own depth, not what the frame left.
@@ -4052,6 +4397,94 @@ export default class Engine {
         // render, the mesh editor's picking) should be cut by it.
         MESH_CUT.winCutOn.value = 0;
         POINT_PUNCH.uPunchN.value = 0;
+    }
+
+    /**
+     * The video tracks under the scene's (`list`, bottom first), laid on
+     * target `rt` (renderBack's, once a frame): each as it would be
+     * over the scene (framed, graded, at its opacity; Normal blending), with
+     * its track's own effects (quad trees, pixel sorts, and the post effects
+     * aimed at it) as drawTracks gives a track over it. What shows behind a
+     * scene whose Background is Transparent.
+     */
+    renderUnder(list, bufSize, t, rt) {
+        const r = this.renderer;
+        if (!this.underLayer) {
+            const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), frameMaterial({ transparent: true, depthTest: false, depthWrite: false }));
+            const scene = new THREE.Scene();
+            scene.add(quad);
+            this.underLayer = { quad, scene };
+        }
+        const { quad, scene } = this.underLayer;
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        list.forEach((L) => {
+            // Its track's quad trees and pixel sorts: the layer alone, through them.
+            L.qt = null;
+            // (A scene's picture had them as it was drawn, as its base track's.)
+            const pics = L.scene ? [] : this.pictureFx.filter((e) => e.target === L.trackId);
+            if (pics.length) {
+                if (!this.qtLayerRT) this.qtLayerRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+                if (this.qtLayerRT.width !== bufSize.x || this.qtLayerRT.height !== bufSize.y) this.qtLayerRT.setSize(bufSize.x, bufSize.y);
+                r.setRenderTarget(this.qtLayerRT);
+                r.setClearColor(0x000000, 1);
+                r.clear();
+                this.drawLayerAlone(L, bufSize);
+                L.qt = this.runPictureFx(pics, this.qtLayerRT, t).texture;
+            }
+            // The post effects aimed at it.
+            const post = this.trackPost?.get(L.trackId);
+            const out = post?.length ? this.runTrackPost(L, post, bufSize) : null;
+            r.setRenderTarget(rt);
+            if (out) {
+                const u = this.trackPostQuad.material.uniforms;
+                u.tP.value = out.P;
+                u.tA.value = out.A;
+                u.tZ.value = out.Z;
+                u.hasZ.value = out.Z ? 1 : 0;
+                u.opacity.value = L.opacity;
+                this.trackPostQuad.render(r);
+            } else {
+                const map = L.qt || L.tex;
+                if (quad.material.map !== map) { quad.material.map = map; quad.material.needsUpdate = true; }
+                quad.material.opacity = L.opacity;
+                setPictureGrade(quad.material, L.qt ? null : L.grade);
+                if (L.qt) unframe(quad);
+                else this.layerScale(L, quad, bufSize);
+                r.render(scene, this.bgCamera);
+            }
+            L.qt = null;
+        });
+        r.setClearColor(prevClear, prevAlpha);
+    }
+
+    /**
+     * The scene's background as one picture (compose's clearBack lays it):
+     * the backdrop colour `bg`, its world, the video tracks under the scene
+     * (`under`, renderUnder) and the 2D objects laid behind the 3D (`flats`,
+     * in their order, each as drawFlat lays it in the stack).
+     */
+    renderBack({
+        bg, world, under, flats, cam, bufSize, t,
+    }) {
+        const r = this.renderer;
+        if (!this.backRTs) this.backRTs = [0, 1].map(() => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }));
+        this.backRTs.forEach((rt) => { if (rt.width !== bufSize.x || rt.height !== bufSize.y) rt.setSize(bufSize.x, bufSize.y); });
+        let [read, write] = this.backRTs;
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        r.setRenderTarget(read);
+        r.setClearColor(bg, 1);
+        r.clear();
+        if (world) this.bgWorld.draw(cam);
+        if (under.length) this.renderUnder(under, bufSize, t, read);
+        flats.forEach((it) => {
+            this.drawFlat(it, cam, {
+                read, write, swap: () => { [read, write] = [write, read]; }, cover: false,
+            });
+        });
+        r.setClearColor(prevClear, prevAlpha);
+        return read.texture;
     }
 
     /**
@@ -4092,6 +4525,21 @@ export default class Engine {
         this.layerQuads.forEach((q) => { q.visible = false; });
         layers.forEach((L, i) => {
             const q = this.layerQuads[i];
+            // The post effects aimed at its track, on its picture alone.
+            const post = target ? this.trackPost?.get(L.trackId) : null;
+            if (post?.length) {
+                const out = this.runTrackPost(L, post, bufSize);
+                const u = this.trackPostQuad.material.uniforms;
+                u.tP.value = out.P;
+                u.tA.value = out.A;
+                u.tZ.value = out.Z;
+                u.hasZ.value = out.Z ? 1 : 0;
+                u.opacity.value = L.opacity;
+            }
+            const draw = () => {
+                if (post?.length) this.trackPostQuad.render(r);
+                else r.render(this.layerScene, this.bgCamera);
+            };
             const map = L.qt || L.tex;
             if (q.material.map !== map) { q.material.map = map; q.material.needsUpdate = true; }
             q.material.opacity = L.opacity;
@@ -4099,11 +4547,11 @@ export default class Engine {
             // A quad tree's picture is the layer already framed.
             if (L.qt) unframe(q);
             else layerScale(L, q);
-            q.visible = true;
+            q.visible = !post?.length;
             const mode = target ? FLAT_MODES[L.p?.blend] ?? 0 : 0;
             if (!mode) {
                 r.setRenderTarget(target ? c.readBuffer : null);
-                r.render(this.layerScene, this.bgCamera);
+                draw();
             } else {
                 const read = c.readBuffer;
                 if (!this.trackRT) this.trackRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, depthBuffer: false });
@@ -4111,7 +4559,7 @@ export default class Engine {
                 r.setRenderTarget(this.trackRT);
                 r.setClearColor(0x000000, 0);
                 r.clear(true, false, false);
-                r.render(this.layerScene, this.bgCamera);
+                draw();
                 const u = this.flatQuad.material.uniforms;
                 u.tBase.value = read.texture;
                 u.tLayer.value = this.trackRT.texture;
@@ -4128,6 +4576,65 @@ export default class Engine {
     }
 
     /**
+     * The post effects aimed at one track (`list`, from this.trackPost) on
+     * layer `L`'s picture alone: drawn premultiplied over nothing (after its
+     * track's quad trees and pixel sorts, if it has any), then through them in
+     * order, as the stack runs them. Returns the textures trackPostQuad lays:
+     * the result (P), the picture as drawn, for its coverage (A), and what
+     * the effects that make something of nothing (a grade's lift, haze,
+     * grain) make of it (Z, or null).
+     */
+    runTrackPost(L, list, bufSize) {
+        const r = this.renderer;
+        const n = 5;
+        if (!this.trackPostRTs) this.trackPostRTs = Array.from({ length: n }, () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false }));
+        const rts = this.trackPostRTs;
+        rts.forEach((rt) => { if (rt.width !== bufSize.x || rt.height !== bufSize.y) rt.setSize(bufSize.x, bufSize.y); });
+        const [alone, a, b, z0, z1] = rts;
+        r.setClearColor(0x000000, 0);
+        r.setRenderTarget(alone);
+        r.clear(true, false, false);
+        if (L.qt) {
+            this.copyQuad.material.uniforms.tSrc.value = L.qt;
+            this.copyQuad.render(r);
+        } else {
+            this.drawLayerAlone(L, bufSize);
+        }
+        const chain = (items, read0, write0, start) => {
+            let read = read0;
+            let write = write0;
+            r.setRenderTarget(read);
+            if (start) {
+                this.copyQuad.material.uniforms.tSrc.value = start.texture;
+                this.copyQuad.render(r);
+            } else {
+                r.clear(true, false, false);
+            }
+            let space = 'linear';
+            const run = (pass) => {
+                pass.render(r, write, read, 0, false);
+                if (pass.needsSwap) [read, write] = [write, read];
+            };
+            const to = (want) => {
+                if (want === 'any' || want === space) return;
+                run(want === 'display' ? this.gamma : this.ungamma);
+                space = want;
+            };
+            items.forEach((it) => {
+                to(it.kind === 'glow' ? 'linear' : it.space);
+                run(it.kind === 'glow' ? it.bloom : it.pass);
+            });
+            to('linear');
+            return read;
+        };
+        const P = chain(list, a, b, alone);
+        // What they make of nothing: only the effects that brighten black.
+        const lift = list.filter((it) => it.kind === 'pass' && MAKES_LIGHT.has(it.type));
+        const Z = lift.length ? chain(lift, z0, z1, null) : null;
+        return { P: P.texture, A: alone.texture, Z: Z ? Z.texture : null };
+    }
+
+    /**
      * The stack (model/stack.js, as applyEffects found it for this frame)
      * over the 3D picture in the composer's read buffer, bottom to top, then
      * onto the screen. The frame is in linear light; an effect that works
@@ -4135,7 +4642,7 @@ export default class Engine {
      * next wants linear (see DISPLAY_FX). The 2D laid so far is kept as
      * coverage, which the points' glow stops at.
      */
-    runStack(cam, frame) {
+    runStack(cam, frame, into = null) {
         const r = this.renderer;
         const c = this.composer;
         let space = 'linear';
@@ -4174,8 +4681,9 @@ export default class Engine {
                 run(it.pass);
             }
         });
-        to('display');
-        r.setRenderTarget(null);
+        // A scene under the program's: into its picture, in linear light (laid as a track is).
+        to(into ? 'linear' : 'display');
+        r.setRenderTarget(into);
         this.copyQuad.material.uniforms.tSrc.value = c.readBuffer.texture;
         this.copyQuad.render(r);
     }
@@ -4186,10 +4694,11 @@ export default class Engine {
      * premultiplied), then laid with its blend, held off the mattes as it
      * is (the take's holdouts, every matte, or none); its coverage kept.
      */
-    drawFlat({ id, a, p }, cam) {
+    drawFlat({ id, a, p }, cam, buf = null) {
         const r = this.renderer;
         const c = this.composer;
-        const read = c.readBuffer;
+        // Laid on the composer's frame, or (behind the 3D, renderBack) on a pair of targets of its own.
+        const read = buf ? buf.read : c.readBuffer;
         const w = read.width;
         const h = read.height;
         if (!this.layerRT) this.layerRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
@@ -4231,9 +4740,10 @@ export default class Engine {
         u.tMask.value = held;
         u.hasMask.value = held ? 1 : 0;
         u.mode.value = FLAT_MODES[p.blend] ?? 0;
-        r.setRenderTarget(c.writeBuffer);
+        r.setRenderTarget(buf ? buf.write : c.writeBuffer);
         this.flatQuad.render(r);
-        c.swapBuffers();
+        if (buf) buf.swap(); else c.swapBuffers();
+        if (buf && !buf.cover) { r.setClearColor(prevClear, prevAlpha); return; }
         // Its coverage, over the 2D's before it.
         if (!this.flatAlphaRT) this.flatAlphaRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
         if (this.flatAlphaRT.width !== w || this.flatAlphaRT.height !== h) this.flatAlphaRT.setSize(w, h);

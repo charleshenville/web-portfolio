@@ -144,6 +144,8 @@ export const CONTROLLER_TYPES = {
             num('attack', 'Attack (s)', 0, 0.2, 0.001, 0.01),
             num('release', 'Release (s)', 0.02, 2, 0.01, 0.3),
             num('every', 'Every Nth', 1, 16, 1, 1),
+            // Its hits moved later (+) or earlier (−) against the sound.
+            num('offset', 'Offset (s)', -2, 2, 0.001, 0),
         ],
     },
     band: {
@@ -155,6 +157,7 @@ export const CONTROLLER_TYPES = {
             num('release', 'Release (s)', 0, 2, 0.005, 0.25),
             num('floor', 'Floor', 0, 1, 0.01, 0.15),
             num('ceiling', 'Ceiling', 0, 1, 0.01, 0.9),
+            num('offset', 'Offset (s)', -2, 2, 0.001, 0),
         ],
     },
     lfo: {
@@ -183,6 +186,8 @@ export const CONTROLLER_TYPES = {
                 options: [['low', 'Rests at the bottom (0)'], ['high', 'Rests at the top (1)']],
                 when: (p) => (p.shape === 'sine' || p.shape === 'saw' || p.shape === 'triangle') && (p.width ?? 1) < 1,
             },
+            // Upside down: 1 − its value (a pulse that dips on the beat).
+            { key: 'invert', label: 'Invert (1 − x)', type: 'bool', def: false },
         ],
     },
     keys: {
@@ -605,6 +610,9 @@ export function musicFor(ctrl, ctx) {
  * or band with a `track` hears that track alone (musicFor).
  * `lookup(id)` finds the controllers a Logic or an Expression reads.
  */
+/** A kick's or band's Offset: how much later (+) or earlier (−) than the sound it moves, in seconds. */
+const offsetOf = (p) => (Number.isFinite(p?.offset) ? p.offset : 0);
+
 export function controllerValue(ctrl, t, ctx, lookup = null, seen = undefined) {
     if (!ctrl) return 0;
     const p = ctrl.params || {};
@@ -622,7 +630,7 @@ export function controllerValue(ctrl, t, ctx, lookup = null, seen = undefined) {
                 attack: p.attack,
                 release: p.release,
                 every: p.every,
-            }, music, t);
+            }, music, t - offsetOf(p));
             return Math.max(0, Math.min(1, m.value));
         }
         case 'band': {
@@ -630,11 +638,14 @@ export function controllerValue(ctrl, t, ctx, lookup = null, seen = undefined) {
             if (!music) return 0;
             const env = kickEnvelope(music, p.low, p.high);
             const s = smoothed(env, p.attack || 0, p.release || 0);
-            const v = sampleAt(s, env.rate, t);
+            const v = sampleAt(s, env.rate, t - offsetOf(p));
             const span = Math.max(1e-3, (p.ceiling ?? 1) - (p.floor ?? 0));
             return Math.max(0, Math.min(1, (v - (p.floor ?? 0)) / span));
         }
-        case 'lfo': return lfoAt(p, t, ctx?.tempo);
+        case 'lfo': {
+            const v = lfoAt(p, t, ctx?.tempo);
+            return p.invert ? 1 - v : v;
+        }
         case 'keys': return Math.max(0, Math.min(1, keysAt(ctrl.keys, t, p.interp, p)));
         case 'switch':
         case 'text': {
@@ -764,7 +775,9 @@ export function kickTimes(ctrl, music) {
     const env = kickEnvelope(music, p.low, p.high);
     const hits = kickHits(env, p.threshold, p.gap);
     const n = Math.max(1, Math.round(p.every || 1));
-    return n > 1 ? hits.filter((_, i) => i % n === 0) : hits;
+    const off = offsetOf(p);
+    const kept = n > 1 ? hits.filter((_, i) => i % n === 0) : hits;
+    return off ? kept.map((t) => t + off).filter((t) => t >= 0) : kept;
 }
 
 /** The fastest LFO a controller is (or an Expression reads, however deep), in Hz; 0 for none. */

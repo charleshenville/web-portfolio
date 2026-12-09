@@ -159,10 +159,10 @@ const BACKGROUND_DEFAULTS = {
 const BACKGROUND_GROUP = {
     title: 'Background',
     custom: 'backdropImage',
-    hint: 'Behind everything, wherever the footage and the 3D leave the frame showing: a colour, or a world around the camera (one of the Manifolds skies, or a 360\u00b0 picture: an equirectangular JPEG, PNG or WebP, or an HDRI, .hdr), which turns as the camera does. It can also light the shiny objects (lit shapes, props, models), which then reflect it.',
+    hint: 'Behind everything, wherever the footage and the 3D leave the frame showing: a colour, nothing (Transparent: the video tracks under this one in the timeline show through, black where they leave the frame), or a world around the camera (one of the Manifolds skies, or a 360\u00b0 picture: an equirectangular JPEG, PNG or WebP, or an HDRI, .hdr), which turns as the camera does. It can also light the shiny objects (lit shapes, props, models), which then reflect it.',
     params: [
-        select('bgMode', 'Background', [['color', 'A colour'], ['env', 'A sky or 360\u00b0 picture']], 'color'),
-        color('bgColor', 'Colour', '#000000', { when: (p) => !worldOn(p) }),
+        select('bgMode', 'Background', [['color', 'A colour'], ['env', 'A sky or 360\u00b0 picture'], ['clear', 'Transparent (the video tracks under it)']], 'color'),
+        color('bgColor', 'Colour', '#000000', { when: (p) => !worldOn(p) && p.bgMode !== 'clear' }),
         select('bgEnv', 'World', BACKDROP_KINDS, 'sky', { when: worldOn }),
         color('bgEnvColorA', 'Sky', '#2f6fd6', { when: (p) => worldOn(p) && (p.bgEnv === 'sky' || p.bgEnv === 'stripes') }),
         color('bgEnvColorB', 'Horizon', '#f3f5f8', { when: (p) => worldOn(p) && (p.bgEnv === 'sky' || p.bgEnv === 'stripes') }),
@@ -673,6 +673,84 @@ const PULSE_GROUPS = [
     },
     { title: 'Pulse shape', custom: 'pulseShape', when: (p) => p.pulseMode === 'plane' || p.pulseMode === 'line' },
 ];
+
+/** An effect working on the whole program (not aimed at one video track: its Apply to). */
+const onProgram = (p) => !p.target || p.target === 'program';
+
+/**
+ * The Blob Tracker's own settings (what it finds; how its boxes, labels
+ * and connections look): the effect's (`k` none), or a window's (keys
+ * prefixed `k`, titled after `title`, shown when `on`).
+ */
+function blobGroups(k = '', title = '', on = null) {
+    const labelsOn = (p) => p[`${k}showLabels`] !== false;
+    const groups = [
+        {
+            title: `${title}Detection`,
+            params: [
+                num(`${k}threshold`, 'Threshold', 0, 255, 1, BLOB_DEFAULTS.threshold),
+                bool(`${k}invert`, 'Track dark', BLOB_DEFAULTS.invert),
+                num(`${k}minArea`, 'Min size', 1, 120, 1, BLOB_DEFAULTS.minArea),
+                num(`${k}maxSize`, 'Max size (% of frame)', 0.1, 100, 0.1, BLOB_DEFAULTS.maxSize),
+                num(`${k}maxBoxes`, 'Max boxes', 1, 30, 1, BLOB_DEFAULTS.maxBoxes, { rebuilds: true }),
+                num(`${k}smoothing`, 'Smoothing', 0, 0.95, 0.01, BLOB_DEFAULTS.smoothing),
+            ],
+        },
+        {
+            title: `${title}Boxes`,
+            params: [
+                bool(`${k}showBoxes`, 'Show boxes', true),
+                select(`${k}boxStyle`, 'Style', [['corners', 'Corners'], ['box', 'Box'], ['cross', 'Cross']], BLOB_DEFAULTS.boxStyle),
+                num(`${k}crossSize`, 'Cross size', 1, 200, 0.5, BLOB_DEFAULTS.crossSize, { when: (p) => p[`${k}boxStyle`] === 'cross' }),
+                color(`${k}boxColor`, 'Colour', BLOB_DEFAULTS.boxColor),
+                num(`${k}lineWidth`, 'Line width', 0.5, 12, 0.5, BLOB_DEFAULTS.lineWidth),
+                num(`${k}boxOpacity`, 'Opacity', 0, 1, 0.01, BLOB_DEFAULTS.boxOpacity),
+                num(`${k}borderRadius`, 'Radius', 0, 48, 1, BLOB_DEFAULTS.borderRadius),
+                num(`${k}glow`, 'Glow', 0, 40, 1, BLOB_DEFAULTS.glow),
+                num(`${k}blur`, 'Blur', 0, 10, 0.1, BLOB_DEFAULTS.blur),
+            ],
+        },
+        {
+            title: `${title}Labels`,
+            hint: `Sizes are pixels at 1280 wide. Labels can use ${LABEL_TOKENS}.`,
+            params: [
+                bool(`${k}showLabels`, 'Show labels', true),
+                select(`${k}labelText`, 'Says', LABEL_TEXTS.map(([id, name]) => [id, name]), BLOB_DEFAULTS.labelText, { when: labelsOn }),
+                string(`${k}labelTemplate`, 'Template', BLOB_DEFAULTS.labelTemplate, { when: (p) => labelsOn(p) && p[`${k}labelText`] === 'custom', placeholder: '#{id}  {area}' }),
+                select(`${k}labelFont`, 'Font', GLYPH_FONTS.map(([id, name]) => [id, name]), BLOB_DEFAULTS.labelFont, { when: labelsOn }),
+                string(`${k}labelFontCustom`, 'Font name', '', { when: (p) => labelsOn(p) && p[`${k}labelFont`] === 'custom', placeholder: 'Installed font' }),
+                select(`${k}labelWeight`, 'Weight', GLYPH_WEIGHTS.map((w) => [w, String(w)]), BLOB_DEFAULTS.labelWeight, { when: labelsOn }),
+                select(`${k}labelPlace`, 'Place', LABEL_PLACES, BLOB_DEFAULTS.labelPlace, { when: labelsOn }),
+                num(`${k}labelSize`, 'Text size', 4, 64, 0.5, BLOB_DEFAULTS.labelSize, { when: labelsOn }),
+                num(`${k}labelGap`, 'Gap to box', -40, 80, 0.5, BLOB_DEFAULTS.labelGap, { when: labelsOn }),
+                num(`${k}labelPadX`, 'Padding across', 0, 40, 0.5, BLOB_DEFAULTS.labelPadX, { when: labelsOn }),
+                num(`${k}labelPadY`, 'Padding down', 0, 40, 0.5, BLOB_DEFAULTS.labelPadY, { when: labelsOn }),
+                num(`${k}labelRadius`, 'Radius', -1, 48, 1, BLOB_DEFAULTS.labelRadius, { when: labelsOn }),
+                color(`${k}labelColor`, 'Fill', BLOB_DEFAULTS.labelColor, { when: labelsOn }),
+                num(`${k}labelOpacity`, 'Fill opacity', 0, 1, 0.01, BLOB_DEFAULTS.labelOpacity, { when: labelsOn }),
+                color(`${k}labelTextColor`, 'Text', BLOB_DEFAULTS.labelTextColor, { when: labelsOn }),
+                bool(`${k}labelOutline`, 'Outline', BLOB_DEFAULTS.labelOutline, { when: labelsOn }),
+                color(`${k}labelOutlineColor`, 'Outline colour', BLOB_DEFAULTS.labelOutlineColor, { when: (p) => labelsOn(p) && p[`${k}labelOutline`] }),
+                num(`${k}labelOutlineWidth`, 'Outline width', 0, 8, 0.25, BLOB_DEFAULTS.labelOutlineWidth, { when: (p) => labelsOn(p) && p[`${k}labelOutline`] }),
+                num(`${k}labelOutlineOpacity`, 'Outline opacity', 0, 1, 0.01, BLOB_DEFAULTS.labelOutlineOpacity, { when: (p) => labelsOn(p) && p[`${k}labelOutline`] }),
+            ],
+        },
+        {
+            title: `${title}Connections`,
+            collapsed: true,
+            params: [
+                bool(`${k}showConnections`, 'Show', BLOB_DEFAULTS.showConnections),
+                color(`${k}connectionColor`, 'Colour', BLOB_DEFAULTS.connectionColor, { when: (p) => p[`${k}showConnections`] }),
+                num(`${k}connectionCurve`, 'Curvature', 0, 1, 0.01, BLOB_DEFAULTS.connectionCurve, { when: (p) => p[`${k}showConnections`] }),
+                num(`${k}connectionShuffle`, 'Reshuffle (s)', 0, 10, 0.1, BLOB_DEFAULTS.connectionShuffle, { when: (p) => p[`${k}showConnections`] }),
+            ],
+        },
+    ];
+    return on ? groups.map((g) => ({ ...g, collapsed: true, when: on })) : groups;
+}
+
+/** `defaults` with every key prefixed `k`. */
+const prefixed = (defaults, k) => Object.fromEntries(Object.entries(defaults).map(([key, v]) => [`${k}${key}`, v]));
 
 export const OBJECT_TYPES = {
     // ---- A take's own scene --------------------------------------------------
@@ -1293,9 +1371,17 @@ export const OBJECT_TYPES = {
             },
             {
                 title: 'Motion',
+                hint: 'Hop jumps on the timeline: so many jumps a beat (at the project\u2019s tempo unless BPM is set), landing on the beat, or one every so many seconds. Each jump takes as long as the clip at its Speed, resting on the ground in between, or is squeezed to fit when they come faster. Jump offset moves them later, as a share of the time from one jump to the next.',
                 params: [
                     select('anim', 'Clip', CAT_ANIMS, 'Idle'),
                     num('animSpeed', 'Speed', 0, 4, 0.01, 1),
+                    // Hop: when he jumps (each jump the clip at Speed, or squeezed into a shorter gap).
+                    select('hopTiming', 'Jumps', [['beat', 'On the beat'], ['free', 'Every so many seconds']], 'beat', { when: (p) => p.anim === 'Hop' }),
+                    num('hopsPerBeat', 'Jumps a beat', 0.125, 8, 0.125, 1, { when: (p) => p.anim === 'Hop' && p.hopTiming !== 'free' }),
+                    // Unset, it is the project's tempo (model/tempo.js).
+                    num('hopBpm', 'BPM', 30, 240, 0.001, null, { tempo: true, when: (p) => p.anim === 'Hop' && p.hopTiming !== 'free' }),
+                    num('hopEvery', 'Seconds between', 0.1, 10, 0.01, 1, { when: (p) => p.anim === 'Hop' && p.hopTiming === 'free' }),
+                    num('hopPhase', 'Jump offset', 0, 1, 0.01, 0, { when: (p) => p.anim === 'Hop' }),
                     num('animFade', 'Fade (s)', 0, 2, 0.01, 0.3, { rebuilds: true }),
                     num('hipDrop', 'Sink hips', 0, 1, 0.01, 0),
                     bool('ground', 'Rest on the floor', false),
@@ -1571,6 +1657,12 @@ export const OBJECT_TYPES = {
             qt_space: 'plane',
             qt_planeRes: 768,
             qt_preview: true,
+            // The Blob Tracker on the window's own picture (its settings prefixed blob_).
+            ...prefixed(BLOB_DEFAULTS, 'blob_'),
+            blob_on: false,
+            blob_space: 'plane',
+            blob_planeRes: 768,
+            blob_preview: true,
         },
         groups: [
             { title: 'Corners', custom: 'windowCorners' },
@@ -1658,6 +1750,21 @@ export const OBJECT_TYPES = {
                 collapsed: true,
                 when: (p) => !!p.qt_on && (!g.when || g.when(p)),
             })),
+            // The Blob Tracker on what is under the window: found and drawn on
+            // its picture alone, on the window's plane or its box on screen,
+            // and held to its shape. After its quad tree, when it has one.
+            {
+                title: 'Blob tracker',
+                collapsed: true,
+                hint: 'Tracks what shows in the window. With a quad tree on too, it tracks the quad tree, laid out as that is. Plane size is in tracker pixels; on the plane, label sizes count against the window\'s own width (a big window has big labels). The preview can trail; exports track every frame.',
+                params: [
+                    bool('blob_on', 'On', false),
+                    select('blob_space', 'Lay out on', [['plane', 'Window plane'], ['screen', 'Screen']], 'plane', { when: (p) => p.blob_on && !p.qt_on }),
+                    num('blob_planeRes', 'Plane size (px)', 128, 2048, 32, 768, { rebuilds: true, when: (p) => p.blob_on && !p.qt_on && p.blob_space !== 'screen' }),
+                    bool('blob_preview', 'Show in preview', true, { when: (p) => p.blob_on, rebuilds: true }),
+                ],
+            },
+            ...blobGroups('blob_', 'Blob tracker · ', (p) => !!p.blob_on),
         ],
     },
 
@@ -1695,6 +1802,10 @@ export const OBJECT_TYPES = {
             lineHeight: 1.1,
             bgColor: '#000000',
             bgOpacity: 0,
+            // The box's fill: the whole box, or only round the words (each line, or all of them).
+            bgFit: 'box',
+            bgMargin: 0.15,
+            bgRadius: 0,
             padding: 0.05,
             lit: false,
             castShadow: false,
@@ -1714,7 +1825,7 @@ export const OBJECT_TYPES = {
         groups: [
             {
                 title: 'Placement',
-                hint: 'In the frame: X and Y place its centre (0 to 1); width and height are fractions of the frame (its box: the text is laid out in it). Stretch pulls what it draws, letters and all, across or up (in the scene, about its middle, along its own width and height; its corners stay as they are); on the frame, its box\u2019s Warp mode moves each corner on its own. In the frame it is one of the Layers, with the effects: where it is among them (drag it there, or ] and [) says what is over it and what works on it. Mattes: the take\u2019s roto\u2019d real objects can still cover it (as its holdouts, or every matte); On top ignores them, so only the Layers order counts.',
+                hint: 'In the frame: X and Y place its centre (0 to 1); width and height are fractions of the frame (its box: the text is laid out in it). Stretch pulls what it draws, letters and all, across or up (in the scene, about its middle, along its own width and height; its corners stay as they are); on the frame, its box\u2019s Warp mode moves each corner on its own. In the frame it is one of the Layers, with the effects: where it is among them (drag it there, or ] and [) says what is over it and what works on it. Mattes: the take\u2019s roto\u2019d real objects can still cover it (as its holdouts, or every matte); On top ignores them, so only the Layers order counts. Behind the 3D lays it under the scene instead: over its Background (and the video tracks under a Transparent one), with the scene\u2019s 3D drawn over it; it then leaves the Layers order, and every effect on the program works on it.',
                 params: [
                     select('space', 'Placed in', [['scene', 'The scene (3D)'], ['frame', 'The frame (2D)']], 'scene'),
                     num('frameX', 'X', -0.5, 1.5, 0.001, 0.5, { when: (p) => p.space === 'frame' }),
@@ -1725,6 +1836,9 @@ export const OBJECT_TYPES = {
                     num('frameStretchX', 'Stretch across', 0.05, 8, 0.001, 1, { swing: 0.5 }),
                     num('frameStretchY', 'Stretch up', 0.05, 8, 0.001, 1, { swing: 0.5 }),
                     FRAME_MATTE_HOLD,
+                    // Laid behind the 3D: over the Background (and the video tracks
+                    // under a Transparent one), under everything the scene draws.
+                    bool('frameBehind', 'Behind the 3D', false, { when: inFrame }),
                     bool('faceCamera', 'Face the camera', false, { rebuilds: true, when: (p) => p.space !== 'frame' }),
                 ],
             },
@@ -1776,6 +1890,9 @@ export const OBJECT_TYPES = {
                 params: [
                     color('bgColor', 'Fill', '#000000'),
                     num('bgOpacity', 'Fill opacity', 0, 1, 0.01, 0),
+                    select('bgFit', 'Fill covers', [['box', 'The whole box'], ['lines', 'Each line'], ['text', 'All the text']], 'box', { when: (p) => p.bgOpacity > 0 }),
+                    num('bgMargin', 'Margin', 0, 1.5, 0.01, 0.15, { when: (p) => p.bgOpacity > 0 && p.bgFit && p.bgFit !== 'box' }),
+                    num('bgRadius', 'Corner radius', 0, 1, 0.01, 0, { when: (p) => p.bgOpacity > 0 && p.bgFit && p.bgFit !== 'box' }),
                     num('padding', 'Padding', 0, 0.4, 0.005, 0.05),
                     num('resolution', 'Min sharpness (px)', 128, 2048, 32, 512, { rebuilds: true }),
                 ],
@@ -2041,19 +2158,20 @@ export const OBJECT_TYPES = {
     glow: {
         label: 'Glow',
         category: 'effect',
-        defaults: { visible: true, source: 'all', strength: 0.6, radius: 0.6, blurScale: 1, threshold: 0.8, bleed: 0, reach: 0.5 },
+        defaults: { target: 'program', visible: true, source: 'all', strength: 0.6, radius: 0.6, blurScale: 1, threshold: 0.8, bleed: 0, reach: 0.5 },
         groups: [{
-            title: 'Glow',
+            title: 'Glow', custom: 'effectTarget',
             hint: '3D objects only leaves out footage, video layers and 2D text. Blur size: how wide its blurs are against the frame. At 1 they are as the output draws them; at 2 twice as wide, as a preview half the output\u2019s width used to show them (the old preview\u2019s look: about the output\u2019s width over the preview\u2019s drawn width). The preview and the export agree at any size.',
             params: [
                 VISIBLE,
-                select('source', 'Source', [['all', 'Whole frame'], ['scene', '3D objects only'], ['points', 'Points only']], 'all'),
+                // On a track, its picture is the source.
+                select('source', 'Source', [['all', 'Whole frame'], ['scene', '3D objects only'], ['points', 'Points only']], 'all', { when: onProgram }),
                 num('strength', 'Strength', 0, 3, 0.01, 0.6),
                 num('radius', 'Spread', 0, 2, 0.01, 0.6),
                 num('blurScale', 'Blur size', 0.25, 4, 0.01, 1),
-                num('threshold', 'Floor', 0, 1, 0.01, 0.8, { when: (p) => p.source !== 'points' }),
-                num('bleed', 'Bleed', 0, 4, 0.01, 0, { when: (p) => p.source === 'points' || p.source === 'scene' }),
-                num('reach', 'Bleed reach', 0, 1, 0.01, 0.5, { when: (p) => p.source === 'points' || p.source === 'scene' }),
+                num('threshold', 'Floor', 0, 1, 0.01, 0.8, { when: (p) => p.source !== 'points' || !onProgram(p) }),
+                num('bleed', 'Bleed', 0, 4, 0.01, 0, { when: (p) => onProgram(p) && (p.source === 'points' || p.source === 'scene') }),
+                num('reach', 'Bleed reach', 0, 1, 0.01, 0.5, { when: (p) => onProgram(p) && (p.source === 'points' || p.source === 'scene') }),
             ],
         }],
     },
@@ -2061,8 +2179,8 @@ export const OBJECT_TYPES = {
     haze: {
         label: 'Haze',
         category: 'effect',
-        defaults: { visible: true, amount: 0.7 },
-        groups: [{ title: 'Haze', params: [VISIBLE, num('amount', 'Amount', 0, 2, 0.01, 0.7)] }],
+        defaults: { target: 'program', visible: true, amount: 0.7 },
+        groups: [{ title: 'Haze', custom: 'effectTarget', params: [VISIBLE, num('amount', 'Amount', 0, 2, 0.01, 0.7)] }],
     },
 
     // The Manifolds tool's object (components/manifolds): strands swept along
@@ -2166,9 +2284,9 @@ export const OBJECT_TYPES = {
     grade: {
         label: 'Grade',
         category: 'effect',
-        defaults: { visible: true, vignette: 0, ...GRADE_DEFAULTS },
+        defaults: { target: 'program', visible: true, vignette: 0, ...GRADE_DEFAULTS },
         groups: [{
-            title: 'Grade',
+            title: 'Grade', custom: 'effectTarget',
             panel: 'grade',
             params: [VISIBLE, VIGNETTE_FIELD, ...GRADE_FIELDS],
         }],
@@ -2181,9 +2299,9 @@ export const OBJECT_TYPES = {
     grain: {
         label: 'Grain',
         category: 'effect',
-        defaults: { visible: true, amount: 0.25, grainSize: 1.5, chroma: 0.2, response: 0.5, grainRate: 24 },
+        defaults: { target: 'program', visible: true, amount: 0.25, grainSize: 1.5, chroma: 0.2, response: 0.5, grainRate: 24 },
         groups: [{
-            title: 'Grain',
+            title: 'Grain', custom: 'effectTarget',
             hint: 'Size is pixels at 1280 wide. Rate is how many times a second the grain changes; 0 holds it still.',
             params: [
                 VISIBLE,
@@ -2200,6 +2318,7 @@ export const OBJECT_TYPES = {
         label: 'Lens Flare',
         category: 'effect',
         defaults: {
+            target: 'program',
             visible: true,
             flareSource: 'bright',
             intensity: 1,
@@ -2225,7 +2344,7 @@ export const OBJECT_TYPES = {
         },
         groups: [
             {
-                title: 'Lens flare',
+                title: 'Lens flare', custom: 'effectTarget',
                 hint: 'From what is bright in the picture, or a light of its own at a point (across and up, 0 to 1 of the frame). Blur size: how wide its blurs are against the frame. At 1 they are as the output draws them; at 2 twice as wide, as a preview half the output\u2019s width used to show them (the old preview\u2019s look: about the output\u2019s width over the preview\u2019s drawn width). The preview and the export agree at any size.',
                 params: [
                     VISIBLE,
@@ -2275,10 +2394,11 @@ export const OBJECT_TYPES = {
         label: 'Lens Distortion',
         category: 'effect',
         defaults: {
+            target: 'program',
             visible: true, distortion: 0.25, cubic: 0, zoom: 1, fill: true, fringe: 0, edge: 'black', centreX: 0.5, centreY: 0.5,
         },
         groups: [{
-            title: 'Lens distortion',
+            title: 'Lens distortion', custom: 'effectTarget',
             hint: 'Positive bends lines out (barrel), negative in (pincushion). Fill scales a barrel in until its corners meet the frame’s.',
             params: [
                 VISIBLE,
@@ -2298,10 +2418,11 @@ export const OBJECT_TYPES = {
         label: 'Chromatic Aberration',
         category: 'effect',
         defaults: {
+            target: 'program',
             visible: true, caMode: 'radial', spread: 6, falloff: 1.5, angle: 0, samples: 8, centreX: 0.5, centreY: 0.5,
         },
         groups: [{
-            title: 'Chromatic aberration',
+            title: 'Chromatic aberration', custom: 'effectTarget',
             hint: 'Spread is pixels at 1280 wide between red and blue (at the corners, when radial). Three samples is a plain RGB split; more spread a spectrum.',
             params: [
                 VISIBLE,
@@ -2320,10 +2441,11 @@ export const OBJECT_TYPES = {
         label: 'Motion Blur',
         category: 'effect',
         defaults: {
+            target: 'program',
             visible: true, mbMode: 'frames', amount: 1, trail: 0.08, length: 40, angle: 0, zoom: 0.1, spin: 5, samples: 16, centreX: 0.5, centreY: 0.5,
         },
         groups: [{
-            title: 'Motion blur',
+            title: 'Motion blur', custom: 'effectTarget',
             hint: 'Frames blends each frame into the last ones, so whatever moves smears behind it: while playing and in exports, not on a paused frame. Length is pixels at 1280 wide.',
             params: [
                 VISIBLE,
@@ -2356,10 +2478,12 @@ const BLOB_WINDOW_SKIP_GROUPS = new Set(['Corners', 'Transform']);
 // (A Blob Tracker's windows always work on what is behind the effect: the
 // picture the effects before it left, 3D and all, so not `fxStage`.)
 const BLOB_WINDOW_SKIP_KEYS = new Set(['visible', 'outline', 'qt_space', 'qt_planeRes', 'fxStage', 'punchPoints', 'punchFront', 'punchBack']);
+// Nor a Blob Tracker of its own in each box.
+const ownBlobs = (key) => key.startsWith('blob_');
 const spawning = (p) => !!p.spawnWindows;
 const blobWindowGroups = () => OBJECT_TYPES.window.groups
     // A screen is a video decoder per window: not for one in every box.
-    .filter((g) => !BLOB_WINDOW_SKIP_GROUPS.has(g.title) && g.custom !== 'screenSource')
+    .filter((g) => !BLOB_WINDOW_SKIP_GROUPS.has(g.title) && g.custom !== 'screenSource' && !g.title.startsWith('Blob tracker'))
     .map((g) => ({
         ...g,
         title: `Windows · ${g.title}`,
@@ -2369,9 +2493,9 @@ const blobWindowGroups = () => OBJECT_TYPES.window.groups
     }))
     .filter((g) => g.params.length || g.custom);
 
-const { corners, ...BLOB_WINDOW_DEFAULTS } = OBJECT_TYPES.window.defaults; // eslint-disable-line no-unused-vars
+const { corners, ...windowDefaults } = OBJECT_TYPES.window.defaults; // eslint-disable-line no-unused-vars
+const BLOB_WINDOW_DEFAULTS = Object.fromEntries(Object.entries(windowDefaults).filter(([key]) => !ownBlobs(key)));
 
-const labelsOn = (p) => p.showLabels !== false;
 
 OBJECT_TYPES.blobs = {
     label: 'Blob Tracker',
@@ -2395,65 +2519,7 @@ OBJECT_TYPES.blobs = {
             hint: 'Sees only the effects above it. The preview can trail; exports track every frame.',
             params: [VISIBLE, bool('preview', 'Show in preview', true, { rebuilds: true })],
         },
-        {
-            title: 'Detection',
-            params: [
-                num('threshold', 'Threshold', 0, 255, 1, BLOB_DEFAULTS.threshold),
-                bool('invert', 'Track dark', BLOB_DEFAULTS.invert),
-                num('minArea', 'Min size', 1, 120, 1, BLOB_DEFAULTS.minArea),
-                num('maxSize', 'Max size (% of frame)', 0.1, 100, 0.1, BLOB_DEFAULTS.maxSize),
-                num('maxBoxes', 'Max boxes', 1, 30, 1, BLOB_DEFAULTS.maxBoxes, { rebuilds: true }),
-                num('smoothing', 'Smoothing', 0, 0.95, 0.01, BLOB_DEFAULTS.smoothing),
-            ],
-        },
-        {
-            title: 'Boxes',
-            params: [
-                bool('showBoxes', 'Show boxes', true),
-                select('boxStyle', 'Style', [['corners', 'Corners'], ['box', 'Box'], ['cross', 'Cross']], BLOB_DEFAULTS.boxStyle),
-                color('boxColor', 'Colour', BLOB_DEFAULTS.boxColor),
-                num('lineWidth', 'Line width', 0.5, 12, 0.5, BLOB_DEFAULTS.lineWidth),
-                num('boxOpacity', 'Opacity', 0, 1, 0.01, BLOB_DEFAULTS.boxOpacity),
-                num('borderRadius', 'Radius', 0, 48, 1, BLOB_DEFAULTS.borderRadius),
-                num('glow', 'Glow', 0, 40, 1, BLOB_DEFAULTS.glow),
-                num('blur', 'Blur', 0, 10, 0.1, BLOB_DEFAULTS.blur),
-            ],
-        },
-        {
-            title: 'Labels',
-            hint: `Sizes are pixels at 1280 wide. Labels can use ${LABEL_TOKENS}.`,
-            params: [
-                bool('showLabels', 'Show labels', true),
-                select('labelText', 'Says', LABEL_TEXTS.map(([id, name]) => [id, name]), BLOB_DEFAULTS.labelText, { when: labelsOn }),
-                string('labelTemplate', 'Template', BLOB_DEFAULTS.labelTemplate, { when: (p) => labelsOn(p) && p.labelText === 'custom', placeholder: '#{id}  {area}' }),
-                select('labelFont', 'Font', GLYPH_FONTS.map(([id, name]) => [id, name]), BLOB_DEFAULTS.labelFont, { when: labelsOn }),
-                string('labelFontCustom', 'Font name', '', { when: (p) => labelsOn(p) && p.labelFont === 'custom', placeholder: 'Installed font' }),
-                select('labelWeight', 'Weight', GLYPH_WEIGHTS.map((w) => [w, String(w)]), BLOB_DEFAULTS.labelWeight, { when: labelsOn }),
-                select('labelPlace', 'Place', LABEL_PLACES, BLOB_DEFAULTS.labelPlace, { when: labelsOn }),
-                num('labelSize', 'Text size', 4, 64, 0.5, BLOB_DEFAULTS.labelSize, { when: labelsOn }),
-                num('labelGap', 'Gap to box', -40, 80, 0.5, BLOB_DEFAULTS.labelGap, { when: labelsOn }),
-                num('labelPadX', 'Padding across', 0, 40, 0.5, BLOB_DEFAULTS.labelPadX, { when: labelsOn }),
-                num('labelPadY', 'Padding down', 0, 40, 0.5, BLOB_DEFAULTS.labelPadY, { when: labelsOn }),
-                num('labelRadius', 'Radius', -1, 48, 1, BLOB_DEFAULTS.labelRadius, { when: labelsOn }),
-                color('labelColor', 'Fill', BLOB_DEFAULTS.labelColor, { when: labelsOn }),
-                num('labelOpacity', 'Fill opacity', 0, 1, 0.01, BLOB_DEFAULTS.labelOpacity, { when: labelsOn }),
-                color('labelTextColor', 'Text', BLOB_DEFAULTS.labelTextColor, { when: labelsOn }),
-                bool('labelOutline', 'Outline', BLOB_DEFAULTS.labelOutline, { when: labelsOn }),
-                color('labelOutlineColor', 'Outline colour', BLOB_DEFAULTS.labelOutlineColor, { when: (p) => labelsOn(p) && p.labelOutline }),
-                num('labelOutlineWidth', 'Outline width', 0, 8, 0.25, BLOB_DEFAULTS.labelOutlineWidth, { when: (p) => labelsOn(p) && p.labelOutline }),
-                num('labelOutlineOpacity', 'Outline opacity', 0, 1, 0.01, BLOB_DEFAULTS.labelOutlineOpacity, { when: (p) => labelsOn(p) && p.labelOutline }),
-            ],
-        },
-        {
-            title: 'Connections',
-            collapsed: true,
-            params: [
-                bool('showConnections', 'Show', BLOB_DEFAULTS.showConnections),
-                color('connectionColor', 'Colour', BLOB_DEFAULTS.connectionColor, { when: (p) => p.showConnections }),
-                num('connectionCurve', 'Curvature', 0, 1, 0.01, BLOB_DEFAULTS.connectionCurve, { when: (p) => p.showConnections }),
-                num('connectionShuffle', 'Reshuffle (s)', 0, 10, 0.1, BLOB_DEFAULTS.connectionShuffle, { when: (p) => p.showConnections }),
-            ],
-        },
+        ...blobGroups(),
         {
             title: 'Windows',
             hint: 'Padding is in output pixels.',
@@ -2473,7 +2539,8 @@ OBJECT_TYPES.blobs = {
     const T = OBJECT_TYPES.text;
     const TEXT_ONLY = new Set(['textMode', 'text', 'fontFamily', 'fontCustom', 'fontSize', 'weight', 'italic', 'color',
         'outline', 'outlineColor', 'align', 'valign', 'letterSpacing', 'lineHeight']);
-    const defaults = Object.fromEntries(Object.entries(T.defaults).filter(([k]) => !TEXT_ONLY.has(k)));
+    const TEXT_BOX = new Set(['bgFit', 'bgMargin', 'bgRadius']);
+    const defaults = Object.fromEntries(Object.entries(T.defaults).filter(([k]) => !TEXT_ONLY.has(k) && !TEXT_BOX.has(k)));
     OBJECT_TYPES.image = {
         label: 'Image',
         category: 'placed',
@@ -2508,7 +2575,9 @@ OBJECT_TYPES.blobs = {
                     VISIBLE,
                 ],
             },
-            ...T.groups.filter((g) => ['Surface', 'Box', 'Light & shadow', 'Depth', 'Glass', 'On the scan'].includes(g.title)),
+            ...T.groups.filter((g) => ['Surface', 'Box', 'Light & shadow', 'Depth', 'Glass', 'On the scan'].includes(g.title))
+                // A picture's fill is its whole box (there are no lines of words to fit it to).
+                .map((g) => (g.title === 'Box' ? { ...g, params: g.params.filter((d) => !TEXT_BOX.has(d.key)) } : g)),
         ],
     };
 }
@@ -2801,6 +2870,10 @@ const keyed = (p) => (p.keyMode || 'off') !== 'off';
 export const TRACK_PARAMS = [
     bool('visible', 'Visible', true),
     num('opacity', 'Opacity', 0, 1, 0.01, 1),
+    // Its clips' own sound (those with Its own sound on), as an audio track's Gain.
+    num('gain', 'Gain', 0, 2, 0.01, 1, { rebuilds: true }),
+    // Its clips' sound still heard while Visible is off.
+    bool('soundHidden', 'Sound when hidden', false),
     num('cropL', 'Left', 0, 0.99, 0.001, 0, { group: 'Crop', swing: 0.25 }),
     num('cropR', 'Right', 0, 0.99, 0.001, 0, { group: 'Crop', swing: 0.25 }),
     num('cropT', 'Top', 0, 0.99, 0.001, 0, { group: 'Crop', swing: 0.25 }),
@@ -2825,7 +2898,7 @@ export const TRACK_PARAMS = [
     num('keySpill', 'Spill', 0, 1, 0.01, 0.5, { group: 'Blend', when: (p) => p.keyMode === 'chroma' }),
     ...PICTURE_GRADE.map((d) => ({ ...d, group: 'Grade' })),
 ];
-/** The track inspector's groups of TRACK_PARAMS (the rest, Visible and Opacity, above them). */
+/** The track inspector's groups of TRACK_PARAMS (the rest, Visible, Opacity, Gain and Sound when hidden, above them). */
 export const TRACK_GROUPS = [
     {
         id: 'Crop',
