@@ -79,6 +79,10 @@ import { makeModelItem } from '../../lib/protagonist/poser';
 import { makeSackboyItem } from '../../lib/scanAssets/sackboy';
 import { makeCatItem } from '../../lib/scanAssets/headphoneCat/model';
 import { Ctx, makeTicker } from './ui/context';
+import {
+    ownsKey, isTextField, overEditor, closeDialog, dialogOver, escapeHeld,
+} from './ui/keys';
+import ModeWatch from './ui/ModeWatch';
 import Sidebar from './ui/Sidebar';
 import Timeline from './ui/Timeline';
 import FrameTextOverlay from './ui/FrameTextOverlay';
@@ -302,6 +306,12 @@ export default function Compositor() {
         transportRef.current.seek(0);
         cueRef.current = 0;
         setSelection(null);
+        // What was being done to the last one ends with it. (A path being recorded: see below.)
+        engineRef.current?.stopSceneFit();
+        setSceneFit(null);
+        setRoto((r) => (r.on ? { ...r, on: false } : r));
+        setMeshEdit((m) => (m.on ? { ...m, on: false } : m));
+        setCornerOn(null);
         setRev((r) => r + 1);
     }, []);
 
@@ -1042,40 +1052,75 @@ export default function Compositor() {
         }
         // A Bulb or a Fractal tree opens on its first group, where its tool's presets load; a Glyph or swarm on its glyphs.
         if (['bulb', 'fractalTree', 'glyph', 'glyphSwarm'].includes(type)) openGroups.current.add(`${obj.id}:${OBJECT_TYPES[type].groups[0].title}`);
+        // A Lit area on all it has: how far it has got, and what its surface is.
+        if (type === 'area') OBJECT_TYPES.area.groups.forEach((g) => openGroups.current.add(`${obj.id}:${g.title}`));
         apply((p) => ({ ...p, objects: [...p.objects, obj] }), true);
         setSelection({ kind: 'object', id: obj.id });
         return obj;
     }, [apply]);
 
     // ---- Scene geometry: stand-ins fitted to a depth take's real scene ----------------------
-    // (ui/SceneGeometry.js, engine/sceneFitTool.js). Picking stays on across
-    // fits, each made a Shape and selected, until stopped (Esc, or its button).
+    // (ui/SceneGeometry.js, engine/sceneFitTool.js). A fit is made a Shape and
+    // selected, and picking ends there, so its gizmo is there to use (Shift
+    // held: another). Anything else begun, or selected, ends it too.
     const [sceneFit, setSceneFit] = useState(null); // { sceneId, kind } while picking
     const sceneFitRef = useRef(null);
     sceneFitRef.current = sceneFit;
+    const fitMade = useRef(null); // what a fit just made and selected (selecting that isn't leaving)
     const placeFit = useCallback((sceneId, fit) => {
-        addObject(`shape:${fit.params.shape}`, sceneId, null, false, { name: fit.name, params: fit.params });
+        // (A Lit area, once it has found itself, keeps off what is much brighter than it.)
+        const learn = (id, tries = 0) => setTimeout(() => {
+            const v = engineRef.current?.areaBright(id);
+            if (v == null) { if (tries < 20) learn(id, tries + 1); return; }
+            updateObject(id, (o) => ({ ...o, params: { ...o.params, areaBright: v } }), true);
+        }, 150);
+        // (Picked again for one there is: it goes to where that click was.)
+        if (sceneFitRef.current?.into) {
+            const { into } = sceneFitRef.current;
+            updateObject(into, (o) => ({ ...o, params: { ...o.params, ...fit.params } }), true);
+            fitMade.current = into;
+            learn(into);
+            setStatus(fit.note);
+            return;
+        }
+        fitMade.current = addObject(fit.type || `shape:${fit.params.shape}`, sceneId, null, false, { name: fit.name, params: fit.params })?.id || null;
+        if (fit.type === 'area' && fitMade.current) learn(fitMade.current);
         setStatus(fit.note);
-    }, [addObject]);
+    }, [addObject, updateObject]);
     const stopSceneFit = useCallback(() => {
         engineRef.current?.stopSceneFit();
         setSceneFit(null);
     }, []);
-    const startSceneFit = useCallback((sceneId, kind) => {
+    const startSceneFit = useCallback((sceneId, kind, into = null) => {
         engineRef.current?.startSceneFit({
             sceneId,
             kind,
             onFit: (fit) => placeFit(sceneId, fit),
             onMessage: setStatus,
-            // The ground is one fit; planes and boxes keep picking.
             onDone: () => { engineRef.current?.stopSceneFit(); setSceneFit(null); },
         });
-        setSceneFit({ sceneId, kind });
+        setSceneFit({ sceneId, kind, into });
+        setMeshEdit((m) => (m.on ? { ...m, on: false } : m));
+        setRoto((r) => (r.on ? { ...r, on: false } : r));
+        fitMade.current = null;
         setStatus({
             box: 'Pick a box: click a face, or drag round one',
             ground: 'Click the ground',
+            area: 'Click a surface to light it',
         }[kind] || 'Pick a plane: click a surface, or drag round one');
     }, [placeFit]);
+    const selKey = selection ? `${selection.kind}:${selection.id || ''}` : '';
+    const selWas = useRef(selKey);
+    useEffect(() => {
+        const was = selWas.current;
+        selWas.current = selKey;
+        const fit = sceneFitRef.current;
+        if (!fit || was === selKey || selKey === `object:${fitMade.current}`) return;
+        // (The Take it is picked for has its buttons.)
+        if (projRef.current.objects.some((o) => o.type === 'take' && o.sceneId === fit.sceneId && selKey === `object:${o.id}`)) return;
+        stopSceneFit();
+    }, [selKey, stopSceneFit]);
+    useEffect(() => { if (sceneFitRef.current && (roto.on || meshEdit.on)) stopSceneFit(); }, [roto.on, meshEdit.on, stopSceneFit]);
     const fitGround = useCallback(async (sceneId) => {
         setStatus('Finding the ground across the take\u2026');
         try {
@@ -1381,7 +1426,7 @@ export default function Compositor() {
 
     // The browser's own copy / paste events carry the system clipboard.
     useEffect(() => {
-        const inField = (t) => t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+        const inField = (t) => isTextField(t) || !!dialogOver();
         const onCopy = (e, cut) => {
             if (inField(e.target) || (window.getSelection?.()?.toString() || '').length) return;
             const sel = selectionRef.current;
@@ -1819,7 +1864,8 @@ export default function Compositor() {
             setRecordingId(null);
             transportRef.current.pause();
             setPlaying(false);
-            if (r) {
+            // (Its camera may have gone, which is what ended it.)
+            if (r && projRef.current.objects.some((o) => o.id === r.id)) {
                 const t0 = r.samples[0].t;
                 const t1 = r.samples[r.samples.length - 1].t;
                 updateObject(r.id, (o) => {
@@ -2026,25 +2072,54 @@ export default function Compositor() {
     }, [takes, addMedia, apply]);
 
     // ---- Keys --------------------------------------------------------------------------
+    // (Whose a key is: ui/keys.js.)
+
+    // A path being recorded ends where it can't go on: in Preview (only the free camera is
+    // recorded), its camera deleted, another project, an export.
+    const recordGone = !!recordingId && (mode === 'preview' || !!dialog || onPipeline || !project.objects.some((o) => o.id === recordingId));
+    const cornersOn = !!cornerOn && cornerOn === selection?.id;
 
     useEffect(() => {
         const onKey = (e) => {
-            const tag = e.target?.tagName;
-            const typing = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+            const typing = ownsKey(e);
             // The Pipeline page is over the editor; its keys are its own, and
             // letters stay out of the engine's fly keys underneath.
             if (pipelineRef.current) {
                 if (!typing && !e.metaKey && !e.ctrlKey && /^[a-z0-9]$/i.test(e.key)) e.preventDefault();
                 return;
             }
-            if (typing) return;
-            if (e.key === 'Escape' && sceneFitRef.current) { e.preventDefault(); stopSceneFit(); return; }
             const mod = e.metaKey || e.ctrlKey;
+            if (mod && !e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); if (!leaving) { if (typing) e.target.blur(); save(); } return; }
+            // Over the editor, a dialog's or menu's keys are its own (only a
+            // menu lets the transport and undo through), and Esc closes it.
+            const over = overEditor();
+            if (over) {
+                if (e.key === 'Escape') {
+                    // (The glyph editor's Esc is its own, from inside it.)
+                    if (over === 'dialog' && !e.target.closest?.('[data-own-keys]')) { e.preventDefault(); closeDialog(); }
+                    return;
+                }
+                if (typing) return;
+                if (over === 'dialog' || !(mod || e.code === 'Space')) {
+                    if (!mod && /^[a-z0-9]$/i.test(e.key)) e.preventDefault();
+                    return;
+                }
+            }
+            if (e.key === 'Escape' && escapeHeld()) return;
+            if (e.key === 'Escape' && sceneFitRef.current) { e.preventDefault(); stopSceneFit(); return; }
+            if (typing) return;
             const sel = selectionRef.current;
             // In mesh edit mode its keys (and undo) are the mesh's.
             if (engineRef.current?.meshEditor?.key(e)) { e.preventDefault(); return; }
+            // Esc ends whatever mode is on.
+            if (e.key === 'Escape') {
+                if (recordingId) toggleRecord(recordingId);
+                else if (roto.on) setRoto((r) => ({ ...r, on: false }));
+                else if (cornersOn) { setCornerOn(null); setManifoldStrand(null); } else return;
+                e.preventDefault();
+                return;
+            }
             if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
-            if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
             // Copy / cut / paste. The clipboard events above do the work where
             // the browser fires them; these keep it working where it doesn't.
             const k = e.key.toLowerCase();
@@ -2061,8 +2136,16 @@ export default function Compositor() {
                 }
                 return;
             }
-            if (mod && k === 'd' && sel?.kind === 'clip') { e.preventDefault(); duplicateClip(sel.id); return; }
-            if (mod && k === 'd' && sel?.kind === 'controller') { e.preventDefault(); duplicateController(sel.id); return; }
+            if (mod && k === 'd') {
+                e.preventDefault(); // (The browser's is a bookmark.)
+                if (sel?.kind === 'clip') duplicateClip(sel.id);
+                else if (sel?.kind === 'controller') duplicateController(sel.id);
+                else if (sel?.kind === 'object') {
+                    const type = OBJECT_TYPES[projRef.current.objects.find((o) => o.id === sel.id)?.type];
+                    if (type && !type.unique && !type.child) duplicateObject(sel.id);
+                }
+                return;
+            }
             if (mod && k === 'v') {
                 pasted.current = false;
                 setTimeout(() => { if (!pasted.current && clipboard.current) pasteObjects(clipboard.current); }, 60);
@@ -2093,6 +2176,15 @@ export default function Compositor() {
                 if (sel.kind === 'clip') removeClip(sel.id);
                 else if (sel.kind === 'variable') removeVariable(sel.id);
                 else if (sel.kind === 'script') removeScript(sel.id);
+                else if (sel.kind === 'controller') {
+                    const c = projRef.current.controllers.find((x) => x.id === sel.id);
+                    removeController(sel.id);
+                    if (c) setStatus(`Deleted ${c.name} (⌘Z brings it back, with its links)`);
+                } else if (sel.kind === 'track') {
+                    const t = projRef.current.tracks.find((x) => x.id === sel.id);
+                    removeTrack(sel.id);
+                    if (t) setStatus(`Deleted ${t.name || 'the track'} and its clips (⌘Z brings them back)`);
+                }
                 else if (sel.kind === 'object' && deletable(OBJECT_TYPES[projRef.current.objects.find((o) => o.id === sel.id)?.type])) removeObject(sel.id);
                 return;
             }
@@ -2125,7 +2217,7 @@ export default function Compositor() {
         // Capture phase, ahead of the engine's fly keys.
         window.addEventListener('keydown', onKey, true);
         return () => window.removeEventListener('keydown', onKey, true);
-    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, removeScript, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, duplicateController, pasteObjects, stopSceneFit]);
+    }, [leaving, recordingId, toggleRecord, roto.on, cornersOn, duplicateObject, removeController, removeTrack, undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, removeScript, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, duplicateController, pasteObjects, stopSceneFit]);
 
     // ---- Timeline splitter ----------------------------------------------------------------------
 
@@ -2184,6 +2276,7 @@ export default function Compositor() {
         // An imported model's adapter: whether it has loaded, and what is in it.
         modelOf: (id) => engineRef.current?.adapterOf(id)?.adapter || null,
         rig: (sceneId) => engineRef.current?.rig(sceneId) || null,
+        adapterStatus: (id) => engineRef.current?.adapterOf(id)?.adapter?.status?.() || null,
         sceneFit,
         startSceneFit,
         stopSceneFit,
@@ -2315,6 +2408,7 @@ export default function Compositor() {
 
     return (
         <Ctx.Provider value={comp}>
+            <ModeWatch recordGone={recordGone} endRecord={toggleRecord} />
             <div className={styles.root} style={{ '--tl-h': `${tlHeight}px`, '--side-w': `${sideW}px` }}>
                 <header className={styles.bar}>
                     <Link
@@ -2463,7 +2557,7 @@ export default function Compositor() {
                 >
                     <div ref={mountRef} className={styles.mount} />
                     <span className={styles.viewBadge}>{mode}</span>
-                    {recordingId && <span className={styles.recBadge}>● REC PATH</span>}
+                    {recordingId && <button type="button" className={styles.recBadge} title="Stop recording (Esc)" onClick={() => toggleRecord(recordingId)}>■ REC PATH · stop</button>}
                     {isPatchType(selectedObj?.type) && selectedObj.params.space === 'frame' && selectedObj.gizmo !== false && !roto.on
                         && engineRef.current?.activeSceneId === selectedObj.sceneId && (
                         <FrameTextOverlay obj={selectedObj} mount={engineRef.current?.stage} engine={engineRef.current} snap={snap} />
@@ -2477,7 +2571,7 @@ export default function Compositor() {
                     {social.on && <SocialOverlay mount={engineRef.current?.stage} kind={social.kind} safe={social.safe} />}
                     {social.guide && <SafeZoneGuide mount={engineRef.current?.stage} />}
                     {!project.clips.length && <span className={styles.viewHint}>Add a take, a 3D stage or a video from Media to start.</span>}
-                    {sceneFit && <span className={styles.viewHint}>{sceneFit.kind === 'ground' ? 'Click the ground: it is followed through the whole take · Alt-drag orbits · Esc stops' : `Pick a ${sceneFit.kind} · click a surface, or drag a box round one · Alt-drag orbits · Esc stops`}</span>}
+                    {sceneFit && <span className={styles.viewHint}>{sceneFit.kind === 'area' ? 'Click a surface in the picture: light lands on all of it, through the take · Shift keeps picking · Alt-drag orbits · Esc stops' : sceneFit.kind === 'ground' ? 'Click the ground: it is followed through the whole take · Alt-drag orbits · Esc stops' : `Pick a ${sceneFit.kind} · click a surface, or drag a box round one · Shift keeps picking · Alt-drag orbits · Esc stops`}</span>}
                     {!sceneFit && hasBase && meshEdit.on && <span className={styles.viewHint}>Mesh edit · 1 Connect · 2 Hole · 3 Move · 4 Erase · Enter fills (⇧ round a centre point) · Esc clears · Alt-drag orbits</span>}
                     {!sceneFit && hasBase && mode !== 'preview' && !meshEdit.on && <span className={styles.viewHint}>Drag to orbit · WASD / Q E to fly · F to frame · click to select · G R Y gizmo</span>}
                 </div>

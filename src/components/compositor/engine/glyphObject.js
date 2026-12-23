@@ -35,6 +35,7 @@ import * as THREE from 'three';
 import { VoxelMesh, FACING_SHAPES as FACING } from './surfaceLook';
 import { makeFieldUniforms } from './flowField';
 import { glowLevel } from './emission';
+import { seenOver } from './surfaceFit';
 import { integralsAt } from '../model/spin';
 import { gradientT, schemeAt, stopCount } from '../model/gradient';
 import { GLYPH_SPIN_RATES } from '../model/schema';
@@ -52,6 +53,7 @@ const D2R = Math.PI / 180;
 const TAU = Math.PI * 2;
 export const MAX_VOXELS = 400000;
 const EMIT_MAX = 3000;
+const GLYPH_LIGHTS = 40; // a swarm of up to this many lights glyph by glyph; past it, in clusters
 
 // ---- The flow field, on the CPU (flowField.js's waves) ----------------------------------
 
@@ -335,6 +337,9 @@ export default class GlyphAdapter {
         this.emitRest = new Float32Array(EMIT_MAX * 3); // where each sample's voxel (a swarm: its glyph) rests
         this.restBase = null; // all of those places, for grouping the samples into lights
         this.emitN = 0;
+        this.v0 = new THREE.Vector3();
+        this.v1 = new THREE.Vector3();
+        this.invNode = new THREE.Matrix4();
         this.texts = new Map(); // text rasterised, by its settings
         this.fontsAsked = new Set();
     }
@@ -481,8 +486,11 @@ export default class GlyphAdapter {
             need = shown * per;
             this.ensureMesh(need, this.geometryFor(p, need));
             this.setLook(p, f);
-            if (this.animated(p) || !sameParams(this.written, p) || this.written?.inst !== inst) {
-                this.writeSwarm(p, glyphs, inst, shown, L, t);
+            // Kept in front of the real surfaces it is among, which move against it (Engine.placeOnSurface).
+            const fronts = p.keepFront !== false ? this.frontsOf(f) : null;
+            if (this.animated(p) || fronts || this.hadFronts || !sameParams(this.written, p) || this.written?.inst !== inst) {
+                this.hadFronts = !!fronts;
+                this.writeSwarm(p, glyphs, inst, shown, L, t, fronts);
                 this.written = { ...p, inst };
             }
         } else {
@@ -884,8 +892,38 @@ export default class GlyphAdapter {
         return out;
     }
 
-    writeSwarm(p, glyphs, inst, shown, L, t) {
-        if (!inst || !shown) { this.finish(0, 0); return; }
+    /** This frame's real surfaces, from this swarm's own frame: null with none. */
+    frontsOf(f) {
+        if (!f?.surfaces?.length) return null;
+        const m = this.spinNode.matrixWorld;
+        return f.surfaces.map((s) => ({ ...s, to: new THREE.Matrix4().multiplyMatrices(s.inv, m), scale: m.getMaxScaleOnAxis() }));
+    }
+
+    /**
+     * How far a glyph at x, y, z (`r` from its middle to its edge) has to come
+     * along the camera's ray (a share of its way, 1 none) to clear the surfaces
+     * it is over in the picture, with the camera's place in `eye`.
+     */
+    clearOf(fronts, x, y, z, r, eye) {
+        let k = 1;
+        fronts.forEach((s) => {
+            const q = this.v0.set(x, y, z).applyMatrix4(s.to);
+            const at = seenOver(s, q);
+            if (!at) return;
+            // (Smaller as it comes, so it looks the same size: its edge's reach shrinks with it.)
+            const need = 1 / (at.L + 1.05 * r * s.scale * at.slope);
+            if (need < k) { k = need; eye.setFromMatrixPosition(s.cam); }
+        });
+        return k;
+    }
+
+    writeSwarm(p, glyphs, inst, shown, L, t, fronts = null) {
+        if (!inst || !shown) { this.finish(0, 0); this.emitRows = null; return; }
+        const eye = this.v1;
+        const invNode = fronts ? this.invNode.copy(this.spinNode.matrixWorld).invert() : null;
+        // Each glyph its own light, where there aren't too many: { at, color, share, size }.
+        const rows = shown <= GLYPH_LIGHTS ? [] : null;
+        let lightAll = 0;
         this.restBase = inst.base;
         const mesh = this.mesh;
         const M = mesh.instanceMatrix.array;
@@ -982,7 +1020,18 @@ export default class GlyphAdapter {
             const base = pick === 'order' ? i : Math.floor(hash01(i, seed + 29) * nG);
             const gi = (base + (rate > 0 ? Math.floor(t * rate + r * 3.7) : 0)) % nG;
             const G = glyphs[gi];
-            const k = pitch0 * inst.size[i];
+            let k = pitch0 * inst.size[i];
+            if (fronts) {
+                const c = this.clearOf(fronts, px, py, pz, 0.5 * Math.hypot(G.w, G.h) * k, eye);
+                if (c < 1) {
+                    // Along the ray from the camera, and smaller by as much: where it was in the picture, and as big.
+                    eye.applyMatrix4(invNode);
+                    px = eye.x + (px - eye.x) * c;
+                    py = eye.y + (py - eye.y) * c;
+                    pz = eye.z + (pz - eye.z) * c;
+                    k *= c;
+                }
+            }
             // How it faces (qo), then its own spin (qs) about its pivot: gq = qo · qs.
             if (orient === 'camera') { qo[0] = camQ[0]; qo[1] = camQ[1]; qo[2] = camQ[2]; qo[3] = camQ[3]; }
             else if (orient === 'upright') qAxis(0, 1, 0, Math.atan2(cam.x - px, cam.z - pz), qo);
@@ -1017,6 +1066,8 @@ export default class GlyphAdapter {
                 else if (mode === 'solid') col.copy(this.colA).lerp(this.colB, Math.max(0, Math.min(1, u)));
                 else schemeAt(this.scheme, u, col);
             }
+            const lit = [0, 0, 0, 0, 0, 0, 0, 0]; // its voxels' places, colours, how many, how spread
+            lightAll += G.n * L;
             for (let c = 0; c < G.n && o < this.cap; c++) {
                 for (let l = 0; l < L && o < this.cap; l++) {
                     qRot(gq, G.xs[c] * k - P[0], G.ys[c] * k - P[1], zOf(l) * k - P[2], v);
@@ -1035,6 +1086,10 @@ export default class GlyphAdapter {
                     C[o * 3] = col.r * dim;
                     C[o * 3 + 1] = col.g * dim;
                     C[o * 3 + 2] = col.b * dim;
+                    if (rows) {
+                        lit[0] += v[0]; lit[1] += v[1]; lit[2] += v[2]; lit[3] += col.r * dim; lit[4] += col.g * dim; lit[5] += col.b * dim; lit[6]++;
+                        lit[7] += v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    }
                     if (o % emitEvery === 0 && en < EMIT_MAX) {
                         this.emitPos[en * 3] = px + v[0]; this.emitPos[en * 3 + 1] = py + v[1]; this.emitPos[en * 3 + 2] = pz + v[2];
                         this.emitRest[en * 3] = inst.x[i]; this.emitRest[en * 3 + 1] = inst.y[i]; this.emitRest[en * 3 + 2] = inst.z[i];
@@ -1044,7 +1099,21 @@ export default class GlyphAdapter {
                     o++;
                 }
             }
+            if (rows && lit[6]) {
+                const n = lit[6];
+                const m = [lit[0] / n, lit[1] / n, lit[2] / n];
+                rows.push({
+                    at: [px + m[0], py + m[1], pz + m[2]],
+                    color: [lit[3] / n, lit[4] / n, lit[5] / n],
+                    // By how many voxels it has, and how far in it is: a small glyph far off lights its own surroundings as a near one does.
+                    share: n * Math.min(1, s / Math.max(1e-6, fill)) ** 2,
+                    size: Math.sqrt(Math.max(0, lit[7] / n - m[0] * m[0] - m[1] * m[1] - m[2] * m[2])),
+                });
+            }
         }
+        // (Its strength is the whole swarm's, as any emitter's is.)
+        if (rows) rows.forEach((r) => { r.share /= Math.max(1e-12, lightAll); });
+        this.emitRows = rows;
         this.finish(o, en);
     }
 
@@ -1053,6 +1122,8 @@ export default class GlyphAdapter {
     /** Its voxels as light sources for Emission (a sample of them, where they are now). */
     emitPoints() {
         if (!this.mesh || !this.group.visible || !this.emitN) return null;
+        // A swarm of not too many: each glyph lights from where it is.
+        if (this.swarm && this.emitRows) return { rows: this.emitRows, count: this.emitRows.length, matrixWorld: this.mesh.matrixWorld, level: glowLevel(this.op || {}) };
         return {
             // Grouped by where they rest (a swarm's glyphs are scattered, so runs of them in
             // order would put every light at their middle), each light where its group is now.

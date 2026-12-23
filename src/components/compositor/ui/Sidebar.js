@@ -2,7 +2,9 @@
 // scene's objects, the effects, the controllers) over an inspector for the
 // selection. It sits beside the viewport and pushes it, never over it.
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, {
+    useEffect, useMemo, useRef, useState,
+} from 'react';
 import { createPortal } from 'react-dom';
 import {
     Eye, EyeOff, Move3d, Box, Camera, Sun, Sparkles, Activity, Plus, Trash2, Copy,
@@ -11,7 +13,7 @@ import {
     SquareFunction, Waypoints, Variable, CircleDot, Orbit, Cuboid, Ghost, Cat,
     SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain, Tornado, Atom, TreePine, PenLine, GripVertical, Folder, FolderOpen,
     Image as ImageIcon,
-    AudioLines, Lightbulb, CloudFog, Grid3x3, Boxes,
+    AudioLines, Lightbulb, SunMedium, CloudFog, Grid3x3, Boxes,
 } from 'lucide-react';
 import { Film, Music } from './icons';
 import {
@@ -32,6 +34,7 @@ import {
 import { projectTempo } from '../model/tempo';
 import Inspector from './Inspector';
 import { ScriptRow } from './Scripts';
+import { find } from '../model/find';
 import styles from '../compositor.module.css';
 
 const ICONS = {
@@ -44,6 +47,7 @@ const ICONS = {
     scanWire: Frame,
     sun: Sun,
     light: Lightbulb,
+    area: SunMedium,
     fog: CloudFog,
     camera: Camera,
     cloud: Circle,
@@ -128,8 +132,20 @@ function Section({
  */
 function AddButton({ label, items, onPick }) {
     const [at, setAt] = useState(null);
+    // A long menu can be searched, what is inside its entries too.
+    const [query, setQuery] = useState('');
+    const every = items.flatMap((it) => (it.children ? it.children.map((c) => ({ ...c, tag: it.label })) : [it]));
+    const hits = query.trim() ? find(every, query, (it) => `${it.label} ${it.tag || ''}`) : null;
     const [sub, setSub] = useState(null); // { id, top, left | right }
-    const close = () => { setAt(null); setSub(null); };
+    const close = () => { setAt(null); setSub(null); setQuery(''); };
+    // Esc wherever the focus is (in its search box, that clears the search first).
+    const isOpen = !!at;
+    useEffect(() => {
+        if (!isOpen) return undefined;
+        const esc = (e) => { if (e.key === 'Escape') { setAt(null); setSub(null); setQuery(''); } };
+        window.addEventListener('keydown', esc);
+        return () => window.removeEventListener('keydown', esc);
+    }, [isOpen]);
     const openSub = (it, el) => {
         if (!it.children?.length) { setSub(null); return; }
         const r = el.getBoundingClientRect();
@@ -149,6 +165,7 @@ function AddButton({ label, items, onPick }) {
                 onClick={(e) => {
                     const r = e.currentTarget.getBoundingClientRect();
                     setSub(null);
+                    setQuery('');
                     setAt(at ? null : { right: window.innerWidth - r.right, top: r.bottom + 2 });
                 }}
             >
@@ -159,7 +176,30 @@ function AddButton({ label, items, onPick }) {
                     <span style={{ position: 'fixed', inset: 0, zIndex: 199 }} onClick={close} aria-hidden="true" />
                     <div className={styles.menu} style={{ right: at.right, top: at.top, maxHeight: `calc(100vh - ${at.top + 12}px)`, overflowY: 'auto' }}>
                         <div className={styles.menuTitle}>{label}</div>
-                        {items.map((it) => (it.children ? (
+                        {every.length > 8 && (
+                            <input
+                                className={styles.menuFilter}
+                                placeholder="Search…"
+                                aria-label={`Search: ${label}`}
+                                value={query}
+                                autoFocus
+                                spellCheck={false}
+                                onChange={(e) => { setQuery(e.target.value); setSub(null); }}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Escape') { e.stopPropagation(); if (query) setQuery(''); else close(); }
+                                    const first = e.key === 'Enter' && hits?.find((it) => !it.disabled);
+                                    if (first) { close(); onPick(first.id); }
+                                }}
+                            />
+                        )}
+                        {hits && hits.map((it) => (
+                            <button key={it.id} type="button" className={styles.menuItem} disabled={it.disabled} title={it.title} onClick={() => { close(); onPick(it.id); }}>
+                                <span>{it.label}</span>
+                                {it.tag && <span className={styles.menuArrow}>{it.tag}</span>}
+                            </button>
+                        ))}
+                        {hits && !hits.length && <div className={styles.empty}>None match.</div>}
+                        {!hits && items.map((it) => (it.children ? (
                             <button
                                 key={it.id}
                                 type="button"
@@ -437,6 +477,8 @@ function Outliner() {
             // Visualizers by kind, a submenu.
             if (t === 'meter') return [{ id: 'meters', label: 'Visualizer', children: METER_KINDS.map(([k, label]) => ({ id: `meter:${k}`, label })) }];
             if (t === 'model') return [{ id: t, label: '3D model (GLB, FBX, OBJ…)…' }];
+            // Clicked in the picture (on a depth take).
+            if (t === 'area') return [{ id: t, label: 'Lit area: click a surface\u2026', depth: true }];
             return [{ id: t, label: OBJECT_TYPES[t].label }];
         }),
         { id: 'camera', label: 'Camera' },
@@ -528,7 +570,12 @@ function Outliner() {
                                     <Trash2 size={12} />
                                 </button>
                             )}
-                            <AddButton label={`Add to ${sc.name}`} items={addItems.filter((it) => (sc.take || !it.take) && (!it.sunless || !objs.some((o) => o.type === 'sun')))} onPick={(type) => (type === 'model' ? comp.pickModel(sc.id) : comp.addObject(type, sc.id))} />
+                            <AddButton label={`Add to ${sc.name}`} items={addItems.filter((it) => (sc.take || !it.take) && (sc.kind === 'depth' || !it.depth) && (!it.sunless || !objs.some((o) => o.type === 'sun')))} onPick={(type) => {
+                                    if (type === 'model') comp.pickModel(sc.id);
+                                    else if (type === 'area') comp.startSceneFit(sc.id, 'area');
+                                    else comp.addObject(type, sc.id);
+                                }}
+                            />
                         </div>
                         {!isClosed && (() => {
                             // Children (a spline's labels) under their parent.

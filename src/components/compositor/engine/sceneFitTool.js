@@ -14,7 +14,9 @@
 // thing it was drawn round. What was taken shows for a moment as dots on
 // the overlay (never in an export).
 //
-// Alt-drag still orbits the view; Escape (the compositor's keys) stops.
+// One fit and it is done, so what it made can be adjusted straight away (its
+// gizmo); with Shift held it goes on picking. Alt-drag still orbits the view;
+// Escape (the compositor's keys) stops.
 
 import * as THREE from 'three';
 import { LAYER } from '../../../lib/scanAssets/windows';
@@ -77,10 +79,11 @@ export default class SceneFitTool {
         e.preventDefault();
         const box = this.stage.getBoundingClientRect();
         const start = { x: e.clientX, y: e.clientY };
+        this.more = e.shiftKey; // held: pick another after this one
         let moved = false;
         const move = (ev) => {
             if (Math.hypot(ev.clientX - start.x, ev.clientY - start.y) > CLICK_PX) moved = true;
-            if (!moved) return;
+            if (!moved || this.active?.kind === 'area') return;
             const x0 = Math.min(start.x, ev.clientX) - box.left;
             const y0 = Math.min(start.y, ev.clientY) - box.top;
             Object.assign(this.band.style, {
@@ -95,7 +98,7 @@ export default class SceneFitTool {
             this.band.style.display = 'none';
             if (!this.active) return;
             try {
-                if (moved) this.pickBox(start, { x: ev.clientX, y: ev.clientY });
+                if (moved && this.active.kind !== 'area') this.pickBox(start, { x: ev.clientX, y: ev.clientY });
                 else this.pickAt(start);
             } catch (err) {
                 this.say(`Couldn’t fit: ${err.message}`);
@@ -175,6 +178,15 @@ export default class SceneFitTool {
             if (d < bd) { bd = d; best = i; }
         }
         if (best < 0) { this.say('Nothing of the depth there (sky, or off the depth).'); return; }
+        if (this.active.kind === 'area') {
+            // Only where and when: the area finds itself from there (engine/litArea.js).
+            this.active.onFit?.({
+                type: 'area', name: 'Lit area', params: { areaU: ((best % V.grid.sw) + 0.5) / V.grid.sw, areaV: (Math.floor(best / V.grid.sw) + 0.5) / V.grid.sh, areaF: V.grid.frame },
+                note: 'Lit area: the scene\u2019s light lands on that surface now. It is being followed through the take.',
+            });
+            if (!this.more) this.active.onDone?.();
+            return;
+        }
         const res = growPlane(V.grid, best);
         if (!res) { this.say('That isn’t a surface the depth holds flat; try a drag round it.'); return; }
         this.finish(V, res);
@@ -230,6 +242,7 @@ export default class SceneFitTool {
             name: A.kind === 'box' ? 'Block' : (tilt < 20 ? 'Floor' : tilt > 70 ? 'Wall' : 'Surface'),
             note: `${A.kind === 'box' ? 'Box' : 'Plane'} fitted: ${rect.w.toFixed(2)} × ${rect.h.toFixed(2)}, ${what}, from ${res.idx.length} points of the depth (${(rms * 100).toFixed(1)} cm off it, RMS).`,
         });
+        if (!this.more) A.onDone?.();
     }
 
     /** What a fit took, as dots on the overlay for a moment. */

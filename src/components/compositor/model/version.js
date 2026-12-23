@@ -6,6 +6,7 @@
 //   1.7.0  the original lighting. Projects with no `savedIn` are from it or before.
 //   1.8.0  one lighting model for everything (engine/lighting.js): lines light
 //          as lines, surfaces have kinds, Lights light the footage.
+//   1.8.1  Lit areas: a real surface that takes the light, found from a click.
 
-export const COMPOSITOR_VERSION = '1.8.0';
+export const COMPOSITOR_VERSION = '1.8.1';
 export const BEFORE_VERSIONS = '1.7.0';

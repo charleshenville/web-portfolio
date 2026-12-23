@@ -6,9 +6,9 @@
 // an ordinary Shape, an invisible stand-in that catches shadows and glow,
 // selected as it is made to be adjusted (its gizmo, its Size).
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-    Footprints, MousePointerClick, Square, Box,
+    Footprints, MousePointerClick, Square, Box, SunMedium,
 } from 'lucide-react';
 import { useComp } from './context';
 import styles from '../compositor.module.css';
@@ -36,6 +36,19 @@ export default function SceneGeometry({ obj }) {
 
     return (
         <>
+            <div className={styles.wideRow}>
+                <button
+                    type="button"
+                    className={`${styles.btn} ${here && fit.kind === 'area' ? styles.btnOn : ''}`}
+                    disabled={!ready}
+                    aria-pressed={here && fit.kind === 'area'}
+                    title="Click a surface in the picture (a wall, the water, the underside of a bridge) and the scene's light lands on it, followed through the take. Nothing to line up"
+                    onClick={() => toggle('area')}
+                >
+                    <SunMedium size={13} />
+                    Light a surface
+                </button>
+            </div>
             <div className={styles.wideRow}>
                 <button
                     type="button"
@@ -83,18 +96,49 @@ export default function SceneGeometry({ obj }) {
                     Pick a box
                 </button>
             </div>
+            {here && fit.kind === 'area' && (
+                <p className={styles.hint}>Click a surface in the view. Shift keeps picking; Esc stops.</p>
+            )}
             {here && fit.kind === 'ground' && (
                 <p className={styles.hint}>Click the ground in the view. Alt-drag orbits; Esc stops.</p>
             )}
-            {here && fit.kind !== 'ground' && (
+            {here && fit.kind !== 'ground' && fit.kind !== 'area' && (
                 <p className={styles.hint}>
-                    Click a surface in the view, or drag a box round one. Each fit is selected as it&apos;s made, to adjust; keep picking. Alt-drag orbits; Esc stops.
+                    Click a surface in the view, or drag a box round one. It is selected as it&apos;s made, ready to adjust; hold Shift to pick another. Alt-drag orbits; Esc stops.
                 </p>
             )}
             {!ready && <p className={styles.hint}>{rig?.status && rig.status !== 'loading' ? `Depth: ${rig.status}` : 'Loading the depth…'}</p>}
             {ready && fitted > 0 && noShadows && (
                 <p className={styles.hint}>Shadows land on them when a Sun casts them (Add › Sun, Shadows on the scan); glow, when something emits.</p>
             )}
+        </>
+    );
+}
+
+/** A Lit area's own: how far it has been followed, and picking it again. */
+export function LitAreaPanel({ obj }) {
+    const comp = useComp();
+    const [st, setSt] = useState(null);
+    useEffect(() => {
+        const look = () => setSt((was) => { const s = comp.adapterStatus?.(obj.id) || null; return JSON.stringify(s) === JSON.stringify(was) ? was : s; });
+        look();
+        const id = setInterval(look, 400);
+        return () => clearInterval(id);
+    }, [comp, obj.id]);
+    const on = comp.sceneFit?.into === obj.id;
+    const say = !st || st.state === 'none' ? 'Loading the depth\u2026'
+        : st.state === 'lost' ? 'No surface there: pick it again, on part of it away from its edges.'
+            : st.state === 'finding' ? `Following it through the take: ${Math.round(st.done * 100)}%`
+                : st.here ? null : 'It isn\u2019t in this frame (out of view, or lost).';
+    return (
+        <>
+            <div className={styles.wideRow}>
+                <button type="button" className={`${styles.btn} ${on ? styles.btnOn : ''}`} onClick={() => (on ? comp.stopSceneFit() : comp.startSceneFit(obj.sceneId, 'area', obj.id))}>
+                    <SunMedium size={13} />
+                    Pick it again
+                </button>
+            </div>
+            {say && <p className={styles.hint}>{say}</p>}
         </>
     );
 }

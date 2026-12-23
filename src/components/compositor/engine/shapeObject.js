@@ -6,7 +6,8 @@
 //   occluder  an invisible stand-in for the scan where its mesh is wrong or
 //             missing: depth only, so whatever is behind it is hidden, as
 //             the scan's own depth-only copy hides it (takeRig.js). It can
-//             catch shadows the way the scan does, takes the scene's light
+//             catch shadows the way the scan does, stays on the footage's
+//             own surface frame by frame (a plane: surfaceFit.js), takes the scene's light
 //             as the kind of surface it is (matte, water, wet, metal:
 //             glowCatcher.js), is cut by windows that
 //             cut the scan mesh, and counts as the scan for things that hide
@@ -20,6 +21,7 @@
 import * as THREE from 'three';
 import { cutByWindows, LAYER } from '../../../lib/scanAssets/windows';
 import { makeGlowCatcher, catchOnce, CATCH_BIT, CATCH_ORDER } from './glowCatcher';
+import { toSurface } from './surfaceFit';
 import { surfacePoints, glowLevel } from './emission';
 import { applySurface } from './surfaceLook';
 import { glassMaterial, setGlass } from './glass';
@@ -148,6 +150,39 @@ export default class ShapeAdapter {
     /** An invisible stand-in, shown: its layers are its own (assignStandInLayers), and it counts as the scan. */
     get standIn() { return this.op.role === 'occluder' && this.group.visible; }
 
+    /** Whether it is a plane to be kept on the footage's surface (Engine places it: onSurface). */
+    get follows() { return this.standIn && this.op.shape === 'plane' && this.op.followDepth === true; }
+
+    /**
+     * On surface `v` (surfaceFit.js), found this frame, the camera that saw it
+     * at `cam` (world): its outline moved onto it. Null: as it was laid.
+     */
+    onSurface(v, cam = null) {
+        let on = false;
+        if (v) {
+            const g = this.group.matrixWorld;
+            const toCam = new THREE.Matrix4().copy(cam).invert().multiply(g);
+            if (!this.fitGeo) { this.fitGeo = new THREE.BufferGeometry(); this.hideGeo = new THREE.BufferGeometry(); }
+            on = toSurface(this.fitGeo, this.hideGeo, toCam, size(this.op.width, 0.5), size(this.op.height, 0.5), v, new THREE.Matrix4().copy(g).invert().multiply(cam));
+        }
+        this.surface = on ? v : null;
+        const geo = on ? this.fitGeo : this.geometry;
+        if (this.catcher.geometry !== geo) { this.occ.geometry = on ? this.hideGeo : geo; this.catcher.geometry = geo; this.glow.geometry = geo; this.guideKey = null; }
+        if (on && this.guide.visible) this.outline();
+    }
+
+    /** Its outline while editing, where it is now. */
+    outline() {
+        const pts = this.fitGeo.userData.outline;
+        const pos = [];
+        pts.forEach((p, i) => { const q = pts[(i + 1) % pts.length]; pos.push(p.x, p.y, p.z, q.x, q.y, q.z); });
+        this.guide.geometry.dispose();
+        this.guide.geometry = new THREE.BufferGeometry();
+        this.guide.geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        this.guide.geometry.computeBoundingSphere();
+        this.guideKey = 'fit';
+    }
+
     /** Whether windows that cut the scan mesh cut this stand-in. */
     get windowCut() { return this.op.windowCut !== false; }
 
@@ -160,9 +195,7 @@ export default class ShapeAdapter {
             const old = this.geometry;
             this.geometry = shapeGeometry(p);
             this.mesh.geometry = this.geometry;
-            this.occ.geometry = this.geometry;
-            this.catcher.geometry = this.geometry;
-            this.glow.geometry = this.geometry;
+            if (!this.surface) { this.occ.geometry = this.geometry; this.catcher.geometry = this.geometry; this.glow.geometry = this.geometry; }
             old.dispose();
         }
         this.group.position.set(p.posX || 0, p.posY || 0, p.posZ || 0);
@@ -228,7 +261,7 @@ export default class ShapeAdapter {
         if (!this.glow.visible || !ctx) return;
         this.glow.answer(this.op, ctx);
         this.group.updateWorldMatrix(true, true);
-        this.glow.front(ctx.front?.(this.glow, this.op) || null);
+        this.glow.front(ctx.front?.(this.glow, this.op, this.surface) || null);
     }
 
     /** Its surface as a light source, in its colour, when it emits (engine/emission.js). */
@@ -270,7 +303,7 @@ export default class ShapeAdapter {
         this.guide.visible = show;
         if (!show) return;
         // Its edges (a sphere's lines of latitude and longitude, a cube's twelve), made when shown.
-        if (this.guideKey !== this.key) {
+        if (this.guideKey !== this.key && !(this.surface && this.follows)) {
             this.guideKey = this.key;
             this.guide.geometry.dispose();
             this.guide.geometry = new THREE.EdgesGeometry(this.geometry, 1);
@@ -280,6 +313,8 @@ export default class ShapeAdapter {
 
     dispose() {
         this.geometry.dispose();
+        this.fitGeo?.dispose();
+        this.hideGeo?.dispose();
         this.guide.geometry.dispose();
         this.guide.material.dispose();
         Object.values(this.mats).forEach((m) => m.dispose());

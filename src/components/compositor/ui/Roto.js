@@ -25,6 +25,7 @@ import {
     Eye, EyeOff, Trash2, Plus, Scissors, ChevronLeft, ChevronRight, Square, Undo2, FileDown,
 } from 'lucide-react';
 import { rotoApi, setWritten, mattesFor } from '../../../lib/scanAssets/roto';
+import { ownsKey, overEditor } from './keys';
 import c from '../compositor.module.css';
 
 // The panel was written against the old tool's classes; these are the
@@ -489,7 +490,7 @@ export default function RotoEditor({
     useEffect(() => {
         if (!active) return undefined;
         const onKey = (e) => {
-            if (e.target.matches?.('input, select, textarea')) return;
+            if (ownsKey(e) || e.metaKey || e.ctrlKey || overEditor()) return;
             const k = e.key;
             if (k === ',' || k === '.') {
                 e.preventDefault();

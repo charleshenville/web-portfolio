@@ -2,13 +2,13 @@
 // groups (each control right-clickable for its link menu) and any custom
 // editors their type needs; controllers, clips, tracks and media get theirs.
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
     ChevronDown, ChevronRight, Copy, Trash2, ArrowUp, ArrowDown, Circle, Square, Scissors,
 } from 'lucide-react';
 import {
-    OBJECT_TYPES, paramDefs, TRACK_PARAMS, TRACK_GROUPS, AUDIO_TRACK_PARAMS,
+    OBJECT_TYPES, paramDefs, shownBy, TRACK_PARAMS, TRACK_GROUPS, AUDIO_TRACK_PARAMS,
 } from '../model/schema';
 import { stackOf } from '../model/stack';
 import {
@@ -29,7 +29,7 @@ import { CATEGORIES, DEFAULT_SCREEN } from '../../../lib/scanAssets/library';
 import { fitCornersToMesh } from '../../../lib/scanAssets/props';
 import RotoEditor from './Roto';
 import MeshEditPanel from './MeshEdit';
-import SceneGeometry from './SceneGeometry';
+import SceneGeometry, { LitAreaPanel } from './SceneGeometry';
 import {
     LOOK_FIELDS, LOOK_DEFAULTS, LOOK_PARTS, isNeutralLook, normaliseLook,
 } from '../../../lib/scanAssets/takeLooks';
@@ -57,6 +57,7 @@ import { paramsBezier } from '../model/easing';
 import { variableLabel } from '../model/globals';
 import { useComp, useTick } from './context';
 import { ICONS } from './Sidebar';
+import Finder, { useFinding } from './Finder';
 import styles from '../compositor.module.css';
 import { projectTempo } from '../model/tempo';
 
@@ -64,7 +65,10 @@ import { projectTempo } from '../model/tempo';
  * A collapsible group of controls. Every group starts collapsed; one opened
  * stays open for that object (`owner`) until it is closed, kept with the
  * project (see Compositor's groupOpen). `id` names it when its title changes.
+ * A long one has a search of its own. While the whole panel is searched they
+ * are all open, and a click on a title ends the search there.
  */
+const LONG = 7;
 function Group({
     title, id, owner, children, hint,
 }) {
@@ -72,16 +76,38 @@ function Group({
     const key = `${owner || 'any'}:${id || title}`;
     const [open, setOpenState] = useState(() => comp.groupOpen(key));
     const setOpen = (v) => { setOpenState(v); comp.setGroupOpen(key, v); };
+    const finding = useFinding();
+    const ref = useRef(null);
+    const [long, setLong] = useState(false);
+    const shown = open || !!finding;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    useLayoutEffect(() => {
+        // (Its own search hides rows; it doesn't take them out, so this holds still.)
+        const n = shown && !finding ? ref.current.querySelectorAll(`.${styles.row} > .${styles.rowLabel}`).length : 0;
+        if (n && (n >= LONG) !== long) setLong(n >= LONG);
+        // (After every draw: its rows come and go with its settings.)
+    });
+    const click = () => {
+        if (!finding) { setOpen(!open); return; }
+        setOpen(true);
+        finding.leave();
+        requestAnimationFrame(() => ref.current?.scrollIntoView({ block: 'nearest' }));
+    };
+    const inside = (
+        <>
+            {hint && <p className={styles.hint}>{hint}</p>}
+            {children}
+        </>
+    );
     return (
-        <div className={styles.group}>
-            <button type="button" className={styles.groupHead} onClick={() => setOpen(!open)}>
-                {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+        <div ref={ref} className={styles.group}>
+            <button type="button" className={styles.groupHead} title={finding ? 'Open this group and leave the search' : undefined} onClick={click}>
+                {shown ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                 {title}
             </button>
-            {open && (
+            {shown && (
                 <div className={styles.groupBody}>
-                    {hint && <p className={styles.hint}>{hint}</p>}
-                    {children}
+                    <Finder off={!long || !!finding} placeholder={`Search ${String(title).toLowerCase()}`}>{inside}</Finder>
                 </div>
             )}
         </div>
@@ -864,6 +890,7 @@ const CUSTOM = {
     roto: RotoSection,
     meshEdit: MeshEditPanel,
     sceneGeometry: SceneGeometry,
+    litArea: LitAreaPanel,
     scanLook: ScanLook,
     library: LibraryPanel,
     windowCorners: WindowCorners,
@@ -946,7 +973,7 @@ function ObjectInspector({ obj }) {
                             <ParamRow
                                 key={d.key}
                                 def={d}
-                                value={p[d.key]}
+                                value={p[d.key] === undefined ? d.def : p[d.key]}
                                 owner={obj.id}
                                 link={obj.links?.[d.key]}
                                 onChange={(v) => comp.setParam(obj.id, d.key, v)}
@@ -1990,7 +2017,34 @@ function OutputInspector() {
     );
 }
 
+/** The settings of `obj` that aren't showing as it is now, for the search to name. */
+function hiddenSettings(obj) {
+    const p = obj.params;
+    const groups = OBJECT_TYPES[obj.type]?.groups || [];
+    const on = (x) => !x.when || x.when(p);
+    const showing = new Set(groups.filter(on).flatMap((g) => (g.params || []).filter(on).map((d) => d.key)));
+    const out = new Map();
+    groups.forEach((g) => (g.params || []).forEach((d) => {
+        if (g.screenOnly || showing.has(d.key) || out.has(d.key) || (on(g) && on(d))) return;
+        out.set(d.key, { key: d.key, label: d.label, title: g.title, text: `${g.title} ${d.label} ${(d.options || []).map((o) => o[1]).join(' ')} ${d.key}`, by: () => shownBy(obj.type, g, d, p) });
+    }));
+    return [...out.values()];
+}
+
+/** Whatever is selected, under a search of it (a script's inspector is its text, with nothing to look for). */
 export default function Inspector() {
+    const comp = useComp();
+    const sel = comp.selection;
+    if (!sel || sel.kind === 'script') return <Selected />;
+    const obj = sel.kind === 'object' ? comp.project.objects.find((o) => o.id === sel.id) : null;
+    return (
+        <Finder key={`${sel.kind}:${sel.id || ''}`} whole hidden={obj ? hiddenSettings(obj) : []}>
+            <Selected />
+        </Finder>
+    );
+}
+
+function Selected() {
     const comp = useComp();
     const sel = comp.selection;
     const P = comp.project;

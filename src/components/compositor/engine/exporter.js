@@ -255,7 +255,16 @@ export async function openFrameSource(engine, project, t0, t1) {
                 }
             }
             // eslint-disable-next-line no-await-in-loop
-            if (rig?.isDepth && st) await rig.ready(st.time);
+            if (rig?.isDepth && st) {
+                // eslint-disable-next-line no-await-in-loop
+                await rig.ready(st.time);
+                // Its stand-ins on its surfaces, smoothed across the take.
+                // eslint-disable-next-line no-await-in-loop
+                await engine.surfacesReady(scene.id);
+                // (Finding those reads the whole take's depth, and may have let this frame's go.)
+                // eslint-disable-next-line no-await-in-loop
+                await rig.ready(st.time);
+            }
         }
         await Promise.all(adapters.map((a) => a.exportFrame(t)));
         return ready;

@@ -54,10 +54,12 @@ import { makeAdapter } from './adapters';
 import { editKeyFor } from '../model/meshEdits';
 import { Emission } from './emission';
 import { makeGlowCatcher, FrontMask, CATCH_ORDER } from './glowCatcher';
+import { SurfaceFits, inFront } from './surfaceFit';
 import { LightShadows, lightMaterials, MAX_LIGHT_SHADOWS } from './lighting';
 import { withCut } from './cutout';
 import PointCover from './pointCover';
 import { stackOf, TRACKS, isEffect } from '../model/stack';
+import { ownsKey } from '../ui/keys';
 import { drawnSpan, knotU } from './curveObject';
 import { VideoPool } from './media';
 import { GLASS_SHARED } from './glass';
@@ -804,8 +806,7 @@ export default class Engine {
             // A key the tool used as a shortcut (S cutting a switch) is not flying.
             if (e.defaultPrevented) return;
             if (e.metaKey || e.ctrlKey || e.altKey) { this.keys = {}; return; }
-            const tag = e.target?.tagName;
-            if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+            if (ownsKey(e)) return;
             // `repeating` once the OS has started auto-repeating it: only
             // then does going quiet mean it was let go.
             this.keys[e.code] = { at: performance.now(), repeating: !!e.repeat || !!this.keys[e.code] };
@@ -1635,7 +1636,8 @@ export default class Engine {
 
     /** What the gizmo should hold for the selected object, if anything. */
     gizmoTargetFor(obj) {
-        if (!obj || obj.gizmo === false || this.exporting) return null;
+        // A Lit area is where the footage has it: nothing of it moves.
+        if (!obj || obj.gizmo === false || obj.type === 'area' || this.exporting) return null;
         // Hidden, it has no gizmo (see pick).
         if (this.hiddenIds?.has(obj.id)) return null;
         if (obj.type === 'take') {
@@ -2519,7 +2521,11 @@ export default class Engine {
                 if (!owners.has(o.parentId)) owners.set(o.parentId, new Set());
                 owners.get(o.parentId).add(o.pointLabel.index);
             });
-            order.forEach((o) => {
+            // Stand-ins first of all: what is kept in front of the real surfaces is placed by where they are now.
+            f.surfaces = [];
+            const fits = [];
+            const early = new Set(order.filter((o) => !o.parentId && (resolved.get(o.id)?.role === 'occluder' || o.type === 'area')));
+            [...early, ...order.filter((o) => !early.has(o))].forEach((o) => {
                 const a = S.adapters.get(o.id);
                 if (!a) return;
                 if (o.type === 'spline') a.knotOwners = owners.get(o.id) || null;
@@ -2532,7 +2538,11 @@ export default class Engine {
                 a.sync(o, resolved.get(o.id), f);
                 a.update(dt, f);
                 this.applyStretch(o, a, resolved.get(o.id));
+                if (a.onSurface) this.placeOnSurface(o, a, rig, f, fits);
+                if (a.isArea && rig?.isDepth) { rig.root.updateMatrixWorld(true); const s = a.surfaceNow(rig); if (s) f.surfaces.push(s); }
             });
+            if (rig?.isDepth) this.surfaceFits?.keepOnly(rig, fits);
+            this.surfacesNow = f.surfaces;
         }
         // Text, pictures and visualizers drawing nothing at all now (empty
         // words from a blank Text controller, say) are as good as hidden.
@@ -2552,6 +2562,7 @@ export default class Engine {
             || (!!rig.isDepth && this.programView && ofType('depthMap')?.visible === true);
         this.placeLights(S);
         this.placeSun(S, sunP, realSurface);
+        this.footageNow = footageTex;
         this.placeEmission(S, rig, ofType, realSurface, t);
         if (!sub) {
             this.syncHelpers(objects, resolved, S, takeTime);
@@ -3030,6 +3041,55 @@ export default class Engine {
     }
 
     /**
+     * Stand-in `a` (object `o`) on a depth take, moved onto the surface its
+     * outline is on in this frame (engine/surfaceFit.js), and that surface
+     * told to what keeps in front of it (`f.surfaces`). `keys`: the fits this
+     * frame asked for.
+     */
+    placeOnSurface(o, a, rig, f, keys) {
+        let v = null;
+        if (a.follows && rig?.isDepth && rig.codes) {
+            if (!this.surfaceFits) this.surfaceFits = new SurfaceFits(() => { this.dirty = true; });
+            rig.root.updateMatrixWorld(true);
+            const p = a.op;
+            const moved = (k) => !!o.links?.[k];
+            const still = !['posX', 'posY', 'posZ', 'rotX', 'rotY', 'rotZ', 'scale', 'stretchX', 'stretchY', 'stretchZ', 'width', 'height'].some(moved);
+            const w = Math.max(1e-6, p.width ?? 0.5);
+            const h = Math.max(1e-6, p.height ?? 0.5);
+            v = this.surfaceFits.at(rig, a.group, w, h, still);
+            keys.push(this.surfaceFits.last);
+            if (v) {
+                const cam = rig.camGroup.matrixWorld;
+                f.surfaces.push({ v, cam, inv: cam.clone().invert(), plane: a.group.matrixWorld.clone().invert().multiply(cam), w, h });
+            }
+        }
+        a.onSurface(v, rig?.camGroup?.matrixWorld || null);
+    }
+
+    /** A brightness to keep Lit area `id` under: well past most of it, where that means anything (1: nothing left out). */
+    areaBright(id) {
+        const a = this.adapterOf(id)?.adapter;
+        const b = a?.isArea ? a.brightness(this.footageNow) : null;
+        if (!b) return null;
+        const at = b.hi * 1.6 + 0.2;
+        return at < 0.7 ? Math.round(at * 100) / 100 : 1;
+    }
+
+    /** Once every stand-in's surface is known across the take (an export, before it draws). */
+    async surfacesReady(sceneId) {
+        const S = this.scenes.get(sceneId);
+        if (!S?.rig?.isDepth) return;
+        // (Asked for here as well: nothing may have been drawn of this scene yet.)
+        S.adapters.forEach((a, id) => {
+            const o = this.project.objects.find((x) => x.id === id);
+            if (o && a.follows) this.placeOnSurface(o, a, S.rig, { surfaces: [] }, []);
+            if (o && a.isArea) a.sync(o, o.params);
+        });
+        await this.surfaceFits?.ready();
+        await Promise.all([...S.adapters.values()].filter((a) => a.isArea).map((a) => a.ready()));
+    }
+
+    /**
      * The scene's Lights (engine/lightObject.js) this frame, for the light
      * list (placeEmission): `lightsNow`, as many as there are, and `lightCast`,
      * whether any casts shadows onto the footage (placeSun's catchers).
@@ -3086,6 +3146,9 @@ export default class Engine {
         const skip = [];
         const swapped = [];
         const pointDepth = [];
+        // (Not the gizmo: it reads its handles' own colours as it is placed, so theirs can't be swapped.)
+        const gizmo = this.gizmo?.visible ? this.gizmo : null;
+        if (gizmo) gizmo.visible = false;
         this.scene.traverseVisible((o) => {
             if (o.isLight) return;
             if (o.userData.handle || o.userData.frame2D || o.isLine || o.isSprite) { skip.push(o); return; }
@@ -3111,6 +3174,7 @@ export default class Engine {
         swapped.forEach(([o, m]) => { o.material = m; });
         skip.forEach((o) => { o.visible = true; });
         if (occ) occ.visible = occWas;
+        if (gizmo) gizmo.visible = true;
         cam.layers.mask = prevMask;
 
         // The lights in it: the Lights, and what emits (Emission.fogRows), strongest first.
@@ -3176,7 +3240,7 @@ export default class Engine {
                 });
             });
         }
-        const lit = em.update(this.lightsNow || [], sources, MAX_LIGHT_SHADOWS);
+        const lit = em.update(this.lightsNow || [], sources, MAX_LIGHT_SHADOWS, S && this.surfacesNow?.length ? (q) => inFront(this.surfacesNow, q) : null);
         this.lightShadows.place(lit.shadows);
         // Every material that takes light takes the list's (once anything has shone: until then none is compiled for it).
         if (S && em.any) {
@@ -3185,7 +3249,7 @@ export default class Engine {
         }
         // (Caught on the real scene's surfaces only while it is there: see placeSun.)
         const glow = lit.footage && real;
-        const how = { time, unit };
+        const how = { time, unit, footage: this.footageNow };
         // The scan's surface takes it where the mesh isn't drawn lit (hidden, or
         // scan-textured or flat): a lit mesh takes the light itself instead.
         if (rig?.mesh) {
@@ -3210,7 +3274,7 @@ export default class Engine {
             if (own) { rig.ensureSurface(); rig.glowCatcher.answer({ surfAdd: this.depthCatch?.add ?? 0 }, how); }
             rig.glowCatcher.visible = own;
         }
-        const ctx = { ...how, front: rig?.isDepth ? (mesh, p) => this.frontMask.of(rig, mesh, p) : null };
+        const ctx = { ...how, front: rig?.isDepth ? (mesh, p, v) => this.frontMask.of(rig, mesh, p, v) : null };
         S?.adapters.forEach((a) => a.setGlowCatch?.(glow, ctx));
     }
 
@@ -3556,6 +3620,8 @@ export default class Engine {
         // Points stand for the real scene too: with it not shown (a take's
         // points alone), what is at depth is behind them where they are.
         const pointDepth = [];
+        const gizmo = this.gizmo?.visible ? this.gizmo : null; // (left out, as in drawFog)
+        if (gizmo) gizmo.visible = false;
         this.scene.traverseVisible((o) => {
             const solidPoints = o.isPoints && !occ && !o.userData.frame2D
                 && (Array.isArray(o.material) ? o.material : [o.material]).filter((m) => m && m.depthWrite);
@@ -3575,6 +3641,7 @@ export default class Engine {
         skip.forEach((o) => { o.visible = true; });
         lot.forEach((o, i) => { o.layers.mask = masks[i]; });
         if (occ) occ.visible = occWas;
+        if (gizmo) gizmo.visible = true;
 
         // 2. This lot, against that (the other lot's left out).
         const others = all.filter((o) => !lot.includes(o));

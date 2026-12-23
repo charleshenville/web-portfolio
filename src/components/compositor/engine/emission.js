@@ -293,9 +293,10 @@ export class Emission {
      * emits ({ id, pos, col (rgb, linear, or null), count, strips, weight,
      * rows, level, matrixWorld, unit, p, object }). Writes the list; returns
      * { rows, footage (whether any lands on footage), shadows (what casts:
-     * LightShadows.place's) }.
+     * LightShadows.place's) }. `place(point)`: puts a light's place right
+     * (in front of the surface it is seen over: surfaceFit.js inFront).
      */
-    update(lights, sources, slotsMax) {
+    update(lights, sources, slotsMax, place = null) {
         const on = sources.map((s) => ({
             ...s,
             // How strong it is: its glow (or not), its Intensity, faded as it is.
@@ -317,7 +318,7 @@ export class Emission {
         const k = fair > BUDGET ? BUDGET / fair : 1;
         const rows = [];
         this.fogRows = [];
-        const V = (p, m) => new THREE.Vector3(p[0], p[1], p[2]).applyMatrix4(m);
+        const V = (p, m) => { const q = new THREE.Vector3(p[0], p[1], p[2]).applyMatrix4(m); return place ? place(q) : q; };
         lights.forEach((l) => {
             const color = [l.color.r, l.color.g, l.color.b];
             const row = {

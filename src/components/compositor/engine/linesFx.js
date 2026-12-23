@@ -88,6 +88,9 @@ export class SceneGBuffer {
         const swapped = [];
         const hidden = [];
         const deep = []; // at depth: drawn after the real scene's depth
+        // (Not the gizmo: it reads its handles' own colours as it is placed, so theirs can't be swapped.)
+        const gizmos = scene.children.filter((o) => o.isTransformControls && o.visible);
+        gizmos.forEach((o) => { o.visible = false; });
         scene.traverseVisible((o) => {
             if (o.userData.frame2D || o.isPoints || o.isLine || o.isSprite) { hidden.push(o); return; }
             if (!o.isMesh) return;
@@ -145,6 +148,7 @@ export class SceneGBuffer {
 
         swapped.forEach(([o, mat]) => { o.material = mat; });
         hidden.forEach((o) => { o.visible = true; });
+        gizmos.forEach((o) => { o.visible = true; });
         return this.rt.texture;
     }
 

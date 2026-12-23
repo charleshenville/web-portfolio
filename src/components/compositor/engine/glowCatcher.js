@@ -28,6 +28,7 @@
 import * as THREE from 'three';
 import { MESH_CUT } from '../../../lib/scanAssets/windows';
 import { LIGHT_LIST_GLSL, lightListUniforms } from './lighting';
+import { fitDisparity } from './surfaceFit';
 
 /** The stencil bit each kind of catcher marks a pixel with (catchOnce). */
 export const CATCH_BIT = { shadow: 1, glow: 2, shine: 4 };
@@ -81,7 +82,15 @@ export const SURFACE_DEFAULTS = {
 const VERT = /* glsl */ `
 varying vec3 vEmitW;
 varying vec4 vWinCutClip;
+#ifdef AREA
+varying vec2 vAreaUv;
+varying vec3 vAreaN;
+#endif
 void main() {
+#ifdef AREA
+    vAreaUv = uv;
+    vAreaN = mat3(modelMatrix) * normal;
+#endif
     vec4 w = modelMatrix * vec4(position, 1.0);
     vEmitW = w.xyz;
     gl_Position = projectionMatrix * viewMatrix * w;
@@ -110,21 +119,63 @@ uniform vec4 uFit;
 varying vec3 vEmitW;
 varying vec4 vWinCutClip;
 
-float footDisp(vec2 uv) { return 1.0 / max(1e-4, texture2D(tFoot, uv).r); }
-// 1 where the surface itself is what the footage shows, 0 where something stands in front of it.
+#ifdef AREA
+// A Lit area (litArea.js): what of the picture it is, its edge, and which of the footage's brightnesses it leaves out.
+uniform sampler2D tMask;
+uniform sampler2D tFootage;
+uniform float uEdge;
+uniform float uSoft;
+uniform float uDark;
+uniform float uBright;
+varying vec2 vAreaUv;
+varying vec3 vAreaN;
+float areaMask() {
+    float m = texture2D(tMask, vAreaUv).r - uEdge;
+    float k = smoothstep(0.5 - 0.5 * uSoft, 0.5 + 0.5 * uSoft, m);
+    if (uDark > 0.0 || uBright < 0.999) {
+        // (Its uv counts rows from the top; the footage's from the bottom.)
+        vec3 f = texture2D(tFootage, vec2(vAreaUv.x, 1.0 - vAreaUv.y)).rgb;
+        float y = sqrt(max(dot(f, vec3(0.2126, 0.7152, 0.0722)), 0.0));
+        if (uBright < 0.999) k *= 1.0 - smoothstep(uBright, uBright * 1.7 + 0.05, y);
+        if (uDark > 0.0) k *= smoothstep(uDark - 0.05, uDark, y);
+    }
+    return k;
+}
+#endif
+
+float footDisp(ivec2 at) {
+    ivec2 res = ivec2(uFootRes);
+    return 1.0 / max(1e-4, texelFetch(tFoot, clamp(at, ivec2(0), res - 1), 0).r);
+}
+// 1 where the surface itself is what the footage shows, 0 where something stands in front of it, or it isn't there.
 float frontMask() {
     vec3 q = (uToFoot * vec4(vEmitW, 1.0)).xyz;
     if (q.z > -1e-4) return 1.0;
     vec2 ray = q.xy / -q.z;
     vec2 uv = vec2(ray.x * uFootLens.x + uFootLens.z, ray.y * uFootLens.y + uFootLens.w);
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 1.0;
-    vec2 px = 1.0 / uFootRes;
-    // The nearest thing about here: the depth's edges are a pixel or so inside the footage's.
-    float d = max(footDisp(uv), max(max(footDisp(uv + vec2(px.x, 0.0)), footDisp(uv - vec2(px.x, 0.0))),
-        max(footDisp(uv + vec2(0.0, px.y)), footDisp(uv - vec2(0.0, px.y)))));
     float own = uFit.w > 0.5 ? uFit.x / -q.z : uFit.x + uFit.y * ray.x + uFit.z * ray.y;
     if (own <= 0.0) return 1.0;
-    return 1.0 - smoothstep(uFrontTol, uFrontTol * 1.6 + 0.02, d / own - 1.0);
+    // Each of the depth's pixels about here says whether it is the surface: not where it is nearer
+    // (something stands in front), nor well behind it (the outline goes past the surface's own edge).
+    // Blended across them, or its edge would show their steps, and drawn in a little: the depth's
+    // edges are a pixel or so off the footage's.
+    vec2 g = uv * uFootRes - 0.5;
+    ivec2 at = ivec2(floor(g + 0.5));
+    float sum = 0.0;
+    float all = 0.0;
+    for (int j = -2; j <= 2; j++) {
+        for (int i = -2; i <= 2; i++) {
+            vec2 o = vec2(at + ivec2(i, j)) - g;
+            float w = max(0.0, 1.0 - dot(o, o) / 5.0);
+            float d = footDisp(at + ivec2(i, j));
+            float on = (1.0 - smoothstep(uFrontTol, uFrontTol * 1.6 + 0.02, d / own - 1.0))
+                * (1.0 - smoothstep(uFrontTol * 1.5, uFrontTol * 2.4 + 0.03, own / max(d, 1e-5) - 1.0));
+            sum += w * on;
+            all += w;
+        }
+    }
+    return smoothstep(0.45, 0.95, sum / max(all, 1e-5));
 }
 
 float hash12(vec2 p) {
@@ -167,10 +218,17 @@ void main() {
     float cl = length(c);
     if (!(cl > 1e-12)) { gl_FragColor = vec4(0.0); return; }
     vec3 n = c / cl;
+#ifdef AREA
+    n = normalize(vAreaN);
+#endif
     vec3 V = isOrthographic ? vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]) : normalize(cameraPosition - vEmitW);
     // The side of it that is seen is the side that is lit.
     if (dot(n, V) < 0.0) n = -n;
     float open = 1.0;
+#ifdef AREA
+    open = areaMask();
+    if (open < 0.004) discard;
+#endif
 #ifdef FRONT
     // (What stands in front is left to whatever else catches there: the depth's own surface, for one.)
     open = frontMask();
@@ -265,15 +323,18 @@ function catcherMaterial(shared, add) {
  * A glow catcher for `geometry`. Its `answer(p, { time, unit })` sets what
  * kind of surface it is (SURFACE_DEFAULTS' keys), `front(mask)` what stands in
  * front of it (FrontMask.of, or null). `under`: the scan's or the depth's own,
- * which takes what no stand-in covers.
+ * which takes what no stand-in covers. `area`: a Lit area's (litArea.js), its
+ * part of the picture given by `areaUniforms`.
  */
-export function makeGlowCatcher(geometry, { under = false } = {}) {
+export function makeGlowCatcher(geometry, { under = false, area = false } = {}) {
     const v = (x) => ({ value: x });
     const u = {
         uLit: v(1), uAdd: v(0), uReflect: v(0), uFacing: v(0.04), uRough: v(0.5), uRipple: v(0), uRipSize: v(0.45), uTime: v(0),
         uFrontTol: v(0.3), tFoot: v(null), uFootRes: v(new THREE.Vector2(1, 1)), uToFoot: v(new THREE.Matrix4()),
         uFootLens: v(new THREE.Vector4()), uFit: v(new THREE.Vector4()),
     };
+    const a = area ? { tMask: v(null), tFootage: v(null), uEdge: v(0), uSoft: v(0.35), uDark: v(0), uBright: v(1) } : null;
+    if (a) Object.assign(u, a);
     const m = catchOnce(catcherMaterial(u, false), CATCH_BIT.glow);
     const mesh = new THREE.Mesh(geometry, m);
     mesh.frustumCulled = false;
@@ -288,6 +349,7 @@ export function makeGlowCatcher(geometry, { under = false } = {}) {
     shine.raycast = () => {};
     shine.layers = mesh.layers;
     mesh.add(shine);
+    if (a) { m.defines.AREA = ''; shine.material.defines.AREA = ''; mesh.areaUniforms = a; }
     let geo = geometry;
     Object.defineProperty(mesh, 'geometry', {
         get: () => geo,
@@ -334,63 +396,35 @@ export function makeGlowCatcher(geometry, { under = false } = {}) {
 const _m = new THREE.Matrix4();
 const _v = new THREE.Vector3();
 
-/** The robust linear fit w0 + w1 x + w2 y to rows [x, y, d] (iteratively reweighted, what is far off counting for little), or null. */
-export function fitDisparity(rows, rounds = 10) {
-    if (rows.length < 24) return null;
-    let w = null;
-    let f = null;
-    for (let it = 0; it < rounds; it++) {
-        let a = 0; let b = 0; let c = 0; let d = 0; let e = 0; let g = 0; let p = 0; let q = 0; let r = 0;
-        for (let i = 0; i < rows.length; i++) {
-            const k = w ? w[i] : 1;
-            const [x, y, z] = rows[i];
-            a += k; b += k * x; c += k * y; d += k * x * x; e += k * x * y; g += k * y * y; p += k * z; q += k * x * z; r += k * y * z;
-        }
-        const det = a * (d * g - e * e) - b * (b * g - e * c) + c * (b * e - d * c);
-        if (!(Math.abs(det) > 1e-18)) return f;
-        f = [
-            (p * (d * g - e * e) - b * (q * g - e * r) + c * (q * e - d * r)) / det,
-            (a * (q * g - e * r) - p * (b * g - e * c) + c * (b * r - q * c)) / det,
-            (a * (d * r - q * e) - b * (b * r - q * c) + p * (b * e - d * c)) / det,
-        ];
-        const [f0, f1, f2] = f;
-        const res = rows.map(([x, y, z]) => z / Math.max(1e-5, f0 + f1 * x + f2 * y) - 1);
-        const mid = res.map(Math.abs).sort((x, y) => x - y)[res.length >> 1];
-        const s = Math.max(0.01, 3 * mid);
-        // What is nearer than the surface (something in front) is trusted less than what is behind it.
-        w = res.map((x) => { const k = x / (x > 0 ? s * 0.7 : s); return 1 / (1 + k * k); });
-    }
-    return f;
-}
-
 /** What stands in front of depth take `rig`'s stand-ins: each one's place in the take's depth, worked out once a depth frame. */
 export class FrontMask {
     constructor() { this.cache = new WeakMap(); }
 
     /**
-     * For stand-in `mesh` (world placed) of shape `p`: { map, res, toFoot, lens, fit, tol },
+     * For stand-in `mesh` (world placed) of shape `p`, on surface `v` (surfaceFit.js) if that is known: { map, res, toFoot, lens, fit, tol },
      * or null (no depth yet, or too little of it in the take's view to tell).
      */
-    of(rig, mesh, p) {
+    of(rig, mesh, p, v = null) {
         if (!rig?.isDepth || !rig.codes || p.frontOn === false) return null;
         if (!rig.ensureSurface()) return null;
         const S = rig.surf;
         const I = rig.intrinsics();
-        const key = `${S.key}|${mesh.geometry.uuid}|${mesh.matrixWorld.elements.map((x) => x.toFixed(4)).join()}|${rig.camGroup.matrixWorld.elements.map((x) => x.toFixed(4)).join()}`;
+        const key = `${v ? 'on' : 'own'}|${S.key}|${mesh.geometry.uuid}|${mesh.matrixWorld.elements.map((x) => x.toFixed(4)).join()}|${rig.camGroup.matrixWorld.elements.map((x) => x.toFixed(4)).join()}`;
         let c = this.cache.get(mesh);
         if (!c || c.key !== key) {
             const toFoot = new THREE.Matrix4().copy(rig.camGroup.matrixWorld).invert();
-            c = { key, toFoot, fit: this.fit(S, I, _m.multiplyMatrices(toFoot, mesh.matrixWorld), mesh.geometry, p, rig) };
+            c = { key, toFoot, fit: v ? null : this.fit(S, I, _m.multiplyMatrices(toFoot, mesh.matrixWorld), mesh.geometry, p, rig) };
             this.cache.set(mesh, c);
         }
-        if (!c.fit) return null;
+        const fit = v ? _fit.set(-v.z, v.x, v.y, 0) : c.fit;
+        if (!fit) return null;
         return {
             map: rig.footDepth(),
             res: _res.set(rig.W, rig.H),
             toFoot: c.toFoot,
             // A ray (x / -z, y / -z) to the map's uv, whose rows are bottom-up.
             lens: _lens.set(I.fx / I.width, I.fy / I.height, I.cx / I.width, 1 - I.cy / I.height),
-            fit: c.fit,
+            fit,
             tol: fin(p.frontTol, 0.3),
         };
     }
@@ -424,8 +458,8 @@ export class FrontMask {
                     rows.push([x, y, 1 / z]);
                 }
             }
-            const f = fitDisparity(rows);
-            return f ? new THREE.Vector4(f[0], f[1], f[2], 0) : null;
+            const got = fitDisparity(rows);
+            return got ? new THREE.Vector4(got.f[0], got.f[1], got.f[2], 0) : null;
         }
         // Another shape: how much nearer or farther than it is placed the depth says it is, over all of it.
         const pos = geometry.getAttribute('position');
@@ -451,3 +485,4 @@ export class FrontMask {
 }
 const _res = new THREE.Vector2();
 const _lens = new THREE.Vector4();
+const _fit = new THREE.Vector4();

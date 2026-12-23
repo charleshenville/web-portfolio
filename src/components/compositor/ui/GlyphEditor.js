@@ -31,6 +31,7 @@ import {
     rasterFit, rasterSet, fontReady, PRINTABLE,
 } from '../engine/glyphRaster';
 import { FONTS } from '../engine/textObject';
+import { ownsKey } from './keys';
 import styles from '../compositor.module.css';
 
 const INK = '#ecebe6';
@@ -307,8 +308,7 @@ export default function GlyphEditor({
     const onKey = (e) => {
         e.stopPropagation();
         if (e.key === 'Escape') { onClose(); return; }
-        const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName);
-        if (typing) return;
+        if (ownsKey(e)) return;
         const mod = e.metaKey || e.ctrlKey;
         if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) doRedo(); else doUndo(); return; }
         if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); return; }
@@ -422,7 +422,7 @@ export default function GlyphEditor({
     const dialog = (
         <div className={styles.modal} onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
             {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
-            <div ref={rootRef} tabIndex={0} className={`${styles.dialog} ${styles.glyphDialog}`} onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
+            <div ref={rootRef} data-own-keys="" tabIndex={0} className={`${styles.dialog} ${styles.glyphDialog}`} onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
                 <div className={styles.glyphHead}>
                     <h2 className={styles.dialogTitle} style={{ margin: 0 }}>Glyph library</h2>
                     <span className={styles.hint} style={{ margin: 0 }}>

@@ -172,6 +172,23 @@ engine/     three.js and media, no React
                   plane's disparity is linear across the picture, so a robust fit of the depth inside its outline
                   finds the surface even where the plane isn't quite on it, and what is nearer is something else.
                   Its shaders only `discard` where they must: without, hidden layers of a scan cost nothing
+  surfaceFit.js   A stand-in plane on a depth take, kept on the real surface (Follow the surface): its depth and the
+                  camera's solve drift apart along a take, so no fixed plane stays right. Each frame the plane is moved
+                  onto what its outline is over in that frame's depth (its outline in the picture kept), from fits of
+                  the whole take smoothed over about half a second, so a frame is the same however it is reached.
+                  Engine.placeOnSurface does it before anything else is placed; a swarm keeps its glyphs in front of
+                  those surfaces (Keep in front of surfaces: along the camera's ray, so nothing moves in the picture),
+                  and up to 40 of them each light from where they are. What it hides is never nearer than the plane as
+                  laid, and what shines from just behind it lights from just in front (inFront)
+  (ui/keys.js     Whose a key press is: the focused control's, an open dialog's or menu's, or the editor's. Every key
+                  handler asks it. Esc closes what is open, else ends the mode that is on. New hooks for modes go in
+                  ui/ModeWatch.js: one added to Compositor.js makes a live update drop the open project)
+  litArea.js      A Lit area: a real surface in a depth take's footage, clicked in the picture (sceneFitTool.js kind
+                  'area'), that takes the light. litRegion.js finds what of each frame it is from that frame's own depth
+                  (a joined region near one smooth, maybe bowed, patch of disparity) and follows it both ways from the
+                  click, so nothing depends on the camera's solve and there is no plane to line up. Drawn as a sheet in
+                  the frame's camera with the region as a soft mask, lit as a glow catcher (its AREA). Brightness limits
+                  keep it off what is lit already; learnt from the click (Engine.areaBright)
   lightObject.js  a Light: a point light where it is (colour, intensity, Range, Falloff, a bulb drawn in the render,
                   its glow in fog): a row of the light list like any emitter's, so it lights objects and footage alike,
                   as many as you like (four shadows in a scene, emitters' included). The Sun can be hidden (no light or shadows, Sky fill
@@ -241,6 +258,11 @@ Versions: `model/version.js` is the compositor's (the site's package.json, a git
 project looks like changes. A project keeps the ones it was saved in (`savedIn`, shown in Open project). To see one
 as it was: `git checkout v1.7.0`. New parameters are added beside old ones, never in their place, so an older version
 still opens the file. v1.7.0 is the last with the original lighting (migrateLighting brings its files over).
+
+- ui/Finder.js   the inspector's search (`/`), and a long group's own: it hides the rows on screen that don't match
+  what is typed (model/find.js: every word, anywhere; failing that, near misses), so a new panel is searchable as long
+  as its settings are `styles.row` with a `styles.rowLabel`. Settings that aren't showing are named, with what shows
+  them (schema.js shownBy). The Add menus and the link menu search with the same matcher
 
 Rules of the road:
 

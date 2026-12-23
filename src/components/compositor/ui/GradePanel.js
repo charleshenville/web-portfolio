@@ -19,10 +19,12 @@ import {
 } from 'lucide-react';
 import { ParamRow } from './Params';
 import { useComp } from './context';
+import { holdEscape } from './keys';
 import {
     GRADE_SECTIONS, CURVE_CHANNELS, curvePoints, curveFn, sectionChanged,
 } from '../../../lib/gradeParams';
 import { rgbToHsv, hsvToRgb, rgbToHex } from '../../ui/ColorPicker';
+import { useFinding } from './Finder';
 import styles from '../compositor.module.css';
 
 // The grade last copied (Copy), to paste onto another.
@@ -328,7 +330,9 @@ function usePicker(owner, onPick) {
         if (!canvas) return;
         const was = canvas.style.cursor;
         canvas.style.cursor = 'crosshair';
+        const letGo = holdEscape();
         const done = () => {
+            letGo();
             canvas.style.cursor = was;
             window.removeEventListener('pointerdown', down, true);
             window.removeEventListener('keydown', key, true);
@@ -449,6 +453,7 @@ export default function GradePanel({
     const [part, setPart0] = useState(() => lastPart.get(owner) || 'basic');
     const setPart = (p) => { lastPart.set(owner, p); setPart0(p); };
     const [, bump] = useState(0);
+    const finding = useFinding();
     const shown = defs.filter((d) => !d.when || d.when(values));
     const top = shown.filter((d) => !d.section);
     const graded = shown.filter((d) => d.section);
@@ -463,7 +468,8 @@ export default function GradePanel({
             onCommit={commit}
         />
     );
-    if (!graded.length) return <>{top.map(row)}</>;
+    // Searched, its tabs' settings are all there at once.
+    if (!graded.length || finding) return <>{shown.map(row)}</>;
     const parts = GRADE_SECTIONS.filter(([id]) => graded.some((d) => d.section === id));
     const cur = parts.some(([id]) => id === part) ? part : parts[0][0];
     const gradeKeys = defs.filter((d) => d.section).map((d) => d.key);

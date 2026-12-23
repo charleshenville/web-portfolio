@@ -269,7 +269,10 @@
     color: #fff;
     font-size: 10px;
     letter-spacing: 0.06em;
-    pointer-events: none;
+    border: 0;
+    font-family: inherit;
+    cursor: pointer;
+    z-index: 5;
 }
 
 /* ---- Sidebar ---- */
@@ -551,6 +554,81 @@ button.tempoTag:hover {
 
 .group {
     border-bottom: 1px solid var(--line);
+}
+
+/* The inspector's search (ui/Finder.js): the whole panel's stays at its top, the
+   name of what is selected under it; a long group has one of its own. */
+.finder {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    margin: 2px 0 8px;
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    color: var(--faint);
+}
+
+.finder:focus-within {
+    border-color: var(--line-strong);
+    color: var(--fg);
+}
+
+.finder input {
+    flex: 1;
+    min-width: 0;
+    background: none;
+    border: none;
+    outline: none;
+    color: var(--fg);
+    font: inherit;
+}
+
+.finder input::placeholder {
+    color: var(--faint);
+}
+
+.finder button {
+    display: inline-flex;
+    padding: 2px;
+    background: none;
+    border: none;
+    color: var(--dim);
+    cursor: pointer;
+}
+
+.finderWhole {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    height: 30px;
+    margin: 0;
+    padding: 0 10px;
+    border-width: 0 0 1px;
+}
+
+.finderBody .insHead {
+    top: 30px;
+}
+
+.finderNote {
+    margin: 0;
+    padding: 10px;
+    color: var(--dim);
+    line-height: 1.5;
+}
+
+.finderOff {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0 10px;
+    padding: 3px 0;
+}
+
+[data-hide] {
+    display: none !important;
 }
 
 .groupHead {

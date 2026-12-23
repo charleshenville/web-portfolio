@@ -16,6 +16,7 @@ import { projectTempo } from '../model/tempo';
 import { useComp, useTick } from './context';
 import { ScriptMark } from './Scripts';
 import ColorPicker, { isPickerEvent } from '../../ui/ColorPicker';
+import { find } from '../model/find';
 import styles from '../compositor.module.css';
 
 // A number as it is: at least the step's decimals, and as many more as the
@@ -103,9 +104,7 @@ export function LinkMenu({ at, def, value, link, onLink, onReset, onClose }) {
     // nothing is linked yet, since picking one is what the menu is for.
     const [listOpen, setListOpen] = useState(!link);
     const [filter, setFilter] = useState('');
-    const shown = filter.trim()
-        ? controllers.filter((c) => `${c.name} ${CONTROLLER_TYPES[c.type]?.label || ''}`.toLowerCase().includes(filter.trim().toLowerCase()))
-        : controllers;
+    const shown = find(controllers, filter, (c) => `${c.name} ${CONTROLLER_TYPES[c.type]?.label || ''}`);
 
     useLayoutEffect(() => {
         const el = ref.current;
@@ -436,7 +435,7 @@ export function ParamRow({
     }
 
     return (
-        <div className={`${styles.row} ${linked ? styles.rowLinked : ''}`} onContextMenu={onContext} title={linked ? `Linked to ${ctrl.name} · right-click to change` : 'Right-click to link to a controller'}>
+        <div data-key={def.key} className={`${styles.row} ${linked ? styles.rowLinked : ''}`} onContextMenu={onContext} title={linked ? `Linked to ${ctrl.name} · right-click to change` : 'Right-click to link to a controller'}>
             <span className={styles.rowLabel}>
                 {linked && <span className={styles.linkDot} style={{ background: ctrl.color }} />}
                 {def.label}

@@ -47,6 +47,7 @@ import StudioAdapter from './studioAdapter';
 import BulbObject from '../../bulbs/engine/BulbObject';
 import TreeObject from '../../fractalizer/engine/TreeObject';
 import LightAdapter from './lightObject';
+import LitAreaAdapter from './litArea';
 import { FogAdapter } from './fog';
 import GlyphAdapter from './glyphObject';
 import { isTemplate, fillTemplate, formatValue } from '../model/expr';
@@ -691,6 +692,7 @@ export function makeAdapter(obj, parent, ctx) {
         case 'bulb': return new StudioAdapter(obj, parent, (host) => new BulbObject(host.shared));
         case 'fractalTree': return new StudioAdapter(obj, parent, (host) => new TreeObject(host));
         case 'light': return new LightAdapter(obj, parent);
+        case 'area': return new LitAreaAdapter(obj, parent, ctx);
         case 'fog': return new FogAdapter(obj, parent);
         case 'glyph':
         case 'glyphSwarm': return new GlyphAdapter(obj, parent, ctx);

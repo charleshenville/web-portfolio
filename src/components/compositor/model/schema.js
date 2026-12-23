@@ -611,6 +611,18 @@ const shapeSolid = (p) => p.role !== 'occluder';
 const SURFACE_KINDS = [['matte', 'Matte (walls, ground)'], ['water', 'Water'], ['wet', 'Wet or glossy'], ['metal', 'Metal']];
 const catching = (p) => p.catchGlow !== false;
 const mirrors = (p) => catching(p) && p.surfReflect > 0;
+// How a real surface takes the light (engine/glowCatcher.js), a stand-in's and a Lit area's.
+const SURFACE_PARAMS = [
+    select('surfKind', 'It is', SURFACE_KINDS, 'matte', { when: catching }),
+    num('surfLit', 'Takes light', 0, 4, 0.01, SURFACE_DEFAULTS.surfLit, { when: catching }),
+    num('surfAdd', 'Added glow', 0, 2, 0.01, SURFACE_DEFAULTS.surfAdd, { when: catching }),
+    num('surfReflect', 'Reflects', 0, 10, 0.01, SURFACE_DEFAULTS.surfReflect, { when: catching, swing: 1 }),
+    num('surfFacing', 'Head-on', 0, 1, 0.01, SURFACE_DEFAULTS.surfFacing, { when: mirrors }),
+    num('surfRough', 'Blur', 0, 1, 0.01, SURFACE_DEFAULTS.surfRough, { when: mirrors }),
+    num('surfRipple', 'Ripples', 0, 2, 0.01, SURFACE_DEFAULTS.surfRipple, { when: mirrors }),
+    num('surfRippleSize', 'Ripple size', 0.01, 10, 0.01, SURFACE_DEFAULTS.surfRippleSize, { when: (p) => mirrors(p) && p.surfRipple > 0 }),
+    num('surfRippleSpeed', 'Ripple speed', 0, 5, 0.01, SURFACE_DEFAULTS.surfRippleSpeed, { when: (p) => mirrors(p) && p.surfRipple > 0 }),
+];
 
 /** The groups that say how a curve is drawn; `v` is its parameter's name (t or u). */
 function curveLookGroups(v) {
@@ -1942,8 +1954,9 @@ export const OBJECT_TYPES = {
             {
                 title: 'Stand-in',
                 when: (p) => !shapeSolid(p),
-                hint: 'Draws nothing, but nothing behind it shows through, just as with the scan. Put it where the scan’s mesh is wrong or missing. Windows and text that hide behind the scan hide behind it too.',
+                hint: 'Draws nothing, but nothing behind it shows through, just as with the scan. Put it where the scan’s mesh is wrong or missing. Windows and text that hide behind the scan hide behind it too. On a depth take, Follow the surface keeps a plane on what it was laid over: its outline says where to look, and each frame it is moved onto the surface there in the footage\u2019s depth (smoothed over the take), so in Orbit it isn\u2019t quite where its gizmo is.',
                 params: [
+                    bool('followDepth', 'Follow the surface (depth takes)', false, { when: (p) => p.shape === 'plane' }),
                     bool('catchShadows', 'Catches shadows', false),
                     bool('windowCut', 'Cut by windows that cut the scan', true),
                     bool('showGuide', 'Outline while editing', true, { rebuilds: true }),
@@ -1952,23 +1965,46 @@ export const OBJECT_TYPES = {
             {
                 title: 'Surface',
                 when: (p) => !shapeSolid(p),
-                hint: 'What the real surface is, so what the scene’s light does to it. Picking one sets the rest. Takes light brightens the footage; Added glow lays the light’s own colour on it, however dark; Reflects mirrors it (Head-on: how much is left looking straight at it). Skip what’s in front uses the take’s depth to keep light off what stands before it; raise Tolerance if it leaves holes.',
+                hint: 'What the real surface is, so what the scene’s light does to it. Picking one sets the rest. Takes light brightens the footage; Added glow lays the light’s own colour on it, however dark; Reflects mirrors it (Head-on: how much is left looking straight at it). Only where it shows uses the take’s depth to keep light off what stands before it, or past its edge; raise Tolerance if it leaves holes.',
                 params: [
                     bool('catchGlow', 'Takes the light', true),
-                    select('surfKind', 'It is', SURFACE_KINDS, 'matte', { when: catching }),
-                    num('surfLit', 'Takes light', 0, 4, 0.01, SURFACE_DEFAULTS.surfLit, { when: catching }),
-                    num('surfAdd', 'Added glow', 0, 2, 0.01, SURFACE_DEFAULTS.surfAdd, { when: catching }),
-                    num('surfReflect', 'Reflects', 0, 10, 0.01, SURFACE_DEFAULTS.surfReflect, { when: catching, swing: 1 }),
-                    num('surfFacing', 'Head-on', 0, 1, 0.01, SURFACE_DEFAULTS.surfFacing, { when: mirrors }),
-                    num('surfRough', 'Blur', 0, 1, 0.01, SURFACE_DEFAULTS.surfRough, { when: mirrors }),
-                    num('surfRipple', 'Ripples', 0, 2, 0.01, SURFACE_DEFAULTS.surfRipple, { when: mirrors }),
-                    num('surfRippleSize', 'Ripple size', 0.01, 10, 0.01, SURFACE_DEFAULTS.surfRippleSize, { when: (p) => mirrors(p) && p.surfRipple > 0 }),
-                    num('surfRippleSpeed', 'Ripple speed', 0, 5, 0.01, SURFACE_DEFAULTS.surfRippleSpeed, { when: (p) => mirrors(p) && p.surfRipple > 0 }),
-                    bool('frontOn', 'Skip what’s in front (depth takes)', true, { when: catching }),
+                    ...SURFACE_PARAMS,
+                    bool('frontOn', 'Only where it shows (depth takes)', true, { when: catching }),
                     num('frontTol', 'Tolerance', 0.02, 1, 0.01, SURFACE_DEFAULTS.frontTol, { when: (p) => catching(p) && p.frontOn !== false }),
                 ],
             },
             { ...EMIT_GROUP, when: shapeSolid, hint: `Its surface lights what is near it, in its colour. ${EMIT_HINT}` },
+        ],
+    },
+
+    // A real surface in a depth take's footage that takes the scene's light
+    // (engine/litArea.js): clicked in the picture, found and followed from
+    // the depth. No plane, nothing to line up.
+    area: {
+        label: 'Lit area',
+        category: 'placed',
+        defaults: { visible: true, areaU: 0.5, areaV: 0.5, areaF: 0 },
+        groups: [
+            {
+                title: 'Area',
+                custom: 'litArea',
+                hint: 'A surface in the footage, found from where you clicked and followed through the take. Reaches is how far from one smooth surface it may stray: lower if it spills onto something else, higher if it stops short. Stop at ends it a distance from the camera: water, at its far bank. Edges lets it out or draws it in. Leave out brighter (or darker) than keeps light off parts of the picture by how bright they are, for an edge as sharp as the footage.',
+                params: [
+                    VISIBLE,
+                    num('areaBand', 'Reaches', 0.01, 0.5, 0.005, 0.14, { rebuilds: true }),
+                    num('areaFar', 'Stop at (m away, 0 off)', 0, 200, 0.5, 0, { rebuilds: true }),
+                    num('areaGrow', 'Edges', -5, 5, 0.1, 0),
+                    num('areaSoft', 'Edge softness', 0.02, 1, 0.01, 0.35),
+                    num('areaBright', 'Leave out brighter than', 0, 1, 0.01, 1),
+                    num('areaDark', 'Leave out darker than', 0, 1, 0.01, 0),
+                    bool('showGuide', 'Outline while selected', true),
+                ],
+            },
+            {
+                title: 'Surface',
+                hint: 'What the real surface is, so what the scene\u2019s light does to it. Picking one sets the rest. Takes light brightens the footage; Added glow lays the light\u2019s own colour on it, however dark; Reflects mirrors it (Head-on: how much is left looking straight at it).',
+                params: [bool('catchGlow', 'Takes the light', true), ...SURFACE_PARAMS],
+            },
         ],
     },
 
@@ -2059,6 +2095,8 @@ export const OBJECT_TYPES = {
                     num('sphereR', 'Radius', 0, 100, 0.01, 1, { when: (p) => p.source === 'sphere' }),
                     bool('shell', 'On its surface only', false, { when: (p) => p.source === 'sphere' }),
                     num('seed', 'Shuffle', 0, 999, 1, 0),
+                    // (engine/glyphObject.js clearOf: along the camera's ray, so in the picture nothing moves.)
+                    bool('keepFront', 'Keep in front of surfaces', true),
                 ],
             },
             {
@@ -3428,7 +3466,7 @@ export const isPatchType = (type) => type === 'text' || type === 'image' || type
 
 /** What the Add menu offers, by section. */
 export const ADDABLE = {
-    placed: ['cloud', 'curve', 'equation', 'spline', 'soundSpline', 'manifold', 'bulb', 'fractalTree', 'glyph', 'glyphSwarm', 'protagonist', 'sackboy', 'cat', 'prop', 'model', 'shape', 'window', 'text', 'image', 'meter', 'light', 'fog'],
+    placed: ['cloud', 'curve', 'equation', 'spline', 'soundSpline', 'manifold', 'bulb', 'fractalTree', 'glyph', 'glyphSwarm', 'protagonist', 'sackboy', 'cat', 'prop', 'model', 'shape', 'window', 'text', 'image', 'meter', 'light', 'fog', 'area'],
     camera: ['camera'],
     effect: ['glow', 'haze', 'grade', 'grain', 'flare', 'distort', 'chromatic', 'motionblur', 'quadtree', 'pixelsort', 'blobs', 'lines'],
 };
@@ -3516,6 +3554,31 @@ export function paramDefs(type) {
 export function paramEffects(type, key, v, p = {}, links = {}) {
     if (key === 'surfKind' && SURFACES[v]) return { ...SURFACES[v] };
     if (key === 'emitOn' && v && p.emitFrom !== 'own' && glowing(p) && !(p.glow > 0) && !links.glow) return { glow: 1 };
+    return null;
+}
+
+/**
+ * What would show setting `d` (in group `g`) of an object of `type`, off as
+ * its parameters `p` are: the first other setting to change and what to, the
+ * same group's looked at first, as { label, to }, or null when it takes more
+ * than one.
+ */
+export function shownBy(type, g, d, p) {
+    const on = (q) => (!g.when || g.when(q)) && (!d.when || d.when(q));
+    const all = [...paramDefs(type).values()];
+    const mine = new Set((g.params || []).map((x) => x.key));
+    const tries = (x) => {
+        if (x.type === 'bool') return [[!p[x.key], !p[x.key] ? 'on' : 'off']];
+        if (x.type === 'select') return x.options.filter(([v]) => v !== p[x.key]);
+        if (x.type === 'number') return [[x.max, 'more'], [x.min, 'less']];
+        return [];
+    };
+    for (const x of [...all.filter((q) => mine.has(q.key)), ...all.filter((q) => !mine.has(q.key))]) {
+        if (x.key === d.key) continue;
+        for (const [v, name] of tries(x)) {
+            if (on({ ...p, [x.key]: v, ...paramEffects(type, x.key, v, p) })) return { label: x.label, to: name };
+        }
+    }
     return null;
 }
 
