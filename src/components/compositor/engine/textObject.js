@@ -21,6 +21,7 @@ import { frameAt } from './pictures';
 import { surfaceIndex, wrapPatch } from './surfaceWrap';
 import { drawMeter, meterKey } from './meters';
 import { glassMaterial, setGlass } from './glass';
+import { applySurface } from './surfaceLook';
 
 const SURF_PARTS = 8;
 const posIds = new WeakMap(); // a scan's position array -> a number, for cache keys
@@ -84,6 +85,7 @@ export function patchMove(c, p) {
 // surface come through it, as paint on that surface would show them.
 const SURF_VERT_HEAD = 'attribute vec2 scanUv;\nattribute float scanPart;\nvarying vec2 vScanUv;\nvarying float vScanPart;\n';
 const SURF_FRAG_HEAD = `
+#ifdef SURF
 uniform float surfOn;
 uniform float surfAmount;
 uniform float surfLight;
@@ -95,14 +97,18 @@ vec4 surfSample() {
     float k = floor(vScanPart + 0.5);
 ${Array.from({ length: SURF_PARTS - 1 }, (_, i) => `    if (k < ${i}.5) return texture2D(surfMap${i}, vScanUv);`).join('\n')}
     return texture2D(surfMap${SURF_PARTS - 1}, vScanUv);
-}`;
+}
+#endif`;
 const SURF_APPLY = `
+#ifdef SURF
 if (surfOn > 0.5) {
     vec4 surf = surfSample();
     float surfLum = dot(surf.rgb, vec3(0.2126, 0.7152, 0.0722));
     vec3 surfLit = mix(vec3(surfLum), surf.rgb, surfTint) * surfLight;
     diffuseColor.rgb *= mix(vec3(1.0), surfLit, surfAmount);
-}`;
+}
+#endif
+`;
 
 export const FONTS = [
     ['grotesk', 'Inter Tight (site)', "'Inter Tight', 'Helvetica Neue', Helvetica, Arial, sans-serif"],
@@ -250,7 +256,7 @@ export default class TextObject {
         this.tex.colorSpace = THREE.SRGBColorSpace;
         this.tex.anisotropy = 4;
         this.basic = new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, side: THREE.DoubleSide, alphaTest: 0.01 });
-        this.lit = new THREE.MeshLambertMaterial({ map: this.tex, transparent: true, side: THREE.DoubleSide, alphaTest: 0.01 });
+        this.lit = new THREE.MeshPhysicalMaterial({ map: this.tex, transparent: true, side: THREE.DoubleSide, alphaTest: 0.01 });
         // The shadow follows the letters: the depth pass reads the same alpha.
         this.depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: this.tex, alphaTest: 0.5, side: THREE.DoubleSide });
         // Hidden wherever the scan stands in front, when asked (shared by both materials).
@@ -333,7 +339,7 @@ export default class TextObject {
         }
     }
 
-    sync(p) {
+    sync(p, f = null) {
         this.op = p;
         const corners = p.corners;
         // Moved, turned and scaled on top of its corners: placed now, as
@@ -400,6 +406,13 @@ export default class TextObject {
         const sf = this.surf;
         const paint = onScan && !!p.paintOn && !!this.flatPos && (surface.maps || []).some(Boolean);
         sf.surfOn.value = paint ? 1 : 0;
+        // Only painted does it read the scan's textures: a lit material has few to spare.
+        [this.lit, this.basic].forEach((m) => {
+            if (!!m.defines?.SURF === paint) return;
+            m.defines = { ...(m.defines || {}) };
+            if (paint) m.defines.SURF = 1; else delete m.defines.SURF;
+            m.needsUpdate = true;
+        });
         if (paint) {
             sf.surfAmount.value = Math.max(0, Math.min(1, p.paintAmount ?? 1));
             sf.surfLight.value = Math.max(0, p.paintLight ?? 1.6);
@@ -424,6 +437,7 @@ export default class TextObject {
             setGlass(this.glass, p, { map: this.tex, aspect: drawAspect(p) });
         }
         const mat = glass ? this.glass : p.lit ? this.lit : this.basic;
+        if (mat === this.lit) applySurface(this.lit, paint ? { ...p, reflect: 0 } : p, f, { glows: false });
         this.extrude(p, onScan && !!p.wrapOn, mat);
         this.mesh.material = this.ext ? this.hidden : mat;
         this.mesh.userData.glass = glass && !this.ext;

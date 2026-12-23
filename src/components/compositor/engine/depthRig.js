@@ -44,7 +44,7 @@ import { takeBase } from './media';
 import {
     gradeUniforms, hookGrade, setGradeUniforms, disposeGrade,
 } from '../../../lib/pictureGrade';
-import { catchOnce, CATCH_BIT, makeGlowCatcher } from './emission';
+import { catchOnce, CATCH_BIT, CATCH_ORDER, makeGlowCatcher } from './glowCatcher';
 import Wisps from './wisps';
 import ParticleFlow from './particleFlow';
 import DepthPack from './depthPack';
@@ -315,14 +315,13 @@ export class DepthRig {
         this.catcher.receiveShadow = true;
         this.catcher.frustumCulled = false;
         this.catcher.visible = false;
-        // After stand-ins' catchers (theirs are 0 and 2): where geometry has
+        // After stand-ins' catchers: where geometry has
         // been fitted to the scene, its clean surface takes the shadow and
         // glow, and the depth's noisy one only catches what it doesn't cover.
-        this.catcher.renderOrder = 1;
+        this.catcher.renderOrder = CATCH_ORDER.shadowUnder;
         this.camGroup.add(this.catcher);
-        // The glow of emissive points on the real scene (engine/emission.js).
-        this.glowCatcher = makeGlowCatcher(geo);
-        this.glowCatcher.renderOrder = 3;
+        // The scene's light on the real scene (engine/glowCatcher.js).
+        this.glowCatcher = makeGlowCatcher(geo, { under: true });
         this.camGroup.add(this.glowCatcher);
     }
 
@@ -567,6 +566,34 @@ export class DepthRig {
         geo.index.needsUpdate = true;
         geo.setDrawRange(0, m);
         return geo;
+    }
+
+    /** How far off reads as sky (no surface there), at the depth amount now. */
+    skyDepth() { return this.shaped(this.ceiling * SKY, this.amount ?? 1); }
+
+    /** This frame's depth as a map (its rows bottom-up), as deep as it is drawn: what a stand-in tells what is in front of it by. */
+    footDepth() {
+        const { W, H } = this;
+        const amount = this.amount ?? 1;
+        if (!this.footTex) {
+            this.footTex = new THREE.DataTexture(new Float32Array(W * H), W, H, THREE.RedFormat, THREE.FloatType);
+            this.footTex.minFilter = THREE.NearestFilter;
+            this.footTex.magFilter = THREE.NearestFilter;
+        }
+        const key = `${this.frame}|${amount}`;
+        if (this.footKey !== key) {
+            this.footKey = key;
+            const table = amount === 1 ? this.pack.table : Float32Array.from(this.pack.table, (z) => this.shaped(z, amount));
+            const out = this.footTex.image.data;
+            const { codes } = this;
+            for (let y = 0; y < H; y++) {
+                const src = y * W;
+                const dst = (H - 1 - y) * W;
+                for (let x = 0; x < W; x++) out[dst + x] = table[codes[src + x]];
+            }
+            this.footTex.needsUpdate = true;
+        }
+        return this.footTex;
     }
 
     /** The surface and where it is, for depth passes (Engine.renderScanDepth). */
@@ -1112,6 +1139,7 @@ export class DepthRig {
         this.surfGeo?.dispose();
         this.solidOccluder?.geometry.dispose();
         this.mapTex?.dispose();
+        this.footTex?.dispose();
         this.palette.tex?.dispose();
         this.camGroup.removeFromParent();
         disposeGrade(this.pointGrade);

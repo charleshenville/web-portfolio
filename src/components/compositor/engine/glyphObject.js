@@ -34,6 +34,7 @@
 import * as THREE from 'three';
 import { VoxelMesh, FACING_SHAPES as FACING } from './surfaceLook';
 import { makeFieldUniforms } from './flowField';
+import { glowLevel } from './emission';
 import { integralsAt } from '../model/spin';
 import { gradientT, schemeAt, stopCount } from '../model/gradient';
 import { GLYPH_SPIN_RATES } from '../model/schema';
@@ -224,7 +225,8 @@ const PLACE_KEYS = new Set([
     'posX', 'posY', 'posZ', 'rotX', 'rotY', 'rotZ', 'scale', 'stretchX', 'stretchY', 'stretchZ',
     'xfMoveX', 'xfMoveY', 'xfMoveZ', 'xfTurn', 'xfTilt', 'xfSpin', 'xfScale', 'visible', 'opacity', 'depthLayer', 'matteHold',
     'shading', 'roughness', 'metalness', 'specular', 'clearcoat', 'reflect', 'glow', 'castShadow', 'receiveShadow',
-    'emitOn', 'emitIntensity', 'emitReach', 'emitFalloff', 'emitColorMode', 'emitColor', 'emitLights', 'emitOnHidden',
+    'emitOn', 'emitIntensity', 'emitReach', 'emitFalloff', 'emitColorMode', 'emitColor', 'emitOnHidden',
+    'emitFrom', 'emitTint', 'emitSelf', 'emitShadows', 'emitSoft',
 ]);
 const sameParams = (a, b, skip = null) => {
     if (!a || !b) return false;
@@ -733,6 +735,8 @@ export default class GlyphAdapter {
                 o++;
             }
         }
+        // It lights as much as is drawn of it.
+        this.emitShown = en / Math.max(1, Math.min(EMIT_MAX, Math.ceil((G.n * L) / emitEvery)));
         this.finish(o, en);
     }
 
@@ -1053,6 +1057,7 @@ export default class GlyphAdapter {
             // Grouped by where they rest (a swarm's glyphs are scattered, so runs of them in
             // order would put every light at their middle), each light where its group is now.
             pos: this.emitPos, col: this.emitCol, count: this.emitN, matrixWorld: this.mesh.matrixWorld, rest: this.emitRest, restBase: this.restBase,
+            level: glowLevel(this.op || {}) * (this.emitShown ?? 1),
         };
     }
 

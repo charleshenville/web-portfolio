@@ -31,6 +31,7 @@ import { DEFAULT_TEMPO, projectTempo } from './tempo';
 import { normalizeBreakdown } from './breakdown';
 import { normalizeScript, dedupeScriptNames } from './scripts';
 import { normalizeGrid } from './grid';
+import { COMPOSITOR_VERSION, BEFORE_VERSIONS } from './version';
 
 export const PROJECT_FORMAT = 'compositor-project';
 // v2: the sound-driven spline 'manifold' became 'soundSpline' (a Manifold is the Manifolds tool's object now).
@@ -219,6 +220,8 @@ export function serializeProject(project) {
         format: PROJECT_FORMAT,
         version: PROJECT_VERSION,
         savedAt: new Date().toISOString(),
+        // The compositor versions it has been saved in, the first first (model/version.js).
+        savedIn: [...new Set([...(project.savedIn || []), COMPOSITOR_VERSION])],
         // Infinity does not survive JSON; a stage's length is open-ended.
         media: project.media.map((m) => ({ ...m, duration: Number.isFinite(m.duration) ? m.duration : null })),
     };
@@ -345,6 +348,42 @@ export function migrateGlyphSpin(o) {
 }
 
 /**
+ * A file from before 1.8.0's lighting, as near as it can be to how it looked:
+ *
+ *   an emitter's Shine on dark surfaces is the surface's Added glow now (each
+ *   stand-in's, the depth's, the scan's), in a lit surface's units (it was
+ *   π too dim), each emitter's share of it its own (Its colour on the footage);
+ *   what emitted did so whatever its Glow was: Intensity alone, still;
+ *   shapes, models, lit text and lit dots had Roughness at most: no
+ *   reflections, and highlights as three's plain material has them.
+ *
+ * What it had stays in the file, so 1.7.0 still opens it as it was.
+ */
+export function migrateLighting(data) {
+    if (!data || data.savedIn || !Array.isArray(data.objects)) return data;
+    const shine = new Map();
+    data.objects.forEach((o) => {
+        if (o?.params?.emitOn && o.params.emitOnHidden !== false) shine.set(o.sceneId, Math.max(shine.get(o.sceneId) || 0, o.params.emitShine || 0));
+    });
+    const world = new Set(data.objects.filter((o) => o?.params?.bgMode === 'env' && o.params.bgEnvLight).map((o) => o.sceneId));
+    const objects = data.objects.map((o) => {
+        if (!o?.params) return o;
+        const add = Math.round(((shine.get(o.sceneId) || 0) / Math.PI) * 100) / 100;
+        const plain = { specular: 1, reflect: world.has(o.sceneId) ? 1 : 0 };
+        let more = {};
+        if (o.params.emitOn) more.emitFrom = 'own';
+        if (o.params.emitOn && shine.get(o.sceneId) > 0) more.emitTint = Math.round(((o.params.emitShine || 0) / shine.get(o.sceneId)) * 100) / 100;
+        if (o.type === 'shape') more = { ...more, ...plain, surfAdd: add };
+        else if (o.type === 'model') more = { ...more, ...plain };
+        else if (o.type === 'take') more.depthAdd = add;
+        else if (o.type === 'scanMesh') more.glowAdd = add;
+        else if (o.params.lit && ['text', 'image', 'meter', 'splinePoint', 'equation', 'spline', 'soundSpline'].includes(o.type)) more = { ...more, roughness: 1, specular: 0, reflect: 0 };
+        return Object.keys(more).length ? { ...o, params: { ...o.params, ...more } } : o;
+    });
+    return { ...data, objects, savedIn: [BEFORE_VERSIONS] };
+}
+
+/**
  * A file from before the project had a tempo: it gets 120, and the tempo
  * fields left at their old defaults follow it, where that changes nothing
  * that plays (a tempo LFO at 120; a nod at 96 that is off). A nod that is on
@@ -380,7 +419,7 @@ export function parseProject(text) {
     const raw = typeof text === 'string' ? JSON.parse(text) : text;
     if (!raw || raw.format !== PROJECT_FORMAT) throw new Error('not a compositor project');
     if (raw.version > PROJECT_VERSION) throw new Error(`made by a newer version (v${raw.version})`);
-    const data = migrateSoundSplines(migrateTempo(raw));
+    const data = migrateLighting(migrateSoundSplines(migrateTempo(raw)));
     const base = createProject(data.name || 'Untitled');
     const objects = migrateOverlays((data.objects || []).filter((o) => o && OBJECT_TYPES[o.type])).map(migrateSun).map(migrateWindowSize).map(migrateGlyphSpin).map((o) => ({
         ...o,

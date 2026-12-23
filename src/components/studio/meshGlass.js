@@ -45,7 +45,30 @@ void main() {
     gl_Position = projectionMatrix * mv;
 }`;
 
-const FRAG = (head, body) => /* glsl */`
+// What a host's lights do to it (`shared.lightList`: the compositor's, its own
+// GLSL and uniforms): through it and tinted, more the more its frost scatters,
+// and their highlights in its surface.
+const LIGHTS_BODY = /* glsl */`
+    if (uLLN > 0) {
+        vec3 llP = (vViewPos - viewMatrix[3].xyz) * mat3(viewMatrix);
+        vec3 llNw = n * mat3(viewMatrix);
+        vec3 llVw = v * mat3(viewMatrix);
+        llShade(llP, llNw);
+        LLight l;
+        for (int i = 0; i < uLLN; i++) {
+            if (!llLight(i, llP, false, false, l)) continue;
+            float nl = dot(llNw, l.dir);
+            col += l.color * (0.35 + 0.65 * abs(nl)) * clamp(tint, 0.0, 1.0) * mix(0.12, 1.0, uFrost);
+            if (nl <= 0.0) continue;
+            vec3 hh = normalize(l.dir + llVw);
+            float nh = max(dot(llNw, hh), 0.0);
+            float a2 = pow(0.06 + 0.5 * uFrost, 2.0) + 0.64 * min(l.spread * l.spread, 1.0);
+            float dn = nh * nh * (a2 - 1.0) + 1.0;
+            glints += l.color * (F0 + (1.0 - F0) * pow(1.0 - max(dot(llVw, hh), 0.0), 5.0)) * a2 / (dn * dn * 4.0 * max(NdV, 0.2));
+        }
+    }`;
+
+const FRAG = (head, body, lights) => /* glsl */`
 #include <common>
 uniform sampler2D tBg;
 uniform vec2 uBgRes;
@@ -63,6 +86,7 @@ varying vec3 vViewPos;
 varying vec3 vViewNormal;
 varying vec3 vInstTint;
 ${head}
+${lights ? lights.glsl : ''}
 #include <cube_uv_reflection_fragment>
 vec3 envAt(vec3 d, float r) {
 #ifdef ENVMAP_TYPE_CUBE_UV
@@ -93,25 +117,27 @@ void main() {
     col *= mix(vec3(1.0), clamp(tint, 0.0, 1.0), uAbsorb);
     float F0 = pow((uIor - 1.0) / (uIor + 1.0), 2.0);
     float F = F0 + (1.0 - F0) * pow(1.0 - NdV, 5.0);
+    vec3 glints = vec3(0.0);
+    ${lights ? LIGHTS_BODY : ''}
     vec3 rw = inverseTransformDirection(reflect(-v, n), viewMatrix);
     vec3 refl = envAt(rw, uFrost * 0.7) * uEnvInt;
     vec3 L = normalize((viewMatrix * vec4(uKeyDir, 0.0)).xyz);
     vec3 h = normalize(L + v);
     float spec = pow(max(dot(n, h), 0.0), mix(240.0, 12.0, uFrost)) * mix(1.0, 0.25, uFrost);
-    gl_FragColor = vec4(mix(col, refl, F) + uKeyCol * spec * 0.5 + glassGlow, 1.0);
+    gl_FragColor = vec4(mix(col, refl, F) + uKeyCol * spec * 0.5 + glints + glassGlow, 1.0);
     #include <encodings_fragment>
 }`;
 
 /**
  * A glass material. `shared` is the stage's shared uniforms (tBg, uBgRes,
- * uKeyDir, uKeyCol, uEnvInt); `extra` uniforms for the injected code.
+ * uKeyDir, uKeyCol, uEnvInt; a host's lightList, if it has one); `extra` uniforms for the injected code.
  */
 export function makeMeshGlass(shared, {
     head = '', body = '', fragHead = '', fragBody = '', extra = {},
 } = {}) {
     return new THREE.ShaderMaterial({
         vertexShader: VERT(head, body),
-        fragmentShader: FRAG(fragHead, fragBody),
+        fragmentShader: FRAG(fragHead, fragBody, shared.lightList),
         side: THREE.DoubleSide,
         stencilWrite: true,
         stencilRef: GLASS_STENCIL,
@@ -131,6 +157,7 @@ export function makeMeshGlass(shared, {
             uFrost: { value: 0 },
             uAbsorb: { value: 0.4 },
             uTint: { value: new THREE.Color(1, 1, 1) },
+            ...(shared.lightList ? shared.lightList.uniforms() : {}),
             ...extra,
         },
     });

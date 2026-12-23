@@ -52,7 +52,9 @@ import { DepthRig } from './depthRig';
 import DepthMapLayer from './depthMapLayer';
 import { makeAdapter } from './adapters';
 import { editKeyFor } from '../model/meshEdits';
-import { Emission, makeGlowCatcher } from './emission';
+import { Emission } from './emission';
+import { makeGlowCatcher, FrontMask, CATCH_ORDER } from './glowCatcher';
+import { LightShadows, lightMaterials, MAX_LIGHT_SHADOWS } from './lighting';
 import { withCut } from './cutout';
 import PointCover from './pointCover';
 import { stackOf, TRACKS, isEffect } from '../model/stack';
@@ -269,8 +271,6 @@ const OVERLAY_ONLY = 1 << LAYER.OVERLAY;
 // already multiply every map. Nothing else in the site has more than one
 // shadowed directional light, which is what the patch keys on.
 export const MAX_SHADOW_MAPS = 4;
-// The scene's Lights (placeLights): a pool this big, once any scene has one.
-const MAX_POINT_LIGHTS = 4;
 const SHADOW_LAYER0 = 24; // object layers 24.. mark which map a caster draws into
 // Object layer 23 marks what casts shadows now (its object visible and set to cast): what the Lights' shadow cameras see.
 const LIGHT_CAST_BIT = 1 << 23;
@@ -547,11 +547,14 @@ export default class Engine {
         const shadowView = new THREE.Camera();
         shadows.render = (lights, scene) => {
             if (!shadows.enabled || (!shadows.autoUpdate && !shadows.needsUpdate)) return;
-            lights.forEach((l) => {
+            const draw = (l) => {
                 shadowView.layers.mask = l.shadow.camera.layers.mask;
                 shadows.needsUpdate = true;
                 drawShadows.call(shadows, [l], scene, shadowView);
-            });
+            };
+            lights.forEach(draw);
+            // And those of the scene's Lights and emitters, which aren't lights of three's (lighting.js).
+            if (scene === this.scene) this.lightShadows?.render(draw);
             shadows.needsUpdate = false;
         };
         renderer.domElement.style.display = 'block';
@@ -855,6 +858,8 @@ export default class Engine {
         this.overMatteRT?.dispose();
         this.atDepthRT?.dispose();
         this.depthOnly?.dispose();
+        this.emission?.dispose();
+        this.lightShadows?.dispose();
         this.atDepthQuad?.dispose();
         this.mapCutQuad?.dispose();
         this.underMapRT?.dispose();
@@ -2294,7 +2299,7 @@ export default class Engine {
         };
         const takeP = ofType('take');
         // What a depth take's own surface catches (placeSun, placeEmission).
-        this.depthCatch = { shadows: takeP?.depthShadows !== false, glow: takeP?.depthGlow !== false };
+        this.depthCatch = { shadows: takeP?.depthShadows !== false, glow: takeP?.depthGlow !== false, add: takeP?.depthAdd ?? 0 };
         const footageP = ofType('footage');
         const sunP = ofType('sun');
 
@@ -2547,7 +2552,7 @@ export default class Engine {
             || (!!rig.isDepth && this.programView && ofType('depthMap')?.visible === true);
         this.placeLights(S);
         this.placeSun(S, sunP, realSurface);
-        this.placeEmission(S, rig, ofType, realSurface);
+        this.placeEmission(S, rig, ofType, realSurface, t);
         if (!sub) {
             this.syncHelpers(objects, resolved, S, takeTime);
             this.syncCorners(this.cornerTarget(objects, S), cam);
@@ -2903,10 +2908,9 @@ export default class Engine {
         const box = new THREE.Box3();
         casters.forEach((c) => box.union(c.box));
         const casting = !off && !!sun.shadows && casters.length > 0;
-        // The catchers take the sun's shadows and the Lights' (placeLights), as dark as the darkest asks.
-        const lit = this.lightCast;
-        const catching = (casting || !!lit) && real;
-        const darkness = Math.max(casting ? sun.shadowOpacity : 0, lit ? lit.opacity : 0);
+        // The catchers take the sun's shadows, as dark as it says, and the Lights', each as dark as its own says (lighting.js).
+        const catching = (casting || !!this.lightCast) && real;
+        const darkness = casting ? sun.shadowOpacity : 0;
         if (S?.rig?.catcher) {
             // A depth take's catcher is its depth as a mesh, made for the frame
             // when something casts (unless its Take leaves catching to fitted geometry).
@@ -3026,85 +3030,19 @@ export default class Engine {
     }
 
     /**
-     * The scene's Lights (engine/lightObject.js) as the engine's pool of
-     * point lights: made the first time a scene has one and kept from then
-     * on, a fixed number, so lit materials are compiled for them once (as
-     * the emitters' lights are). Those casting shadows see what casts in the
-     * sun (marked on LIGHT_CAST_BIT as layers are assigned): in front of the
-     * footage, behind it, and glass. Sets `lightCast` (whether any
-     * casts, how dark) for the catchers (placeSun) and `pointLightsNow`
-     * (for the fog).
+     * The scene's Lights (engine/lightObject.js) this frame, for the light
+     * list (placeEmission): `lightsNow`, as many as there are, and `lightCast`,
+     * whether any casts shadows onto the footage (placeSun's catchers).
      */
     placeLights(S) {
         const unit = S ? S.root.getWorldScale(new THREE.Vector3()).x : 1;
-        const want = [];
+        this.lightsNow = [];
         S?.adapters.forEach((a) => {
             if (!a.isLight) return;
             const l = a.lightNow(unit);
-            if (l && l.intensity > 0) want.push(l);
+            if (l && l.intensity > 0) this.lightsNow.push({ ...l, color: l.color.clone(), size: Math.min(this.maxShadowSize || 2048, l.size) });
         });
-        this.pointLightsNow = want;
-        this.lightCast = null;
-        if (!want.length && !this.pointPool) return;
-        if (!this.pointPool) {
-            this.pointPool = Array.from({ length: MAX_POINT_LIGHTS }, () => {
-                const l = new THREE.PointLight(0xffffff, 0, 0, 2);
-                l.castShadow = false;
-                l.layers.enableAll();
-                l.shadow.camera.layers.mask = LIGHT_CAST_BIT;
-                // Three sets a point light's shadow camera's far plane to its Range
-                // (distance) each time it draws its shadows; past it everything reads
-                // as in shadow (a depth take's sky went dark in patches). Kept ours.
-                const update = l.shadow.updateMatrices.bind(l.shadow);
-                l.shadow.updateMatrices = (light, face) => {
-                    const d = light.distance;
-                    light.distance = 0;
-                    update(light, face);
-                    light.distance = d;
-                };
-                this.scene.add(l);
-                return l;
-            });
-        }
-        let darkness = -1;
-        this.pointPool.forEach((l, i) => {
-            const w = want[i];
-            if (!w) {
-                l.intensity = 0;
-                l.castShadow = false;
-                return;
-            }
-            l.position.copy(w.at);
-            l.updateMatrixWorld();
-            l.color.copy(w.color);
-            l.intensity = w.intensity;
-            l.distance = w.distance;
-            l.decay = w.decay;
-            l.castShadow = w.shadows;
-            if (!w.shadows) return;
-            const sh = l.shadow;
-            const size = Math.min(this.maxShadowSize || 2048, w.size);
-            if (sh.mapSize.x !== size) {
-                sh.mapSize.set(size, size);
-                sh.map?.dispose();
-                sh.map = null;
-            }
-            sh.bias = w.bias;
-            sh.normalBias = 0.01 * unit;
-            sh.radius = w.softness;
-            const c = sh.camera;
-            const near = Math.max(0.005, 0.02 * unit);
-            // Well past anything in the scene, whatever its Range: what lies past the far
-            // plane reads as in shadow, so a depth take's far surfaces (sky) went dark.
-            const far = 2000 * unit;
-            if (c.near !== near || c.far !== far) {
-                c.near = near;
-                c.far = far;
-                c.updateProjectionMatrix();
-            }
-            darkness = Math.max(darkness, w.shadowOpacity);
-        });
-        if (darkness >= 0) this.lightCast = { opacity: darkness };
+        this.lightCast = this.lightsNow.some((l) => l.shadows && l.shadowOpacity > 0);
     }
 
     /**
@@ -3175,17 +3113,8 @@ export default class Engine {
         if (occ) occ.visible = occWas;
         cam.layers.mask = prevMask;
 
-        // The lights in it: the Lights, and the emitters' (a tree's glow).
-        const unit = S.root.getWorldScale(new THREE.Vector3()).x;
-        const lights = [...(this.pointLightsNow || [])];
-        (this.emission?.lights || []).forEach((l) => {
-            if (l.intensity > 0) {
-                lights.push({
-                    at: l.position, color: l.color, intensity: l.intensity, distance: l.distance, decay: l.decay, fogGlow: 1, unit,
-                });
-            }
-        });
-        lights.sort((a, b) => b.intensity * (b.fogGlow ?? 1) - a.intensity * (a.fogGlow ?? 1));
+        // The lights in it: the Lights, and what emits (Emission.fogRows), strongest first.
+        const lights = [...(this.emission?.fogRows || [])].sort((a, b) => b.strength - a.strength);
         if (!this.fogPass) this.fogPass = new FogPass();
         r.setRenderTarget(target);
         this.fogPass.render(r, cam, this.fogRT.depthTexture, footage, fogs, lights, t);
@@ -3195,17 +3124,23 @@ export default class Engine {
     }
 
     /**
-     * Emissive point clouds (engine/emission.js): the scan's points and the
-     * scene's point clouds that emit become this frame's light sources, and
-     * the glow catchers (on the scan mesh's surface and stand-in shapes) show
-     * their light where those surfaces aren't drawn lit.
+     * The scene's local light (engine/lighting.js): its Lights and everything
+     * in it that emits (engine/emission.js: splines, glyphs, text, shapes,
+     * models, clouds of points, Bulbs, trees) written into the one list that
+     * every surface reads; the shadows they ask for; and the glow catchers
+     * (engine/glowCatcher.js), which show that light on the footage.
      */
-    placeEmission(S, rig, ofType, real = true) {
-        if (!this.emission) this.emission = new Emission(this.scene);
+    placeEmission(S, rig, ofType, real = true, time = 0) {
+        if (!this.emission) {
+            this.emission = new Emission();
+            this.lightShadows = new LightShadows(LIGHT_CAST_BIT, this.renderer.capabilities.maxTextureSize);
+            this.frontMask = new FrontMask();
+        }
+        const em = this.emission;
         const sources = [];
+        const unit = S ? S.root.getWorldScale(new THREE.Vector3()).x : 1;
         if (S) {
             S.root.updateMatrixWorld(true);
-            const unit = S.root.getWorldScale(new THREE.Vector3()).x;
             const P = rig?.cloud ? ofType(rig.pointsType || 'scanPoints') : null;
             if (P?.emitOn && P.visible !== false && rig.cloudReact?.base) {
                 const g = rig.cloud.geometry;
@@ -3224,10 +3159,10 @@ export default class Engine {
             S.adapters.forEach((a, id) => {
                 const rec = a.rec;
                 const p = a.op;
-                if (!p?.emitOn) return;
-                // Equations, splines and sound splines: what they drew this frame.
+                if (!p?.emitOn || a.isLight) return;
+                // What it drew this frame that shines.
                 const drawn = a.emitPoints?.();
-                if (drawn) { sources.push({ id, ...drawn, unit, p }); return; }
+                if (drawn) { sources.push({ id, ...drawn, unit, p, object: a.object }); return; }
                 if (!rec?.basePositions || !rec.instancedMesh || !a.group?.visible) return;
                 sources.push({
                     id,
@@ -3237,31 +3172,46 @@ export default class Engine {
                     matrixWorld: rec.instancedMesh.matrixWorld,
                     unit,
                     p,
+                    object: a.group,
                 });
             });
         }
+        const lit = em.update(this.lightsNow || [], sources, MAX_LIGHT_SHADOWS);
+        this.lightShadows.place(lit.shadows);
+        // Every material that takes light takes the list's (once anything has shone: until then none is compiled for it).
+        if (S && em.any) {
+            S.adapters.forEach((a, id) => lightMaterials(a.object, em.owner(id, a.op?.emitSelf === true), id));
+            if (rig) [rig.mesh, rig.catcher].forEach((o) => { if (o) lightMaterials(o); });
+        }
         // (Caught on the real scene's surfaces only while it is there: see placeSun.)
-        const glow = this.emission.update(sources) && real;
-        // The scan's surface glows where the mesh isn't drawn lit (hidden, or
-        // scan-textured or flat): a lit mesh takes the real lights instead.
+        const glow = lit.footage && real;
+        const how = { time, unit };
+        // The scan's surface takes it where the mesh isn't drawn lit (hidden, or
+        // scan-textured or flat): a lit mesh takes the light itself instead.
         if (rig?.mesh) {
             if (!rig.glowCatcher) {
-                rig.glowCatcher = makeGlowCatcher(rig.mesh.geometry);
+                rig.glowCatcher = makeGlowCatcher(rig.mesh.geometry, { under: true });
                 rig.root.add(rig.glowCatcher);
             }
             rig.glowCatcher.geometry = rig.glowGeometry || rig.mesh.geometry;
             const M = ofType('scanMesh');
-            // A lit mesh takes the real lights, unless the glow is caught on another version.
-            const lit = rig.mesh.visible && M?.shading === 'shaded' && rig.glowCatcher.geometry === rig.mesh.geometry;
-            rig.glowCatcher.visible = glow && !this.meshEditor.active && !lit;
+            // A lit mesh takes the light itself, unless the glow is caught on another version.
+            const own = rig.mesh.visible && M?.shading === 'shaded' && rig.glowCatcher.geometry === rig.mesh.geometry;
+            rig.glowCatcher.visible = glow && !this.meshEditor.active && !own;
+            if (rig.glowCatcher.visible) rig.glowCatcher.answer({ surfAdd: M?.glowAdd ?? 0 }, how);
         }
-        // A depth take's surface glows as a scan's does (unless its Take says not).
+        // The scan's mesh and points, see-through, are drawn before what light does to them, as the footage is.
+        [rig?.mesh, rig?.cloud].forEach((o) => {
+            if (o) o.renderOrder = [].concat(o.material).some((m) => m?.transparent) ? CATCH_ORDER.scan : 0;
+        });
+        // A depth take's surface takes it as a scan's does (unless its Take says not).
         if (rig?.isDepth && rig.glowCatcher) {
             const own = glow && this.depthCatch?.glow !== false && !!rig.codes;
-            if (own) rig.ensureSurface();
+            if (own) { rig.ensureSurface(); rig.glowCatcher.answer({ surfAdd: this.depthCatch?.add ?? 0 }, how); }
             rig.glowCatcher.visible = own;
         }
-        S?.adapters.forEach((a) => a.setGlowCatch?.(glow));
+        const ctx = { ...how, front: rig?.isDepth ? (mesh, p) => this.frontMask.of(rig, mesh, p) : null };
+        S?.adapters.forEach((a) => a.setGlowCatch?.(glow, ctx));
     }
 
     // ---- Scene geometry (engine/sceneFitTool.js) ----------------------------------
@@ -4436,6 +4386,9 @@ export default class Engine {
         // screen: the geometry is left as it is). Not while editing the mesh.
         const meshCutters = S?.rig?.mesh && !this.meshEditor.active ? wins.filter((w) => w.op.cutScanMesh) : [];
         if (meshCutters.length) this.windows.renderMeshMask(this.scene, cam, wins, meshCutters);
+        // What the light lands on is cut with it (and only then: see glowCatcher.js).
+        S?.rig?.glowCatcher?.cut(meshCutters.length > 0);
+        S?.adapters.forEach((a) => a.glow?.cut?.(meshCutters.length > 0));
         // Text behind the scan shows through those windows too.
         const textScanDepth = scanDepth && meshCutters.length && textDepth ? this.renderScanDepth(S, cam, size, 'scanDepthCutRT') : scanDepth;
         S?.adapters.forEach((a) => a.setScanDepth?.(textScanDepth, size));

@@ -30,7 +30,6 @@ import { SleepZs } from './sleepZs';
 import { PropModel, quadAspect } from '../../../lib/scanAssets/props';
 import { WindowModel } from '../../../lib/scanAssets/windows';
 import { ENV_LAYER } from './takeRig';
-import { hookGlowCatch } from './emission';
 import PatchScreen from './patchScreen';
 import { loadPicture } from './pictures';
 import { breakdownVersion } from './breakdownAudio';
@@ -236,24 +235,9 @@ class ModelAdapter {
         parent.add(this.object);
         this.last = null;
         this.lastPose = pose;
-        // How strongly his lit surfaces catch emitted glow (0 when nothing emits).
-        this.glow = { value: 0 };
-        this.glowOn = false;
         // His points set loose as particles, as the scan's are (made when first on).
         this.flow = null;
         this.flowGeometry = null;
-    }
-
-    setGlowCatch(on) { this.glowOn = on; }
-
-    /** Every lit material he is drawn with now catches the glow (each hooked once; a rebuild's new ones too). */
-    hookGlow() {
-        this.object.traverse((o) => {
-            if (!o.isMesh) return;
-            (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => {
-                if (m && (m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial)) hookGlowCatch(m, this.glow);
-            });
-        });
     }
 
     /** Drive the Flow on his points, re-attaching when they were remade. */
@@ -316,8 +300,6 @@ class ModelAdapter {
             musicTime: f.time,
         });
         m.setOpacity(this.vis ?? 1);
-        this.hookGlow();
-        this.glow.value = this.glowOn ? Math.max(0, op.glowCatch ?? 1) : 0;
         this.updateFlow(op, f.time);
         this.updateZs(op, f.time ?? m.clock);
     }
@@ -511,10 +493,9 @@ class TextAdapter {
         } else q = stretchCorners(q, p);
         // The scan's mesh and its textures, for text laid onto it.
         if (f?.scanSurface) q = { ...q, surface: f.scanSurface };
-        this.text.sync(q);
+        this.text.sync(q, f);
         this.model.op = q;
-        // What emission reads (engine/emission.js): faded, it lights less.
-        this.op = q.emitOn ? { ...q, emitIntensity: (q.emitIntensity ?? 1) * Math.max(0, Math.min(1, q.opacity ?? 1)) } : q;
+        this.op = q; // what emission reads (engine/emission.js)
         this.object.userData.objectId = obj.id;
     }
 
@@ -616,6 +597,11 @@ class SplinePointAdapter {
         root.worldToLocal(w);
         return text.replace(WORLD_TEMPLATE, (all, axis, digits) => formatValue(w[axis], digits !== undefined ? parseInt(digits, 10) : 2));
     }
+
+    /** Its label emits as a Text does (engine/emission.js). */
+    get op() { return this.label.op; }
+
+    emitPoints() { return this.label.emitPoints(); }
 
     /** The label's own node: its corners are in its frame. */
     get labelNode() { return this.label.object; }

@@ -55,7 +55,8 @@ import {
 import {
     projectDuration, firstFit, clipEnd, is3D, clipSourceTime, retimeClips, semitoneRate, clipPitch,
 } from './model/timeline';
-import { OBJECT_TYPES, SHAPE_KINDS, defaultParams, isPatchType } from './model/schema';
+import { OBJECT_TYPES, SHAPE_KINDS, defaultParams, paramEffects, isPatchType } from './model/schema';
+import { COMPOSITOR_VERSION } from './model/version';
 import {
     stackOf, restack as restack_, placeAbove, sameStack,
 } from './model/stack';
@@ -700,7 +701,7 @@ export default function Compositor() {
     }, true), [apply]);
 
     const setParam = useCallback((id, key, v, done = false) => updateObject(
-        id, (o) => ({ ...o, params: { ...o.params, [key]: v } }), done, `p:${id}:${key}`,
+        id, (o) => ({ ...o, params: { ...o.params, [key]: v, ...paramEffects(o.type, key, v, o.params, o.links) } }), done, `p:${id}:${key}`,
     ), [updateObject]);
 
     const setLink = useCallback((id, key, link) => updateObject(id, (o) => {
@@ -2326,7 +2327,7 @@ export default function Compositor() {
                         }}
                     >
                         <span className={styles.homeLogo}><Logo /></span>
-                        <span className={styles.title}>Compositor</span>
+                        <span className={styles.title} title={`Compositor ${COMPOSITOR_VERSION}`}>Compositor</span>
                     </Link>
                     <input
                         className={styles.projName}
@@ -2543,6 +2544,7 @@ export default function Compositor() {
                             <div key={p.name} className={styles.projectRow}>
                                 <button type="button" className={styles.listItem} onClick={() => { setDialog(null); guard(`open ${p.name}`, () => open(p.name)); }}>
                                     <span className={styles.olName}>{p.name}</span>
+                                    {p.savedIn && <span className={styles.olTag} title={`Saved in compositor ${p.savedIn.join(', then ')} (this is ${COMPOSITOR_VERSION}). To see it as it was in an earlier one: git checkout v${p.savedIn[0]}`}>v{p.savedIn.join(' → ')}</span>}
                                     <span className={styles.olTag}>{new Date(p.updated).toLocaleString()}</span>
                                 </button>
                                 {deleting === p.name ? (

@@ -37,6 +37,8 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { sourceUrl } from '../../../lib/scanAssets/screenVideo';
 import { glassMaterial, setGlass } from './glass';
+import { surfacePoints, glowLevel } from './emission';
+import { applySurface } from './surfaceLook';
 import { MODEL_LOOKS, uploadName } from './modelFormats';
 
 export { MODEL_EXT, MODEL_SIDE_EXT, MODEL_ACCEPT, MODEL_LOOKS, uploadName } from './modelFormats';
@@ -170,7 +172,7 @@ export default class ModelAdapter {
             this.mats[kind] = kind === 'normal' ? new THREE.MeshNormalMaterial({ side })
                 : kind === 'flat' ? new THREE.MeshBasicMaterial({ side })
                     : kind === 'glass' ? glassMaterial()
-                        : new THREE.MeshStandardMaterial({ side, metalness: 0 });
+                        : new THREE.MeshPhysicalMaterial({ side, metalness: 0 });
         }
         return this.mats[kind];
     }
@@ -230,7 +232,7 @@ export default class ModelAdapter {
         this.info = null;
     }
 
-    sync(obj, p) {
+    sync(obj, p, f) {
         this.op = p;
         this.object.userData.objectId = obj.id;
         this.load(p);
@@ -255,10 +257,12 @@ export default class ModelAdapter {
         let shared = null;
         if (look !== 'own') {
             shared = this.material(look);
-            if (look === 'glass') setGlass(shared, p);
+            if (look === 'glass') setGlass(shared, p, { glow: p.glow });
             else {
                 if (shared.color) shared.color.set(p.color || '#d8d8d8');
-                if (shared.roughness !== undefined) { shared.roughness = Math.max(0, Math.min(1, num(p.roughness, 0.6))); shared.metalness = Math.max(0, Math.min(1, num(p.metalness, 0))); }
+                if (look === 'lit') applySurface(shared, p, f, { color: p.color || '#d8d8d8' });
+                // (Flat colour glows by going past white.)
+                if (look === 'flat') shared.color.multiplyScalar(1 + Math.max(0, num(p.glow, 0)));
                 const tr = op < 1;
                 if (shared.transparent !== tr) { shared.transparent = tr; shared.needsUpdate = true; }
                 shared.opacity = op;
@@ -291,6 +295,33 @@ export default class ModelAdapter {
             }
         });
         this.pickClip(p);
+    }
+
+    /** Its surface as a light source, in its colour, when it emits (engine/emission.js). */
+    emitPoints() {
+        const p = this.op;
+        if (!this.inst || !this.object.visible) return null;
+        if (this.emitFor !== this.inst) {
+            this.emitFor = this.inst;
+            this.emitPts = null;
+            this.object.updateWorldMatrix(true, true);
+            const inv = new THREE.Matrix4().copy(this.norm.matrixWorld).invert();
+            const meshes = [];
+            this.inst.traverse((m) => { if (m.isMesh) meshes.push({ geometry: m.geometry, matrix: new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld) }); });
+            this.emitPts = surfacePoints(meshes);
+        }
+        if (!this.emitPts) return null;
+        const own = (p.look || 'own') === 'own';
+        const c = this.emitCol || (this.emitCol = new THREE.Color());
+        c.set(own ? '#ffffff' : p.look === 'glass' ? p.glassTint || '#ffffff' : p.color || '#d8d8d8');
+        const key = c.getHexString();
+        if (this.emitPts.key !== key) {
+            const col = new Float32Array(this.emitPts.count * 3);
+            for (let i = 0; i < this.emitPts.count; i++) col.set([c.r, c.g, c.b], i * 3);
+            this.emitPts = { ...this.emitPts, col, key };
+        }
+        // (In its own materials it has no Glow of ours: it lights by its Intensity.)
+        return { pos: this.emitPts.pos, col: this.emitPts.col, count: this.emitPts.count, matrixWorld: this.norm.matrixWorld, level: own ? 1 : glowLevel(p) };
     }
 
     /** The clip it plays (by name; the first when none is named), set going. */

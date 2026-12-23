@@ -1,259 +1,47 @@
-// Emissive point clouds: points that light what is around them.
+// What emits: splines, glyphs, text, shapes, models, clouds of points, Bulbs
+// and trees that light what is around them.
 //
-// A cloud of tens of thousands of points can't be that many lights, so each
-// emitting cloud is gathered into a few light sources (k-means over where its
-// points rest, each source coloured by its points and as bright as its share
-// of them), and the sources are real point lights in the scene: lit meshes,
-// props, models and shapes take their light as they take the sun's.
+// Each frame, each of them says what it drew that shines (emitPoints), and
+// this turns that into rows of the scene's light list (lighting.js), beside
+// the Lights. Three ways, by what it is:
 //
-// Surfaces that are not drawn lit take it too, through a glow catcher (the
-// light's counterpart of the scan's shadow catcher): the scan mesh's surface,
-// and stand-in shapes', drawn over what is already in the frame and brightening
-// it by the light that lands there, so the glow falls on the footage where the
-// real surfaces are, the mesh shown or not. It multiplies what is under it, as
-// light on a surface does: a dark wall glows less than a white one. On night
-// footage that leaves dark ground dark and the light's own colour unseen, so
-// each emitter can also Shine on dark surfaces: that much of its light added
-// in its own colour (a second, additive pass of the catcher), a pool of it
-// on the ground whatever the ground is.
+//   a line    (`strips`: a curve, however it is drawn) becomes a chain of
+//             segments end to end along it, each in the curve's colour and
+//             glow there: the light comes from the line, all of it, and no
+//             place on it shows as a source. As much of it lights as is drawn.
+//   a cloud   (a scan's points, a glyph's voxels, a shape's surface) is
+//             gathered into clusters (k-means), each as wide as what is in it.
+//             Points that move about places of their own are grouped by those
+//             places, so the lights follow them without jumping.
+//   sources   (`rows`: a Bulb's, a tree's) are as given.
 //
-// Models (the protagonist, Sackboy, the cat) take the real lights and, by
-// their Catch glow, the catcher's brightening on their lit colour too
-// (hookGlowCatch), so they glow as the scan's surface beside them does.
-//
-// The lights are made the first time anything emits and kept from then on,
-// at a fixed number, so lit materials are compiled for them once.
+// How strong it is comes from how it glows: what has a Glow of its own lights
+// by it (Strength from: Its glow), so what looks brighter lights more, and one
+// that doesn't glow gives none. Set apart (Strength from: Intensity alone), it
+// lights whatever it looks like. Either way Intensity scales it, and faded, it
+// lights less. The strength is the whole thing's, however many rows carry it.
 
 import * as THREE from 'three';
-import { MESH_CUT } from '../../../lib/scanAssets/windows';
+import { writeLights, MAX_ROWS } from './lighting';
 
-export const MAX_EMIT_LIGHTS = 8;
 const SAMPLE = 3000; // points k-means looks at
 const ITERS = 8;
+const LINE_ROWS = 24; // rows a curve is worth at most (each integrated along its length, so few are enough: lineRows)
+const CLOUD_ROWS = 10; // and a cloud
+const BUDGET = 48; // rows in all, shared out evenly past this
+const FOG_ROWS = 24; // the fog's own, fewer: it goes through them at every step
 
-/** This frame's light sources, as the glow catchers read them (world space). */
-export const EMIT = {
-    uEmitN: { value: 0 },
-    uEmitPos: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
-    uEmitCol: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
-    uEmitRD: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector2(1, 2)) }, // reach, falloff
-    uEmitAdd: { value: new Array(MAX_EMIT_LIGHTS).fill(0) }, // Shine on dark surfaces, each
-};
+const fin = (v, d) => (Number.isFinite(v) ? v : d);
 
-/**
- * Every one of this frame's light sources (not only those lighting hidden
- * surfaces), as glass reads them (glass.js): lit surfaces take all the real
- * lights, so glass takes them all too.
- */
-export const EMIT_ALL = {
-    uEmitN: { value: 0 },
-    uEmitPos: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
-    uEmitCol: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
-    uEmitRD: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector2(1, 2)) },
-};
+/** Whether `p`'s light follows its Glow. */
+export const byGlow = (p) => p.emitFrom !== 'own' && p.glow !== undefined;
 
-/** The stencil bit each kind of catcher marks a pixel with (catchOnce). */
-export const CATCH_BIT = { shadow: 1, glow: 2, shine: 4 };
-
-/**
- * Let a catcher (shadow or glow) take each pixel once. Several catch
- * surfaces can lie over the same footage: the scan's, and a stand-in's laid
- * over it (a ground plane over the scan's floor). Where both pass the depth
- * test, each would darken or brighten the footage again, so it is shaded
- * twice on one side of where they cross and once on the other: a hard-edged
- * patch, ragged wherever depth can't tell the two apart. Instead the first
- * catcher of a kind drawn at a pixel marks it in the stencil, and the rest
- * of that kind leave it. The frame's stencil is cleared with its depth.
- */
-export function catchOnce(material, bit) {
-    material.stencilWrite = true;
-    material.stencilRef = bit;
-    material.stencilFunc = THREE.NotEqualStencilFunc;
-    material.stencilFuncMask = bit;
-    material.stencilWriteMask = bit;
-    material.stencilFail = THREE.KeepStencilOp;
-    material.stencilZFail = THREE.KeepStencilOp;
-    material.stencilZPass = THREE.ReplaceStencilOp;
-    return material;
-}
-
-const CATCH_VERT = /* glsl */ `
-varying vec3 vEmitW;
-varying vec4 vWinCutClip;
-void main() {
-    vec4 w = modelMatrix * vec4(position, 1.0);
-    vEmitW = w.xyz;
-    gl_Position = projectionMatrix * viewMatrix * w;
-    vWinCutClip = gl_Position;
-}`;
-
-// The light as a lit material takes it (three's legacy lights, which this
-// renderer uses: a point light reaches `reach` and falls off as
-// (1 - d / reach)^falloff), on a white surface facing whichever way it is lit from.
-const CATCH_FRAG = /* glsl */ `
-#define MAX_EMIT ${MAX_EMIT_LIGHTS}
-uniform int uEmitN;
-uniform vec3 uEmitPos[MAX_EMIT];
-uniform vec3 uEmitCol[MAX_EMIT];
-uniform vec2 uEmitRD[MAX_EMIT];
-uniform float uEmitAdd[MAX_EMIT];
-uniform sampler2D tWinCut;
-uniform float winCutOn;
-varying vec3 vEmitW;
-varying vec4 vWinCutClip;
-void main() {
-    if (winCutOn > 0.5 && vWinCutClip.w > 0.0
-        && texture2D(tWinCut, vWinCutClip.xy / vWinCutClip.w * 0.5 + 0.5).r > 0.5) discard;
-    // The surface's facing, from how its position changes across the pixel.
-    // Seen edge-on (a ground plane toward the horizon) that change is nothing,
-    // and normalising nothing is NaN, which turns the footage under it black:
-    // such a surface takes no light instead.
-    vec3 c = cross(dFdx(vEmitW), dFdy(vEmitW));
-    float cl = length(c);
-    if (!(cl > 1e-12)) discard;
-    vec3 n = c / cl;
-    vec3 L = vec3(0.0);
-    for (int i = 0; i < MAX_EMIT; i++) {
-        if (i >= uEmitN) break;
-        vec3 d = uEmitPos[i] - vEmitW;
-        float r = max(length(d), 1e-5);
-        float base = uEmitRD[i].x > 0.0 ? clamp(1.0 - r / uEmitRD[i].x, 0.0, 1.0) : 1.0;
-        // pow(0, y) is undefined for y <= 0 (falloff 0 is no falloff).
-        float f = base > 0.0 ? pow(base, max(uEmitRD[i].y, 0.0)) : 0.0;
-#ifdef SHINE
-        L += uEmitCol[i] * abs(dot(n, d / r)) * f * uEmitAdd[i];
-#else
-        L += uEmitCol[i] * abs(dot(n, d / r)) * f;
-#endif
-    }
-#ifdef SHINE
-    // As a lit (Lambert) white surface takes it: light / π.
-    L *= 0.3183098861837907;
-    if (max(L.r, max(L.g, L.b)) < 1e-4) discard;
-#endif
-    // Anything not a finite, positive amount of light lights nothing.
-    if (!(L.r >= 0.0 && L.g >= 0.0 && L.b >= 0.0 && L.r < 1e4 && L.g < 1e4 && L.b < 1e4)) discard;
-    gl_FragColor = vec4(L, 1.0);
-}`;
-
-/**
- * A glow catcher for `geometry`: drawn over the frame, it brightens what is
- * there by the light landing on that surface (dst + dst * light).
- */
-export function makeGlowCatcher(geometry) {
-    const m = catcherMaterial(false);
-    catchOnce(m, CATCH_BIT.glow);
-    const mesh = new THREE.Mesh(geometry, m);
-    mesh.frustumCulled = false;
-    mesh.visible = false;
-    mesh.renderOrder = 2; // after the shadow catcher, so shadowed footage glows less
-    mesh.raycast = () => {};
-    // Shine on dark surfaces: the same surface again, its light added in its own
-    // colour. A child: shown, layered and placed as the catcher is (the same
-    // layers object), on whatever geometry the catcher is given.
-    const shine = new THREE.Mesh(geometry, catchOnce(catcherMaterial(true), CATCH_BIT.shine));
-    shine.frustumCulled = false;
-    shine.renderOrder = 2.5;
-    shine.raycast = () => {};
-    shine.layers = mesh.layers;
-    mesh.add(shine);
-    let geo = geometry;
-    Object.defineProperty(mesh, 'geometry', {
-        get: () => geo,
-        set: (g) => { geo = g; shine.geometry = g; },
-        configurable: true,
-    });
-    const own = mesh.material;
-    const dispose = own.dispose.bind(own);
-    own.dispose = () => { dispose(); shine.material.dispose(); };
-    return mesh;
-}
-
-function catcherMaterial(add) {
-    return new THREE.ShaderMaterial({
-        uniforms: { ...EMIT, tWinCut: MESH_CUT.tWinCut, winCutOn: MESH_CUT.winCutOn },
-        vertexShader: CATCH_VERT,
-        fragmentShader: CATCH_FRAG,
-        transparent: true,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -4,
-        blending: THREE.CustomBlending,
-        blendEquation: THREE.AddEquation,
-        // The glow multiplies what is there (dst + dst * light); the shine adds to it (dst + light).
-        blendSrc: add ? THREE.OneFactor : THREE.DstColorFactor,
-        blendDst: THREE.OneFactor,
-        defines: add ? { SHINE: '' } : {},
-        extensions: { derivatives: true },
-    });
-}
-
-/**
- * Let a lit material (a model's: Standard, Phong, Lambert) catch the glow as
- * the scan's surface does: its lit colour brightened by the light that lands
- * on it, by the catcher's formula (lit + lit * light, either side facing),
- * times `strength` (a uniform, so 0 turns it off without recompiling). On
- * top of the real point lights, which light it as any lit surface. Chains
- * onto whatever the material already does before it compiles; once per
- * material.
- */
-export function hookGlowCatch(material, strength) {
-    if (!material || material.userData.glowCatch === strength) return;
-    material.userData.glowCatch = strength;
-    const prev = material.onBeforeCompile;
-    const prevKey = material.customProgramCacheKey;
-    material.onBeforeCompile = (shader, renderer) => {
-        prev?.call(material, shader, renderer);
-        Object.assign(shader.uniforms, EMIT, { uGlowCatch: strength });
-        shader.vertexShader = shader.vertexShader
-            .replace('#include <common>', '#include <common>\nvarying vec3 vGlowW;\nvarying vec3 vGlowN;')
-            .replace('#include <project_vertex>', `#include <project_vertex>
-vGlowW = (modelMatrix * vec4(transformed, 1.0)).xyz;
-vGlowN = (vec4(transformedNormal, 0.0) * viewMatrix).xyz;`);
-        shader.fragmentShader = shader.fragmentShader
-            .replace('#include <common>', `#include <common>
-#define MAX_EMIT ${MAX_EMIT_LIGHTS}
-uniform int uEmitN;
-uniform vec3 uEmitPos[MAX_EMIT];
-uniform vec3 uEmitCol[MAX_EMIT];
-uniform vec2 uEmitRD[MAX_EMIT];
-uniform float uGlowCatch;
-varying vec3 vGlowW;
-varying vec3 vGlowN;`)
-            .replace('#include <output_fragment>', `if (uGlowCatch > 0.0 && uEmitN > 0) {
-#ifdef FLAT_SHADED
-    vec3 gn = cross(dFdx(vGlowW), dFdy(vGlowW));
-#else
-    vec3 gn = vGlowN;
-#endif
-    float gLen = length(gn);
-    if (gLen > 1e-12) {
-        gn /= gLen;
-        vec3 gL = vec3(0.0);
-        for (int i = 0; i < MAX_EMIT; i++) {
-            if (i >= uEmitN) break;
-            vec3 d = uEmitPos[i] - vGlowW;
-            float r = max(length(d), 1e-5);
-            float base = uEmitRD[i].x > 0.0 ? clamp(1.0 - r / uEmitRD[i].x, 0.0, 1.0) : 1.0;
-            float f = base > 0.0 ? pow(base, max(uEmitRD[i].y, 0.0)) : 0.0;
-            gL += uEmitCol[i] * abs(dot(gn, d / r)) * f;
-        }
-        if (gL.r >= 0.0 && gL.g >= 0.0 && gL.b >= 0.0 && gL.r < 1e4 && gL.g < 1e4 && gL.b < 1e4) outgoingLight *= 1.0 + uGlowCatch * gL;
-    }
-}
-#include <output_fragment>`);
-    };
-    material.customProgramCacheKey = () => `${prevKey ? prevKey.call(material) : ''}|glowCatch`;
-    material.needsUpdate = true;
-}
-
-const lin = new THREE.Color();
+/** How strong `p` lights before its Intensity: its Glow, where it goes by that. */
+export const glowLevel = (p) => (byGlow(p) ? Math.max(0, fin(p.glow, 0)) : 1);
 
 /**
  * Gather `count` points (`pos` xyz, `col` rgb or null) into `k` sources:
- * each { at: [x, y, z], color: [r, g, b] (linear, mean of its points), share }.
+ * each { at: [x, y, z], color: [r, g, b] (linear, mean of its points), share, size }.
  */
 export function clusterPoints(pos, col, count, k) {
     const n = Math.min(count, SAMPLE);
@@ -276,6 +64,7 @@ export function clusterPoints(pos, col, count, k) {
             near[i] = Math.min(near[i], d2(idx[i], cen[cen.length - 1]));
             if (near[i] > far) { far = near[i]; best = i; }
         }
+        if (far <= 0) break; // fewer places than asked for
         cen.push([pos[idx[best]], pos[idx[best] + 1], pos[idx[best] + 2]]);
     }
     const of = new Int32Array(n);
@@ -284,50 +73,26 @@ export function clusterPoints(pos, col, count, k) {
         for (let i = 0; i < n; i++) {
             let b = 0;
             let bd = Infinity;
-            for (let c = 0; c < k; c++) { const d = d2(idx[i], cen[c]); if (d < bd) { bd = d; b = c; } }
+            for (let c = 0; c < cen.length; c++) { const d = d2(idx[i], cen[c]); if (d < bd) { bd = d; b = c; } }
             of[i] = b;
             const s = sum[b];
             s[0] += pos[idx[i]]; s[1] += pos[idx[i] + 1]; s[2] += pos[idx[i] + 2]; s[3]++;
         }
         sum.forEach((s, c) => { if (s[3]) cen[c] = [s[0] / s[3], s[1] / s[3], s[2] / s[3]]; });
     }
-    const out = cen.map((at) => ({ at, color: [0, 0, 0], share: 0 }));
+    const out = cen.map((at) => ({ at, color: [0, 0, 0], share: 0, size: 0 }));
     for (let i = 0; i < n; i++) {
         const o = out[of[i]];
         o.share++;
+        o.size += d2(idx[i], o.at);
         if (col) { o.color[0] += col[idx[i]]; o.color[1] += col[idx[i] + 1]; o.color[2] += col[idx[i] + 2]; }
     }
     return out.filter((o) => o.share > 0).map((o) => ({
         at: o.at,
         color: col ? o.color.map((v) => v / o.share) : [1, 1, 1],
         share: o.share / n,
+        size: Math.sqrt(o.size / o.share),
     }));
-}
-
-/**
- * Points in order along something (a curve's samples, its dots) gathered
- * into `k` runs of neighbours, each a source at the middle of its run: the
- * same stretch of the curve stays one light as it moves and grows.
- */
-export function chunkPoints(pos, col, count, k) {
-    k = Math.max(1, Math.min(k, count));
-    const out = [];
-    for (let c = 0; c < k; c++) {
-        const a = Math.floor((c * count) / k);
-        const b = Math.floor(((c + 1) * count) / k);
-        if (b <= a) continue;
-        const at = [0, 0, 0];
-        const color = [0, 0, 0];
-        for (let i = a; i < b; i++) {
-            for (let d = 0; d < 3; d++) {
-                at[d] += pos[i * 3 + d];
-                if (col) color[d] += col[i * 3 + d];
-            }
-        }
-        const m = b - a;
-        out.push({ at: at.map((v) => v / m), color: col ? color.map((v) => v / m) : [1, 1, 1], share: m / count });
-    }
-    return out;
 }
 
 /**
@@ -340,7 +105,7 @@ export function chunkPoints(pos, col, count, k) {
  */
 export function restGroups(pos, col, rest, count, centres) {
     const k = centres.length;
-    const acc = centres.map(() => [0, 0, 0, 0, 0, 0, 0]);
+    const acc = centres.map(() => [0, 0, 0, 0, 0, 0, 0, 0]);
     for (let i = 0; i < count; i++) {
         const j = i * 3;
         let b = 0;
@@ -356,108 +121,282 @@ export function restGroups(pos, col, rest, count, centres) {
         a[0] += pos[j]; a[1] += pos[j + 1]; a[2] += pos[j + 2];
         if (col) { a[3] += col[j]; a[4] += col[j + 1]; a[5] += col[j + 2]; }
         a[6]++;
+        a[7] += pos[j] * pos[j] + pos[j + 1] * pos[j + 1] + pos[j + 2] * pos[j + 2];
     }
-    return acc.filter((a) => a[6] > 0).map((a) => ({
-        at: [a[0] / a[6], a[1] / a[6], a[2] / a[6]],
-        color: col ? [a[3] / a[6], a[4] / a[6], a[5] / a[6]] : [1, 1, 1],
-        share: a[6] / Math.max(1, count),
-    }));
+    return acc.filter((a) => a[6] > 0).map((a) => {
+        const at = [a[0] / a[6], a[1] / a[6], a[2] / a[6]];
+        return {
+            at,
+            color: col ? [a[3] / a[6], a[4] / a[6], a[5] / a[6]] : [1, 1, 1],
+            share: a[6] / Math.max(1, count),
+            size: Math.sqrt(Math.max(0, a[7] / a[6] - at[0] * at[0] - at[1] * at[1] - at[2] * at[2])),
+        };
+    });
+}
+
+/**
+ * A line (`strips`: [first, count] runs of `pos`, in order along it) as `k`
+ * segments of about the same length, end to end: each { a, b, color, share },
+ * its colour the mean along it, weighted by `weight` (how bright it is there,
+ * or null), its share its part of the whole length. Runs don't join up.
+ */
+export function chainLine(pos, col, weight, strips, k) {
+    const lens = strips.map(([s, n]) => {
+        let L = 0;
+        for (let i = s + 1; i < s + n; i++) L += Math.hypot(pos[i * 3] - pos[i * 3 - 3], pos[i * 3 + 1] - pos[i * 3 - 2], pos[i * 3 + 2] - pos[i * 3 - 1]);
+        return L;
+    });
+    const total = lens.reduce((a, b) => a + b, 0);
+    if (!(total > 0)) return [];
+    const out = [];
+    strips.forEach(([s, n], si) => {
+        const L = lens[si];
+        if (!(L > 0)) return;
+        const parts = Math.max(1, Math.round((k * L) / total));
+        const step = L / parts;
+        let a = [pos[s * 3], pos[s * 3 + 1], pos[s * 3 + 2]];
+        let r = 0; let g = 0; let b = 0; let len = 0; let made = 0;
+        for (let i = s + 1; i < s + n; i++) {
+            const p = (i - 1) * 3;
+            const q = i * 3;
+            const d = Math.hypot(pos[q] - pos[p], pos[q + 1] - pos[p + 1], pos[q + 2] - pos[p + 2]);
+            let from = 0;
+            while (d > 0) {
+                // (The last piece takes all that is left, whatever rounding left it.)
+                const take = made < parts - 1 ? Math.min(d - from, Math.max(1e-12, step - len)) : d - from;
+                const t = (from + take * 0.5) / d;
+                const w = take * (weight ? weight[i - 1] + (weight[i] - weight[i - 1]) * t : 1);
+                r += w * (col ? col[p] + (col[q] - col[p]) * t : 1);
+                g += w * (col ? col[p + 1] + (col[q + 1] - col[p + 1]) * t : 1);
+                b += w * (col ? col[p + 2] + (col[q + 2] - col[p + 2]) * t : 1);
+                len += take;
+                from += take;
+                if (len >= step - 1e-9 && made < parts - 1) {
+                    const u = from / d;
+                    const at = [pos[p] + (pos[q] - pos[p]) * u, pos[p + 1] + (pos[q + 1] - pos[p + 1]) * u, pos[p + 2] + (pos[q + 2] - pos[p + 2]) * u];
+                    out.push({ a, b: at, color: [r / len, g / len, b / len], share: len / total });
+                    a = at; r = 0; g = 0; b = 0; len = 0; made++;
+                }
+                if (from >= d - 1e-12) break;
+            }
+        }
+        const e = (s + n - 1) * 3;
+        if (len > 1e-9) out.push({ a, b: [pos[e], pos[e + 1], pos[e + 2]], color: [r / len, g / len, b / len], share: len / total });
+    });
+    return out;
+}
+
+/** How many rows a line of `length` in `runs` runs is worth, its light reaching `reach`: a piece about a fifth of that, and enough of them to follow each run's bends and colours. */
+const lineRows = (length, reach, runs) => Math.max(16, Math.min(LINE_ROWS, Math.max(10 * runs, Math.ceil(length / Math.max(1e-6, reach * 0.2)))));
+
+/** How long the runs `strips` of `pos` are, in all. */
+function lineLength(pos, strips) {
+    let L = 0;
+    strips.forEach(([s, n]) => {
+        const every = Math.max(1, Math.floor(n / 200));
+        for (let i = s + every; i < s + n; i += every) L += Math.hypot(pos[i * 3] - pos[(i - every) * 3], pos[i * 3 + 1] - pos[(i - every) * 3 + 1], pos[i * 3 + 2] - pos[(i - every) * 3 + 2]);
+    });
+    return L;
+}
+
+/** A sample of points over the surface of `meshes` ({ geometry, matrix } into one frame), by area: { pos, count }, or null. */
+export function surfacePoints(meshes, n = 600) {
+    const tris = [];
+    let area = 0;
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    meshes.forEach(({ geometry, matrix }) => {
+        const pos = geometry?.getAttribute('position');
+        if (!pos) return;
+        const idx = geometry.index;
+        const count = (idx ? idx.count : pos.count) / 3;
+        const every = Math.max(1, Math.floor(count / 4000));
+        const at = (i, v) => v.fromBufferAttribute(pos, idx ? idx.getX(i) : i).applyMatrix4(matrix);
+        for (let t = 0; t < count; t += every) {
+            at(t * 3, a); at(t * 3 + 1, b); at(t * 3 + 2, c);
+            const s = b.clone().sub(a).cross(c.clone().sub(a)).length() * 0.5 * every;
+            if (!(s > 0)) continue;
+            area += s;
+            tris.push([area, a.clone(), b.clone(), c.clone()]);
+        }
+    });
+    if (!tris.length) return null;
+    let seed = 0x51f15e;
+    const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+    const out = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+        const want = ((i + rand()) / n) * area;
+        let lo = 0;
+        let hi = tris.length - 1;
+        while (lo < hi) { const m = (lo + hi) >> 1; if (tris[m][0] < want) lo = m + 1; else hi = m; }
+        const [, p, q, r] = tris[lo];
+        let u = rand();
+        let v = rand();
+        if (u + v > 1) { u = 1 - u; v = 1 - v; }
+        out[i * 3] = p.x + (q.x - p.x) * u + (r.x - p.x) * v;
+        out[i * 3 + 1] = p.y + (q.y - p.y) * u + (r.y - p.y) * v;
+        out[i * 3 + 2] = p.z + (q.z - p.z) * u + (r.z - p.z) * v;
+    }
+    return { pos: out, count: n };
 }
 
 export class Emission {
-    constructor(scene) {
-        this.scene = scene;
-        this.lights = null;
+    constructor() {
         this.cache = new Map(); // source id -> { key, clusters }
-        this.v = new THREE.Vector3();
+        this.owners = new Map(); // object id -> { value } (its number in the list, and its materials' uLLSelf)
+        this.c = new THREE.Color();
+        this.fogRows = [];
+        this.any = false; // whether anything has ever lit
     }
 
-    ensure() {
-        if (this.lights) return;
-        this.lights = Array.from({ length: MAX_EMIT_LIGHTS }, () => {
-            const l = new THREE.PointLight(0xffffff, 0, 1, 2);
-            l.castShadow = false;
-            l.layers.enableAll();
-            this.scene.add(l);
-            return l;
-        });
+    /** Object `id`'s number in the list, as a uniform; 0 while it lights itself. */
+    owner(id, self = false) {
+        let o = this.owners.get(id);
+        if (!o) { o = { n: this.owners.size + 1, value: 0 }; this.owners.set(id, o); }
+        o.value = self ? 0 : o.n;
+        return o;
+    }
+
+    /** One emitter's rows, in its own frame: [{ a, b, color, share, size }]. */
+    gather(s, want) {
+        const solid = s.p.emitColorMode === 'solid' || !s.col;
+        const col = solid ? null : s.col;
+        if (s.rows) return s.rows;
+        if (s.strips) {
+            const chain = chainLine(s.pos, col, s.weight || null, s.strips, want);
+            // (A line of no length, a single dot, is a point.)
+            return chain.length ? chain : clusterPoints(s.pos, col, s.count, 1);
+        }
+        const key = `${want}|${s.count}|${solid}`;
+        let c = this.cache.get(s.id);
+        if (s.rest && s.restBase) {
+            // Points that move about places of their own (a glyph's voxels): grouped by those
+            // places (k-means over all of them, again only when they change), each light
+            // where its group is now (restGroups).
+            if (!c || c.key !== key || c.base !== s.restBase) {
+                c = { key, base: s.restBase, centres: clusterPoints(s.restBase, null, s.restBase.length / 3, want).map((g) => g.at) };
+                this.cache.set(s.id, c);
+            }
+            return restGroups(s.pos, col, s.rest, s.count, c.centres);
+        }
+        if (!c || c.key !== key || c.pos !== s.pos || c.col !== s.col) {
+            c = { key, pos: s.pos, col: s.col, clusters: clusterPoints(s.pos, col, s.count, want) };
+            this.cache.set(s.id, c);
+        }
+        return c.clusters;
     }
 
     /**
-     * This frame's emitters: each { id, pos, col (rgb, linear, or null), count,
-     * matrixWorld, unit (scene units to world), p (its resolved parameters) }.
-     * Returns whether anything is lighting hidden surfaces.
+     * This frame's lights: `lights`, the scene's Lights ({ at, color,
+     * intensity, distance, decay, fogGlow, shadows... }), and `sources`, what
+     * emits ({ id, pos, col (rgb, linear, or null), count, strips, weight,
+     * rows, level, matrixWorld, unit, p, object }). Writes the list; returns
+     * { rows, footage (whether any lands on footage), shadows (what casts:
+     * LightShadows.place's) }.
      */
-    update(sources) {
-        const on = sources.filter((s) => s.count > 0 && (s.p.emitIntensity ?? 1) > 0);
-        if (!on.length && !this.lights) { EMIT.uEmitN.value = 0; EMIT_ALL.uEmitN.value = 0; return false; }
-        this.ensure();
-        // Each its own number of sources, all of them fitting in the pool.
-        const want = on.map((s) => Math.max(1, Math.round(s.p.emitLights ?? 4)));
-        let total = want.reduce((a, b) => a + b, 0);
-        while (total > MAX_EMIT_LIGHTS) {
-            const i = want.indexOf(Math.max(...want));
-            if (want[i] <= 1) break;
-            want[i]--;
-            total--;
-        }
-        let li = 0;
-        let ci = 0; // catcher lights: those of emitters that light hidden surfaces
-        const fin = (v, d) => (Number.isFinite(v) ? v : d);
-        on.forEach((s, si) => {
-            if (li >= MAX_EMIT_LIGHTS) return;
+    update(lights, sources, slotsMax) {
+        const on = sources.map((s) => ({
+            ...s,
+            // How strong it is: its glow (or not), its Intensity, faded as it is.
+            strength: Math.max(0, fin(s.level, 1)) * Math.max(0, fin(s.p.emitIntensity, 1)) * Math.max(0, Math.min(1, fin(s.p.opacity, 1))),
+        })).filter((s) => (s.rows ? s.rows.length : s.count) > 0 && s.strength > 0);
+        // Shadows: the Lights' that ask, then the strongest emitters'; a line's from up to three places along it.
+        const shadows = [];
+        const slotOf = new Map();
+        lights.forEach((l) => {
+            if (!l.shadows || shadows.length >= slotsMax) return;
+            slotOf.set(l, shadows.length);
+            shadows.push({ at: l.at, size: l.size, softness: l.softness, bias: l.bias, dark: l.shadowOpacity, unit: l.unit });
+        });
+        on.forEach((s) => {
+            const reach = Math.max(1e-3, fin(s.p.emitReach, 1.5)) * s.unit;
+            s.want = s.rows ? s.rows.length : s.strips ? lineRows(lineLength(s.pos, s.strips) * s.matrixWorld.getMaxScaleOnAxis(), reach, s.strips.length) : CLOUD_ROWS;
+        });
+        const fair = on.reduce((n, s) => n + s.want, lights.length);
+        const k = fair > BUDGET ? BUDGET / fair : 1;
+        const rows = [];
+        this.fogRows = [];
+        const V = (p, m) => new THREE.Vector3(p[0], p[1], p[2]).applyMatrix4(m);
+        lights.forEach((l) => {
+            const color = [l.color.r, l.color.g, l.color.b];
+            const row = {
+                a: l.at, b: l.at, color, strength: l.intensity, reach: l.distance, falloff: l.decay, size: 0, owner: 0, footage: true, slot: slotOf.has(l) ? slotOf.get(l) : -1,
+            };
+            rows.push(row);
+            this.fogRows.push({ ...row, strength: l.intensity * (l.fogGlow ?? 1), unit: l.unit });
+        });
+        const casters = on.filter((s) => s.p.emitShadows).sort((a, b) => b.strength - a.strength);
+        let free = slotsMax - shadows.length;
+        const share = new Map();
+        casters.forEach((s) => { if (free > 0) { share.set(s, 1); free--; } });
+        casters.forEach((s) => { if (free > 0 && s.strips && share.has(s)) { const more = Math.min(2, free); share.set(s, 1 + more); free -= more; } });
+        on.forEach((s) => {
             const p = s.p;
-            const solid = p.emitColorMode === 'solid' || !s.col;
-            const key = `${want[si]}|${s.count}|${solid}`;
-            let c = this.cache.get(s.id);
-            if (s.ordered) {
-                // A curve: drawn afresh every frame, so gathered every frame (cheaply).
-                c = { key, clusters: chunkPoints(s.pos, solid ? null : s.col, s.count, want[si]) };
-            } else if (s.rest && s.restBase) {
-                // Points that move about places of their own (a glyph's voxels): grouped by those
-                // places (k-means over all of them, again only when they change), each light
-                // where its group is now (restGroups).
-                if (!c || c.key !== key || c.base !== s.restBase) {
-                    c = { key, base: s.restBase, centres: clusterPoints(s.restBase, null, s.restBase.length / 3, want[si]).map((g) => g.at) };
-                    this.cache.set(s.id, c);
-                }
-                c.clusters = restGroups(s.pos, solid ? null : s.col, s.rest, s.count, c.centres);
-            } else if (!c || c.key !== key || c.pos !== s.pos || c.col !== s.col) {
-                c = { key, pos: s.pos, col: s.col, clusters: clusterPoints(s.pos, solid ? null : s.col, s.count, want[si]) };
-                this.cache.set(s.id, c);
-            }
-            if (solid) lin.set(p.emitColor || '#ffd9a0');
-            const intensity = Math.max(0, fin(p.emitIntensity, 1));
+            const scale = s.matrixWorld.getMaxScaleOnAxis();
+            const want = Math.max(1, Math.round(s.want * k));
+            const parts = this.gather(s, want);
+            if (!parts.length) return;
+            if (p.emitColorMode === 'solid') this.c.set(p.emitColor || '#ffd9a0');
             const reach = Math.max(1e-3, fin(p.emitReach, 1.5)) * s.unit;
             const falloff = Math.max(0, fin(p.emitFalloff, 2));
-            c.clusters.forEach((k) => {
-                if (li >= MAX_EMIT_LIGHTS) return;
-                const l = this.lights[li];
-                const at = this.v.set(k.at[0], k.at[1], k.at[2]).applyMatrix4(s.matrixWorld);
-                l.position.copy(at);
-                l.updateMatrixWorld();
-                if (solid) l.color.copy(lin); else l.color.setRGB(k.color[0], k.color[1], k.color[2]);
-                l.intensity = intensity * k.share;
-                l.distance = reach;
-                l.decay = falloff;
-                EMIT_ALL.uEmitPos.value[li].copy(at);
-                EMIT_ALL.uEmitCol.value[li].set(l.color.r, l.color.g, l.color.b).multiplyScalar(l.intensity);
-                EMIT_ALL.uEmitRD.value[li].set(reach, falloff);
-                if (p.emitOnHidden !== false) {
-                    EMIT.uEmitPos.value[ci].copy(at);
-                    EMIT.uEmitCol.value[ci].set(l.color.r, l.color.g, l.color.b).multiplyScalar(l.intensity);
-                    EMIT.uEmitRD.value[ci].set(reach, falloff);
-                    EMIT.uEmitAdd.value[ci] = Math.max(0, fin(p.emitShine, 0));
-                    ci++;
-                }
-                li++;
+            const owner = this.owner(s.id, p.emitSelf === true).n;
+            const mine = parts.map((q) => {
+                // Solid: the one colour, as bright there as its glow is (a line's, weighted along it).
+                const w = p.emitColorMode === 'solid' && s.strips ? q.color[0] : 1;
+                const a = V(q.a || q.at, s.matrixWorld);
+                return {
+                    a,
+                    b: q.b ? V(q.b, s.matrixWorld) : a,
+                    color: p.emitColorMode === 'solid' ? [this.c.r * w, this.c.g * w, this.c.b * w] : q.color,
+                    strength: s.strength * q.share,
+                    reach,
+                    falloff,
+                    size: (q.size || 0) * scale,
+                    owner,
+                    footage: p.emitOnHidden !== false,
+                    tint: Math.max(0, fin(p.emitTint, 1)),
+                    slot: -1,
+                };
             });
+            // Its shadows, each from the middle of its part of it.
+            const n = Math.min(share.get(s) || 0, mine.length);
+            for (let j = 0; j < n; j++) {
+                const from = Math.floor((j * mine.length) / n);
+                const to = Math.floor(((j + 1) * mine.length) / n);
+                const at = new THREE.Vector3();
+                let w = 0;
+                for (let i = from; i < to; i++) {
+                    const g = mine[i].strength * (mine[i].color[0] + mine[i].color[1] + mine[i].color[2]) + 1e-9;
+                    at.addScaledVector(mine[i].a, g * 0.5).addScaledVector(mine[i].b, g * 0.5);
+                    w += g;
+                }
+                at.divideScalar(w);
+                for (let i = from; i < to; i++) mine[i].slot = shadows.length;
+                shadows.push({
+                    at, size: 512, softness: Math.max(0, fin(p.emitSoft, 3)), bias: -0.0005, dark: 0, unit: s.unit, without: s.object,
+                });
+            }
+            mine.forEach((r) => rows.push(r));
+            // The fog's: the same light in fewer pieces.
+            const f = Math.max(1, Math.ceil(mine.length / Math.max(1, Math.floor(FOG_ROWS / on.length))));
+            for (let i = 0; i < mine.length; i += f) {
+                const run = mine.slice(i, i + f);
+                const sum = run.reduce((x, r) => x + r.strength, 0);
+                if (!(sum > 0)) continue;
+                const color = [0, 1, 2].map((q) => run.reduce((x, r) => x + r.color[q] * r.strength, 0) / sum);
+                if (s.strips) this.fogRows.push({ ...run[0], b: run[run.length - 1].b, color, strength: sum, unit: s.unit });
+                else run.forEach((r) => this.fogRows.push({ ...r, unit: s.unit }));
+            }
         });
-        for (let i = li; i < MAX_EMIT_LIGHTS; i++) this.lights[i].intensity = 0;
-        EMIT.uEmitN.value = ci;
-        EMIT_ALL.uEmitN.value = li;
+        writeLights(rows);
+        if (rows.length) this.any = true;
         const ids = new Set(on.map((s) => s.id));
         Array.from(this.cache.keys()).forEach((id) => { if (!ids.has(id)) this.cache.delete(id); });
-        return ci > 0;
+        return { rows: rows.length, footage: rows.some((r) => r.footage), shadows };
     }
+
+    dispose() { writeLights([]); this.cache.clear(); this.owners.clear(); }
 }
+
+export { MAX_ROWS };

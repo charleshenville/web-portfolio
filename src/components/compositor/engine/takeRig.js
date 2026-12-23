@@ -19,7 +19,7 @@ import { smoothScan, isPlainSurface } from './scanSmooth';
 import {
     gradeUniforms, hookGrade, setGradeUniforms, disposeGrade,
 } from '../../../lib/pictureGrade';
-import { catchOnce, CATCH_BIT } from './emission';
+import { catchOnce, CATCH_BIT, CATCH_ORDER } from './glowCatcher';
 import Wisps from './wisps';
 import ParticleFlow from './particleFlow';
 import { fingerprint, applyEdits, weld } from '../model/meshEdits';
@@ -442,6 +442,7 @@ export class TakeRig {
             transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4,
         }), CATCH_BIT.shadow));
         this.catcher.receiveShadow = true;
+        this.catcher.renderOrder = CATCH_ORDER.shadowUnder;
         this.catcher.frustumCulled = false;
         this.catcher.visible = false;
         this.root.add(this.catcher);

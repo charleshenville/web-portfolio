@@ -50,6 +50,7 @@ import {
     TRACK_BLENDS, TRACK_KEYS, TRACK_FITS, BASE_PICTURES,
 } from '../engine/videoFrame';
 import { GLASS_DEFAULTS } from '../engine/glass';
+import { SURFACES, SURFACE_DEFAULTS } from '../engine/glowCatcher';
 import { VOXEL_SHAPES, REVEAL_ORDERS, DEFAULT_GLYPH } from './glyphs';
 import { GRADIENT_DEFAULTS } from './gradient';
 import { BACKDROP_KINDS } from '../engine/backdrop';
@@ -141,15 +142,16 @@ const glassParams = (when, patch) => [
 const litShading = (p) => (p.shading || 'lit') === 'lit';
 const onAnd = (on, f) => (on ? (p) => on(p) && f(p) : f);
 const shadingParam = (on = null) => select('shading', 'Shading', [['lit', 'Lit'], ['flat', 'Flat colour'], ['normal', 'Normals'], ['glass', 'Glass']], 'lit', { when: on || undefined });
-const surfaceParams = (on = null) => [
-    num('roughness', 'Roughness', 0, 1, 0.01, 0.4, { when: onAnd(on, litShading) }),
-    num('metalness', 'Metalness', 0, 1, 0.01, 0, { when: onAnd(on, litShading) }),
-    num('specular', 'Specular', 0, 1, 0.01, 0.5, { when: onAnd(on, litShading) }),
-    num('clearcoat', 'Clear coat', 0, 1, 0.01, 0, { when: onAnd(on, litShading) }),
-    num('reflect', 'Reflections', 0, 3, 0.01, 0.6, { when: onAnd(on, litShading) }),
-    num('glow', 'Glow', 0, 10, 0.01, 0, { when: onAnd(on, (p) => litShading(p) || p.shading === 'flat' || p.shading === 'glass') }),
+// (`lit`: when it is lit, where that isn't its Shading; `d`: its defaults, where they aren't these.)
+const surfaceParams = (on = null, lit = litShading, d = {}) => [
+    num('roughness', 'Roughness', 0, 1, 0.01, d.roughness ?? 0.4, { when: onAnd(on, lit) }),
+    num('metalness', 'Metalness', 0, 1, 0.01, d.metalness ?? 0, { when: onAnd(on, lit) }),
+    num('specular', 'Specular', 0, 1, 0.01, d.specular ?? 0.5, { when: onAnd(on, lit) }),
+    num('clearcoat', 'Clear coat', 0, 1, 0.01, d.clearcoat ?? 0, { when: onAnd(on, lit) }),
+    num('reflect', 'Reflections', 0, 3, 0.01, d.reflect ?? 0.6, { when: onAnd(on, lit) }),
+    num('glow', 'Glow', 0, 10, 0.01, 0, { when: onAnd(on, (p) => lit(p) || p.shading === 'flat' || p.shading === 'glass') }),
 ];
-const SURFACE_HINT = 'Lit: Roughness, Metalness, Specular and Clear coat are its surface (Reflections: the Background’s world, or a plain studio, in it). Flat colour ignores the light; Normals shows which way it faces. Glow makes it shine in its own colours, glass too (a Glow effect blooms it). Light from what emits (Emission, its own included) lands on lit and glass alike. Glass sees what is behind it through it (its own group).';
+const SURFACE_HINT = 'Lit: Roughness, Metalness, Specular and Clear coat are its surface (Reflections: the Background’s world, or a plain studio, in it). Flat colour ignores the light; Normals shows which way it faces. Glow makes it shine in its own colours, glass too (a Glow effect blooms it), and with Emission on it lights what is around it by it. The scene\u2019s light (Lights, and what emits) lands on lit and glass alike. Glass sees what is behind it through it (its own group).';
 const surfaceGlassGroup = (on = null) => ({
     title: 'Glass',
     when: onAnd(on, (p) => p.shading === 'glass'),
@@ -356,49 +358,52 @@ const WISP_GROUPS = [
 ];
 const OPACITY = num('opacity', 'Opacity', 0, 1, 0.01, 1);
 
-// Emission: a cloud's points light what is near them (engine/emission.js),
-// gathered into a few light sources. Reach is in the scene's units.
+// Emission: what it draws lights what is near it (engine/emission.js), as
+// the scene's Lights do (engine/lighting.js). Reach is in the scene's units.
 const emitting = (p) => !!p.emitOn;
+// Whether it is drawn with a Glow of its own for its light to follow (a ribbon, dots and normals aren't).
+const glowing = (p) => {
+    if (p.glow === undefined) return false;
+    if (p.look !== undefined) return p.look !== 'own' && p.look !== 'normal';
+    if (p.shading === 'normal' && !(p.mode !== undefined && wireMode(p))) return false;
+    return p.mode === undefined || surfaced(p) || wireMode(p);
+};
+const EMIT_HINT = 'It lights everything lit or glass, fog, and the footage on stand-ins, the scan and the depth. From its Glow, it lights as brightly as it glows (none at 0). Its colour on the footage is its share of a surface\u2019s Added glow and reflections. Up to four things in a scene cast shadows, the Lights first.';
 const EMIT_GROUP = {
     title: 'Emission',
     collapsed: true,
-    hint: 'The points light meshes, props, models and shapes near them. On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do: it brightens the footage there as light does a surface, so dark ground stays dark. Shine on dark surfaces adds that much of the light in its own colour as well, so it pools on the ground (the planes and stand-ins you placed, the scan, the depth) whatever the footage is.',
+    hint: `The light comes from all of what is drawn: a curve\u2019s from its whole line. ${EMIT_HINT}`,
     params: [
         bool('emitOn', 'Emits light', false),
+        select('emitFrom', 'Strength from', [['glow', 'Its Glow'], ['own', 'Intensity alone']], 'glow', { when: (p) => emitting(p) && glowing(p) }),
         num('emitIntensity', 'Intensity', 0, 20, 0.01, 1, { when: emitting }),
         num('emitReach', 'Reach', 0.01, 20, 0.01, 1.5, { when: emitting }),
         num('emitFalloff', 'Falloff', 0, 4, 0.01, 2, { when: emitting }),
-        select('emitColorMode', 'Light colour', [['points', 'From the points'], ['solid', 'Solid']], 'points', { when: emitting }),
+        select('emitColorMode', 'Light colour', [['points', 'Its own'], ['solid', 'Solid']], 'points', { when: emitting }),
         color('emitColor', 'Solid', '#ffd9a0', { when: (p) => emitting(p) && p.emitColorMode === 'solid' }),
-        num('emitLights', 'Light sources', 1, 8, 1, 4, { rebuilds: true, when: emitting }),
-        bool('emitOnHidden', 'Glow on hidden surfaces', true, { when: emitting }),
-        num('emitShine', 'Shine on dark surfaces', 0, 4, 0.01, 0, { when: (p) => emitting(p) && p.emitOnHidden !== false }),
+        bool('emitOnHidden', 'Lights the footage', true, { when: emitting }),
+        num('emitTint', 'Its colour on the footage', 0, 4, 0.01, 1, { when: (p) => emitting(p) && p.emitOnHidden !== false }),
+        bool('emitShadows', 'Casts shadows', false, { when: emitting }),
+        num('emitSoft', 'Shadow softness', 0, 10, 0.01, 3, { when: (p) => emitting(p) && p.emitShadows }),
+        bool('emitSelf', 'Lights itself', false, { when: emitting }),
     ],
 };
-
-// Text's emission: its letters (and its box, where that is filled) light
-// what is near them, as an emitting cloud's points do. Not over the frame,
-// where it isn't in the scene.
 const EMIT_DEFAULTS = {
-    emitOn: false, emitIntensity: 1, emitReach: 1.5, emitFalloff: 2, emitColorMode: 'points', emitColor: '#ffd9a0', emitLights: 4, emitOnHidden: true, emitShine: 0,
+    emitOn: false, emitFrom: 'glow', emitIntensity: 1, emitReach: 1.5, emitFalloff: 2, emitColorMode: 'points', emitColor: '#ffd9a0', emitOnHidden: true, emitTint: 1, emitShadows: false, emitSoft: 3, emitSelf: false,
 };
+// Text's: its letters (and its box, where that is filled). Not over the frame, where it isn't in the scene.
 const TEXT_EMIT_GROUP = {
     ...EMIT_GROUP,
     when: (p) => p.space !== 'frame',
-    hint: 'Its letters light meshes, props, models and shapes near them, in their own colours, as if they glowed. On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do.',
-    params: EMIT_GROUP.params.map((d) => (d.key === 'emitColorMode'
-        ? select('emitColorMode', 'Light colour', [['points', 'From the letters'], ['solid', 'Solid']], 'points', { when: emitting })
-        : d)),
+    hint: `Its letters light what is near them, in their own colours, as if they glowed. ${EMIT_HINT}`,
 };
-
-// A Bulb's or a Fractal tree's emission: its glow lights what is near it,
-// in its own colours (where its glow is, as much as has grown).
+// A Bulb's or a Fractal tree's: its glow, in its own colours (where its glow is, as much as has grown).
 const STUDIO_EMIT_GROUP = {
     ...EMIT_GROUP,
-    hint: 'Its glow lights meshes, props, models and shapes near it, in its own colours (a tree’s as far as it has grown). Glow (in its Material or Colour) has to be on. On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do.',
-    params: EMIT_GROUP.params.filter((d) => d.key !== 'emitColorMode' && d.key !== 'emitColor'),
+    hint: `Its glow lights what is near it, in its own colours (a tree\u2019s as far as it has grown), as strong as it glows: Glow (in its Material or Colour) has to be on. ${EMIT_HINT}`,
+    params: EMIT_GROUP.params.filter((d) => !['emitFrom', 'emitColorMode', 'emitColor'].includes(d.key)),
 };
-const { emitColor: _skipColor, ...STUDIO_EMIT_DEFAULTS } = { ...EMIT_DEFAULTS, emitColorMode: 'points' };
+const { emitColor: _skipColor, emitFrom: _skipFrom, ...STUDIO_EMIT_DEFAULTS } = { ...EMIT_DEFAULTS, emitColorMode: 'points' };
 
 const transform = (range = 10, step = 0.005) => ({
     title: 'Transform',
@@ -477,8 +482,6 @@ const VIEWS = (pointMax, sizeMax) => ({
         num('pointSize', 'Point size', 0.001, sizeMax, 0.0005, 0.014, { when: (p) => p.viewPoints }),
         OPACITY,
         bool('castShadow', 'Casts a shadow', true),
-        // Emitted glow on his lit surfaces as the scan's surface catches it, on top of the lights.
-        num('glowCatch', 'Catch glow', 0, 4, 0.01, 1, { when: (p) => p.viewTextured }),
         ...PLACED_LAYER,
     ],
 });
@@ -486,7 +489,7 @@ const VIEWS = (pointMax, sizeMax) => ({
 // A model's points can flow as the scan's do (engine/particleFlow.js), shown when he is drawn as points.
 const MODEL_FLOW = SIM_GROUPS.map((g) => ({ ...g, when: (p) => !!p.viewPoints && (!g.when || g.when(p)) }));
 // Their nod's tempo is the project's until given its own.
-const MODEL_EXTRA_DEFAULTS = { ...SIM_DEFAULTS, glowCatch: 1, bpm: null };
+const MODEL_EXTRA_DEFAULTS = { ...SIM_DEFAULTS, bpm: null };
 
 // A Sound spline's axes, as it starts: time across, loudness up, brightness in depth.
 const MANIFOLD_AXIS_DEFAULTS = { axisX: 'time', axisY: 'loudness', axisZ: 'centroid' };
@@ -521,6 +524,7 @@ const wireMode = (p) => curveDraws(p) === 'wire';
 const voxelMode = (p) => curveDraws(p) === 'voxels';
 // Drawn with a surface of its own (surfaceLook.js): a tube, or voxels.
 const surfaced = (p) => tubeMode(p) || voxelMode(p);
+const litDots = (p) => isPointsMode(p) && !!p.lit && p.pointStyle !== 'wire';
 const growing = (p) => !!p.growOn;
 
 const CURVE_LOOK_DEFAULTS = {
@@ -603,6 +607,10 @@ export const SHAPE_ROLES = [['solid', 'A real object (visible)'], ['occluder', '
 const POLYHEDRA = ['tetra', 'octa', 'dodeca', 'icosa'];
 const shapeIs = (...kinds) => (p) => kinds.includes(p.shape);
 const shapeSolid = (p) => p.role !== 'occluder';
+// What kind of surface a stand-in stands in for (engine/glowCatcher.js SURFACES).
+const SURFACE_KINDS = [['matte', 'Matte (walls, ground)'], ['water', 'Water'], ['wet', 'Wet or glossy'], ['metal', 'Metal']];
+const catching = (p) => p.catchGlow !== false;
+const mirrors = (p) => catching(p) && p.surfReflect > 0;
 
 /** The groups that say how a curve is drawn; `v` is its parameter's name (t or u). */
 function curveLookGroups(v) {
@@ -650,7 +658,7 @@ function curveLookGroups(v) {
                 num('jitter', 'Jitter', 0, 1, 0.001, 0, { when: isPointsMode }),
                 num('flowSpeed', 'Flow', -2, 2, 0.01, 0, { when: isPointsMode }),
                 num('reactivity', 'Bass pulse', 0, 3, 0.01, 0, { when: isPointsMode }),
-                bool('lit', 'Lit by the sun', false, { when: isPointsMode }),
+                bool('lit', 'Lit', false, { when: isPointsMode }),
                 num('widthStart', 'Start size \u00d7', 0, 4, 0.01, 1),
                 num('widthEnd', 'End size \u00d7', 0, 4, 0.01, 1),
                 OPACITY,
@@ -674,11 +682,12 @@ function curveLookGroups(v) {
         },
         {
             title: 'Material',
-            when: (p) => surfaced(p) || wireMode(p),
+            when: (p) => surfaced(p) || wireMode(p) || litDots(p),
             hint: `${SURFACE_HINT} Its colour is the curve\u2019s (Colour), along it. A wireframe takes only Glow.`,
             params: [
                 shadingParam(surfaced),
                 ...surfaceParams(surfaced),
+                ...surfaceParams(litDots, () => true).filter((d) => d.key !== 'glow'),
                 num('glow', 'Glow', 0, 10, 0.01, 0, { when: wireMode }),
                 num('glowRamp', 'Glow toward the end', -1, 1, 0.01, 0, { when: (p) => (surfaced(p) || wireMode(p)) && p.glow > 0 && (wireMode(p) || p.shading !== 'normal') }),
                 bool('receiveShadow', 'Takes shadows', true, { when: (p) => surfaced(p) && litShading(p) }),
@@ -983,10 +992,7 @@ const glyphSpinGroup = (swarm) => {
 
 const GLYPH_EMIT_GROUP = {
     ...EMIT_GROUP,
-    hint: 'Its voxels light meshes, props, models and shapes near them, in their own colours (where they are now). On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do.',
-    params: EMIT_GROUP.params.map((d) => (d.key === 'emitColorMode'
-        ? select('emitColorMode', 'Light colour', [['points', 'From the voxels'], ['solid', 'Solid']], 'points', { when: emitting })
-        : d)),
+    hint: `Its voxels light what is near them, in their own colours, where they are now. ${EMIT_HINT}`,
 };
 
 const GLYPH_COMMON_DEFAULTS = {
@@ -1044,10 +1050,11 @@ export const OBJECT_TYPES = {
                 title: 'Scene geometry',
                 when: (p) => !!p.depthTake,
                 custom: 'sceneGeometry',
-                hint: 'What of the real scene light and shadow land on. The depth catches them itself; fitted geometry (invisible stand-ins on its ground, walls and surfaces) catches them cleaner, and takes over from the depth wherever it covers.',
+                hint: 'What of the real scene light and shadow land on. The depth takes them itself; fitted geometry (invisible stand-ins on its ground, walls and surfaces) takes them cleaner, each as the kind of surface it is (its Surface), and takes over from the depth wherever it covers. Added glow is how much of the light shows in its own colour, on ground too dark to brighten.',
                 params: [
                     bool('depthShadows', 'The depth catches shadows', true),
-                    bool('depthGlow', 'The depth catches glow', true),
+                    bool('depthGlow', 'The depth takes light', true),
+                    num('depthAdd', 'Added glow on it', 0, 2, 0.01, 0.2, { when: (p) => p.depthGlow !== false }),
                 ],
             },
             {
@@ -1151,11 +1158,12 @@ export const OBJECT_TYPES = {
             ],
         }, { title: 'Grade', panel: 'grade', hint: GRADE_HINT, params: PICTURE_GRADE }, {
             title: 'Versions',
-            hint: 'Which version of the mesh each part uses: one with its holes filled can hide what\u2019s behind it, or catch shadows and glow, while what\u2019s drawn is the scan as it was. Hiding also counts for windows and text that hide behind the scan.',
+            hint: 'Which version of the mesh each part uses: one with its holes filled can hide what\u2019s behind it, or catch shadows and light, while what\u2019s drawn is the scan as it was. Added glow is how much of the light (Lights, and what emits) shows on it in its own colour, where the footage is too dark to brighten. Hiding also counts for windows and text that hide behind the scan.',
             params: [
                 select('occludeSource', 'Hides what\u2019s behind', MESH_PART_SOURCES, 'drawn'),
                 select('shadowSource', 'Catches shadows', MESH_PART_SOURCES, 'drawn'),
-                select('glowSource', 'Catches glow', MESH_PART_SOURCES, 'drawn'),
+                select('glowSource', 'Takes light', MESH_PART_SOURCES, 'drawn'),
+                num('glowAdd', 'Added glow on it', 0, 2, 0.01, 0.2),
             ],
         }, {
             title: 'Edit mesh',
@@ -1371,7 +1379,7 @@ export const OBJECT_TYPES = {
         groups: [
             {
                 title: 'Light',
-                hint: 'A point of light, shining every way from where it is. Range is how far its light reaches, in the scene’s units, fading on the way by Falloff (higher fades sooner; 0 keeps it even to the end); at Range 0 it has no end and does not fade at all. The bulb is drawn when it has a size (in the render too), glowing in the light’s colour. In fog its light scatters, as a lamp’s does on a misty night.',
+                hint: 'A point of light, shining every way from where it is, on objects and on the footage (stand-ins, the scan, the depth). Range is how far its light reaches, in the scene’s units, fading on the way by Falloff (higher fades sooner; 0 keeps it even to the end); at Range 0 it has no end and does not fade at all. The bulb is drawn when it has a size (in the render too), glowing in the light’s colour. In fog its light scatters, as a lamp’s does on a misty night.',
                 params: [
                     VISIBLE,
                     color('color', 'Colour', '#ffe2b8'),
@@ -1686,8 +1694,7 @@ export const OBJECT_TYPES = {
         label: 'Headphone cat',
         category: 'placed',
         gizmo: 'transform',
-        // The meowog cat's look (CAT_LOOK), which catches no glow.
-        defaults: { ...CAT_DEFAULTS, ...MODEL_EXTRA_DEFAULTS, ...ZZZ_DEFAULTS, glowCatch: 0, visible: true },
+        defaults: { ...CAT_DEFAULTS, ...MODEL_EXTRA_DEFAULTS, ...ZZZ_DEFAULTS, visible: true },
         groups: [
             {
                 ...transform(10, 0.005),
@@ -1914,10 +1921,11 @@ export const OBJECT_TYPES = {
             {
                 title: 'Look',
                 when: shapeSolid,
+                hint: SURFACE_HINT,
                 params: [
-                    select('shading', 'Shading', [['lit', 'Lit by the sun'], ['flat', 'Flat colour'], ['normal', 'Normals'], ['glass', 'Glass']], 'lit'),
+                    select('shading', 'Shading', [['lit', 'Lit'], ['flat', 'Flat colour'], ['normal', 'Normals'], ['glass', 'Glass']], 'lit'),
                     color('color', 'Colour', '#d8d8d8', { when: (p) => p.shading !== 'normal' && p.shading !== 'glass' }),
-                    num('roughness', 'Roughness', 0, 1, 0.01, 0.6, { when: (p) => p.shading === 'lit' }),
+                    ...surfaceParams(null, litShading, { roughness: 0.6 }),
                     bool('wireframe', 'Wireframe', false),
                     OPACITY,
                     bool('castShadow', 'Casts a shadow', true, { when: (p) => p.shading !== 'glass' }),
@@ -1941,6 +1949,26 @@ export const OBJECT_TYPES = {
                     bool('showGuide', 'Outline while editing', true, { rebuilds: true }),
                 ],
             },
+            {
+                title: 'Surface',
+                when: (p) => !shapeSolid(p),
+                hint: 'What the real surface is, so what the scene’s light does to it. Picking one sets the rest. Takes light brightens the footage; Added glow lays the light’s own colour on it, however dark; Reflects mirrors it (Head-on: how much is left looking straight at it). Skip what’s in front uses the take’s depth to keep light off what stands before it; raise Tolerance if it leaves holes.',
+                params: [
+                    bool('catchGlow', 'Takes the light', true),
+                    select('surfKind', 'It is', SURFACE_KINDS, 'matte', { when: catching }),
+                    num('surfLit', 'Takes light', 0, 4, 0.01, SURFACE_DEFAULTS.surfLit, { when: catching }),
+                    num('surfAdd', 'Added glow', 0, 2, 0.01, SURFACE_DEFAULTS.surfAdd, { when: catching }),
+                    num('surfReflect', 'Reflects', 0, 10, 0.01, SURFACE_DEFAULTS.surfReflect, { when: catching, swing: 1 }),
+                    num('surfFacing', 'Head-on', 0, 1, 0.01, SURFACE_DEFAULTS.surfFacing, { when: mirrors }),
+                    num('surfRough', 'Blur', 0, 1, 0.01, SURFACE_DEFAULTS.surfRough, { when: mirrors }),
+                    num('surfRipple', 'Ripples', 0, 2, 0.01, SURFACE_DEFAULTS.surfRipple, { when: mirrors }),
+                    num('surfRippleSize', 'Ripple size', 0.01, 10, 0.01, SURFACE_DEFAULTS.surfRippleSize, { when: (p) => mirrors(p) && p.surfRipple > 0 }),
+                    num('surfRippleSpeed', 'Ripple speed', 0, 5, 0.01, SURFACE_DEFAULTS.surfRippleSpeed, { when: (p) => mirrors(p) && p.surfRipple > 0 }),
+                    bool('frontOn', 'Skip what’s in front (depth takes)', true, { when: catching }),
+                    num('frontTol', 'Tolerance', 0.02, 1, 0.01, SURFACE_DEFAULTS.frontTol, { when: (p) => catching(p) && p.frontOn !== false }),
+                ],
+            },
+            { ...EMIT_GROUP, when: shapeSolid, hint: `Its surface lights what is near it, in its colour. ${EMIT_HINT}` },
         ],
     },
 
@@ -2104,8 +2132,8 @@ export const OBJECT_TYPES = {
                 params: [
                     select('look', 'Materials', MODEL_LOOKS, 'own'),
                     color('color', 'Colour', '#d8d8d8', { when: (p) => ['lit', 'flat'].includes(p.look) }),
-                    num('roughness', 'Roughness', 0, 1, 0.01, 0.6, { when: (p) => p.look === 'lit' }),
-                    num('metalness', 'Metalness', 0, 1, 0.01, 0, { when: (p) => p.look === 'lit' }),
+                    ...surfaceParams(null, (p) => p.look === 'lit', { roughness: 0.6 }).filter((d) => d.key !== 'glow'),
+                    num('glow', 'Glow', 0, 10, 0.01, 0, { when: (p) => ['lit', 'flat', 'glass'].includes(p.look) }),
                     bool('doubleSided', 'Both sides of every face', false, { when: (p) => (p.look || 'own') === 'own' }),
                     num('pointSize', 'Point size', 0.0005, 0.2, 0.0005, 0.01),
                     bool('wireframe', 'Wireframe', false),
@@ -2121,6 +2149,7 @@ export const OBJECT_TYPES = {
                 hint: GLASS_HINT,
                 params: glassParams(undefined, false),
             },
+            { ...EMIT_GROUP, hint: `Its surface lights what is near it, in its colour (white, in its own materials). ${EMIT_HINT}` },
             {
                 title: 'Animation',
                 custom: 'modelAnim',
@@ -2395,7 +2424,8 @@ export const OBJECT_TYPES = {
             {
                 title: 'Light & shadow',
                 params: [
-                    bool('lit', 'Lit by the sun', false, { when: (p) => p.space !== 'frame' }),
+                    bool('lit', 'Lit', false, { when: (p) => p.space !== 'frame' }),
+                    ...surfaceParams((p) => p.space !== 'frame' && !!p.lit && !p.glassOn, () => true, { roughness: 0.7, reflect: 0 }).filter((d) => d.key !== 'glow'),
                     bool('castShadow', 'Casts a shadow', false, { when: (p) => p.space !== 'frame' }),
                     bool('hideBehindScan', 'Hide behind the scan', false, { when: (p) => p.space !== 'frame' }),
                     ...PATCH_LAYER,
@@ -3475,6 +3505,18 @@ export function paramDefs(type) {
     (t?.groups || []).forEach((g) => (g.params || []).forEach((p) => { if (!m.has(p.key)) m.set(p.key, p); }));
     defsCache.set(type, m);
     return m;
+}
+
+/**
+ * What else changes when `key` of a `type` is set to `v` by hand (its other
+ * parameters `p` as they are, `links` what drives them): what kind of surface
+ * a stand-in is sets how it answers light, and turning Emits light on lights
+ * by its Glow, so one that isn't glowing starts to. A patch, or null.
+ */
+export function paramEffects(type, key, v, p = {}, links = {}) {
+    if (key === 'surfKind' && SURFACES[v]) return { ...SURFACES[v] };
+    if (key === 'emitOn' && v && p.emitFrom !== 'own' && glowing(p) && !(p.glow > 0) && !links.glow) return { glow: 1 };
+    return null;
 }
 
 export const trackDefs = (kind) => new Map((kind === 'audio' ? AUDIO_TRACK_PARAMS : TRACK_PARAMS).map((p) => [p.key, p]));

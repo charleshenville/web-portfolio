@@ -380,8 +380,10 @@ ${MARCH}
     gl_FragColor = vec4(nV.xy, -mv.z, COVER);
 }`;
 
-export const FRAG = /* glsl */`
+/** `lights`: a host's light list (the compositor's: { glsl }), whose lights it takes as its key's; none in the tool itself. */
+export const FRAG = (lights = null) => /* glsl */`
 ${FIELD}
+${lights ? `#define LIGHTS\n${lights.glsl}` : ''}
 uniform sampler2D tBg;
 uniform vec2 uBgRes;
 uniform vec3 uKeyDir;
@@ -568,6 +570,17 @@ ${MARCH}
     trans *= exp(-travel * uAbsorb * (1.0 - clamp(tintC, 0.0, 1.0)));
     col = mix(trans, refl, F);
     col += keySpec(nW, vW, L, vec3(0.04), max(0.04, uFrost * 0.6)) * uKeyCol;
+#ifdef LIGHTS
+    if (uLLN > 0) {
+        llShade(hitW, nW);
+        LLight l;
+        for (int i = 0; i < uLLN; i++) {
+            if (!llLight(i, hitW, false, false, l)) continue;
+            col += l.color * clamp(tintC, 0.0, 1.0) * (0.35 + 0.65 * abs(dot(nW, l.dir))) * mix(0.12, 1.0, uFrost);
+            col += l.color * keySpec(nW, vW, l.dir, vec3(0.04), clamp(sqrt(uFrost * uFrost * 0.36 + 0.8 * min(l.spread, 1.0)), 0.12, 1.0));
+        }
+    }
+#endif
     col += emission(albedo);
 #elif MATERIAL == 2
     // Emissive: its own light, brighter at the rims.
@@ -587,6 +600,16 @@ ${MARCH}
         sh = softShadow(pF + nF * e * 3.0, Lf, uShadowSoft);
     }
     col = uKeyCol * sh * (diff * NdL + keySpec(nW, vW, L, F0, max(rough, 0.2)));
+#ifdef LIGHTS
+    if (uLLN > 0) {
+        llShade(hitW, nW);
+        LLight l;
+        for (int i = 0; i < uLLN; i++) {
+            if (!llLight(i, hitW, false, false, l)) continue;
+            col += l.color * (diff * max(dot(nW, l.dir), 0.0) + keySpec(nW, vW, l.dir, F0, clamp(sqrt(rough * rough + 0.8 * min(l.spread, 1.0)), 0.2, 1.0)));
+        }
+    }
+#endif
     vec2 ab = envBRDF(NdV, rough);
     col += diff * envAt(nW, 1.0) * uEnvInt * ao;
     col += diff * uFillCol * ao * (0.55 + 0.45 * nW.y);

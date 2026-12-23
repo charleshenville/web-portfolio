@@ -21,10 +21,10 @@
 // Its own colours (OWN_INST: each instance's, OWN_VTX: each vertex's) can
 // tint it too, as much as Its own colours says, as a Fractal tree's glass
 // takes its colour scheme; and it can Glow in them (GLOW_INST / GLOW_VTX: an
-// amount each, so it can glow more toward a curve's end). Light from what
-// emits (engine/emission.js) lands on it as on lit surfaces: through it,
-// tinted, more where it is frosted (frost scatters it), so a glass thing
-// beside a glowing one, or glowing itself, is lit as a lit one would be.
+// amount each, so it can glow more toward a curve's end). The scene's
+// lights (engine/lighting.js) land on it as on lit surfaces: through it,
+// tinted, more where it is frosted (frost scatters it), with highlights of
+// their own, so a glass thing beside a glowing one is lit as a lit one would be.
 //
 // A patch has no real thickness: its drawing's outline is its shape, its
 // edges bevelled (the drawing's alpha as a height, its slope tilting the
@@ -32,7 +32,7 @@
 // extrusion's slices are drawn with the same, far to near.
 
 import * as THREE from 'three';
-import { EMIT_ALL, MAX_EMIT_LIGHTS } from './emission';
+import { LIGHT_LIST_GLSL, lightListUniforms } from './lighting';
 
 export const GLASS_LAYER = 13;
 
@@ -123,13 +123,7 @@ uniform vec2 bevelUv;
 uniform float ownColors;
 uniform float sideTint;
 uniform float glow;
-uniform float emitCatch;
-#define RECIPROCAL_PI 0.3183098861837907
-#define MAX_EMIT ${MAX_EMIT_LIGHTS}
-uniform int uEmitN;
-uniform vec3 uEmitPos[MAX_EMIT];
-uniform vec3 uEmitCol[MAX_EMIT];
-uniform vec2 uEmitRD[MAX_EMIT];
+${LIGHT_LIST_GLSL}
 varying vec3 vViewPos;
 varying vec3 vViewNormal;
 varying vec2 vUv;
@@ -219,24 +213,37 @@ void main() {
     tc = pow(max(tc, vec3(0.0)), vec3(1.0 + (1.0 - vSide) * sideTint));
     col *= tc;
 
-    // Light from what emits, landing on it (as the glow catcher's formula, either
-    // side facing), through it and tinted; frosted glass scatters more of it to the eye.
-    if (emitCatch > 0.0 && uEmitN > 0) {
+    // The scene's lights (lighting.js: Lights and what emits), as on lit surfaces:
+    // through it and tinted, whichever side they are on, more of it the more its
+    // frost scatters; and their highlights in its surface, a line's a streak.
+    vec3 glints = vec3(0.0);
+    float scatter = mix(0.12, 1.0, frost);
+    float NoV = clamp(dot(-V, N), 0.05, 1.0);
+    float ff = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    if (uLLN > 0) {
         vec3 Nw = normalize((vec4(N, 0.0) * viewMatrix).xyz);
+        vec3 Vw = -(vec4(V, 0.0) * viewMatrix).xyz;
+        llShade(vWorld, Nw);
         vec3 Lc = vec3(0.0);
-        for (int i = 0; i < MAX_EMIT; i++) {
-            if (i >= uEmitN) break;
-            vec3 d = uEmitPos[i] - vWorld;
-            float r = max(length(d), 1e-5);
-            float base = uEmitRD[i].x > 0.0 ? clamp(1.0 - r / uEmitRD[i].x, 0.0, 1.0) : 1.0;
-            float fall = base > 0.0 ? pow(base, max(uEmitRD[i].y, 0.0)) : 0.0;
-            Lc += uEmitCol[i] * (0.35 + 0.65 * abs(dot(Nw, d / r))) * fall;
+        LLight l;
+        for (int i = 0; i < uLLN; i++) {
+            if (!llLight(i, vWorld, false, false, l)) continue;
+            float nl = dot(Nw, l.dir);
+            Lc += l.color * (0.35 + 0.65 * abs(nl));
+            if (nl <= 0.0) continue;
+            vec3 h = normalize(l.dir + Vw);
+            float nh = max(dot(Nw, h), 0.0);
+            float al = sqrt(pow(0.06 + 0.5 * frost, 2.0) + 0.64 * min(l.spread * l.spread, 1.0));
+            float a2 = al * al;
+            float dn = nh * nh * (a2 - 1.0) + 1.0;
+            glints += l.color * (ff + (1.0 - ff) * pow(1.0 - max(dot(Vw, h), 0.0), 5.0)) * a2 / (dn * dn * 4.0 * max(NoV, 0.2));
         }
-        // As a lit (Lambert) surface of its tint takes it (light / π), scattered more as it frosts.
-        if (Lc.r >= 0.0 && Lc.g >= 0.0 && Lc.b >= 0.0 && Lc.r < 1e4 && Lc.g < 1e4 && Lc.b < 1e4) {
-            col += Lc * tc * (0.3 + 0.7 * frost) * RECIPROCAL_PI * emitCatch;
-        }
+        if (Lc.r >= 0.0 && Lc.g >= 0.0 && Lc.b >= 0.0 && Lc.r < 1e4 && Lc.g < 1e4 && Lc.b < 1e4) col += Lc * tc * scatter;
+        if (!(glints.r >= 0.0 && glints.g >= 0.0 && glints.b >= 0.0 && glints.r < 1e4 && glints.g < 1e4 && glints.b < 1e4)) glints = vec3(0.0);
     }
+    // The sun scatters in it the same way once it is frosted (clear, it only glints: below).
+    vec3 sunV = normalize((viewMatrix * vec4(sunDir, 0.0)).xyz);
+    col += sunColor * tc * (0.35 + 0.65 * abs(dot(N, sunV))) * 0.5 * frost * frost;
     // Light of its own: in its own colours where it has them (as a lit one glows,
     // and a Fractal tree's glass in its scheme's), else in its tint.
     if (glow > 0.0) {
@@ -250,19 +257,17 @@ void main() {
 
     // Fresnel: the surroundings mirrored in it, more at grazing angles.
     float c = clamp(dot(-V, N), 0.0, 1.0);
-    float f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
-    float F = f0 + (1.0 - f0) * pow(1.0 - c, 5.0);
+    float F = ff + (1.0 - ff) * pow(1.0 - c, 5.0);
     vec3 Rv = reflect(V, N);
     vec3 env = behind(clamp(screenOf(vViewPos + Rv * max(thick, 0.05) * 3.0), vec2(0.0), vec2(1.0)), min(1.0, frost + 0.35));
     float fr = clamp(F * reflectAmt * 1.5, 0.0, 1.0);
     col = mix(col, env, fr);
 
     // The sun's glint, spread as it frosts.
-    vec3 L = normalize((viewMatrix * vec4(sunDir, 0.0)).xyz);
-    vec3 H = normalize(L - V);
+    vec3 H = normalize(sunV - V);
     float gloss = mix(600.0, 10.0, frost);
     float spec = pow(max(dot(N, H), 0.0), gloss) * (gloss + 8.0) / 25.0;
-    col += sunColor * spec * shine * (0.25 + F);
+    col += (sunColor * spec * (0.25 + F) + glints) * shine;
 
     float a = opacity * cover;
     vec2 suv = gl_FragCoord.xy / bgRes;
@@ -292,8 +297,7 @@ export function glassMaterial(patch = false) {
             ownColors: { value: 0 },
             sideTint: { value: patch ? 1.5 : 0 },
             glow: { value: 0 },
-            emitCatch: { value: 1 },
-            ...EMIT_ALL,
+            ...lightListUniforms(),
         },
         vertexShader: VERT,
         fragmentShader: FRAG,

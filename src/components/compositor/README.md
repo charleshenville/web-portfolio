@@ -153,14 +153,28 @@ engine/     three.js and media, no React
                   outline the shape, its edges bevelled; extruded, a block). Refraction, Thickness, Fringe
                   (dispersion over six wavelengths), Frost (a mipmapped, ring-tapped blur), Tint, Reflection
                   (Fresnel), Highlights (the sun), all in screen space off a copy of the frame (Engine.drawGlass).
-                  It takes Emission's light as a lit surface does (emission.js EMIT_ALL, / π, more as it frosts);
+                  It takes the scene's lights as a lit surface does (lighting.js), more as it frosts, with their highlights;
                   voxels and tubes (surfaceLook.js) also tint it by their own colours (Its own colours) and Glow
                   in them, an amount each (a curve's Glow toward the end), as a Fractal tree's glass does
+  lighting.js     The scene's local light, one model for everything: Lights and all that emits are rows of one float
+                  texture, each a line segment (a point: one of no length) integrated along its length in closed
+                  form, read by one piece of GLSL (llLight). Lit materials take it in three's own RE_Direct
+                  (lightMaterials hooks each once; an ifdef in lights_fragment_begin), glass, Bulbs, tree glass
+                  and catchers call it themselves, fog has its own shorter list. Things don't light themselves
+                  (uLLSelf). Shadows: up to four cubes in one atlas (LightShadows), drawn in three's shadow pass
+                  for lights three doesn't have
+  emission.js     What emits, as rows of that list: a curve a chain of segments along it (chainLine), a cloud, glyph,
+                  shape or model clusters as wide as they are, a Bulb's and a tree's as given. Its strength is its
+                  Glow (Strength from) times Intensity, faded as it is
+  glowCatcher.js  That light on the footage: an invisible surface multiplies the footage by it (Takes light) and adds
+                  its own colour and reflections (Added glow, Reflects). SURFACES: matte, water (rippled, drawn out
+                  toward the camera), wet, metal. FrontMask keeps it off what stands in front, on a depth take: a
+                  plane's disparity is linear across the picture, so a robust fit of the depth inside its outline
+                  finds the surface even where the plane isn't quite on it, and what is nearer is something else.
+                  Its shaders only `discard` where they must: without, hidden layers of a scan cost nothing
   lightObject.js  a Light: a point light where it is (colour, intensity, Range, Falloff, a bulb drawn in the render,
-                  its glow in fog), casting shadows if asked from a cube map (what casts in the sun casts from it,
-                  glass too: Engine.placeLights marks casters on layer 23), onto lit surfaces and the catchers
-                  (scan, depth surface, stand-ins). The lights are a pool of four the engine keeps once any scene
-                  has one, so lit materials compile once. The Sun can be hidden (no light or shadows, Sky fill
+                  its glow in fog): a row of the light list like any emitter's, so it lights objects and footage alike,
+                  as many as you like (four shadows in a scene, emitters' included). The Sun can be hidden (no light or shadows, Sky fill
                   kept) or deleted and added back (Add → Sun): no sun, a dim fill
   fog.js          Fog, everywhere (thinning with height above its level) or in a box (turned, sized, soft-edged),
                   patchy with drifting wisps: a pass over the 3D after glass (Engine.drawFog) that follows each
@@ -223,6 +237,11 @@ ui/         React: Sidebar (outliner) + Inspector, Timeline (with the tempo grid
             sides (two at once: a corner); a handle its side or corner to the frame's sides and middle lines
 ```
 
+Versions: `model/version.js` is the compositor's (the site's package.json, a git tag vX.Y.Z), raised when what a
+project looks like changes. A project keeps the ones it was saved in (`savedIn`, shown in Open project). To see one
+as it was: `git checkout v1.7.0`. New parameters are added beside old ones, never in their place, so an older version
+still opens the file. v1.7.0 is the last with the original lighting (migrateLighting brings its files over).
+
 Rules of the road:
 
 - A depth take's real scene catches light and shadow as a scan's does: its
@@ -231,7 +250,7 @@ Rules of the road:
   in the take's world, so they stay on the footage as the camera moves and
   are adjusted like any shape. Where a stand-in covers the depth, its clean
   surface catches and the depth's doesn't (the depth's catchers draw after
-  stand-ins', each pixel caught once: emission.js catchOnce); the Take can
+  stand-ins', each pixel caught once: glowCatcher.js catchOnce); the Take can
   turn the depth's own catching off.
 
 - Every parameter is a plain value on its object; a controller link

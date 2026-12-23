@@ -145,7 +145,10 @@ function projectsRoute(req, res) {
         if (!fs.existsSync(PROJECTS)) { res.json([]); return; }
         const list = fs.readdirSync(PROJECTS).filter((f) => f.endsWith('.json')).map((f) => {
             const st = fs.statSync(path.join(PROJECTS, f));
-            return { name: f.replace(/\.json$/, ''), updated: st.mtimeMs, size: st.size };
+            // The compositor versions it was saved in (model/version.js); with none, 1.7.0 or before.
+            const m = /"savedIn":\s*\[([^\]]*)\]/.exec(fs.readFileSync(path.join(PROJECTS, f), 'utf8'));
+            const savedIn = m ? m[1].split(',').map((v) => v.replace(/["\s]/g, '')).filter(Boolean) : ['1.7.0'];
+            return { name: f.replace(/\.json$/, ''), updated: st.mtimeMs, size: st.size, savedIn };
         }).sort((a, b) => b.updated - a.updated);
         res.json(list);
         return;

@@ -1,6 +1,7 @@
 // A surface's look, shared by what the compositor draws as solid 3D of its
 // own making: glyph voxels (glyphObject.js) and curves drawn as tubes or
-// voxels (curveObject.js). One set of parameters, as the Fractalizer's
+// voxels (curveObject.js); its lit settings (applySurface) by shapes,
+// models, dots and lit text too. One set of parameters, as the Fractalizer's
 // branches have them:
 //
 //   shading     lit (Roughness, Metalness, Specular, Clear coat, Reflections
@@ -113,6 +114,28 @@ export function voxelGeometry(shape, radius, detail) {
 
 // ---- Materials ----------------------------------------------------------------------------
 
+/**
+ * A lit surface's own settings (model/schema.js surfaceParams) onto three
+ * material `m` (Physical), the same for everything lit: voxels, tubes, dots,
+ * shapes, models and text. `glows`: whether its Glow is the material's
+ * (in `color`, its own; white where its colours are each part's).
+ */
+export function applySurface(m, p, f, { color = null, glows = true } = {}) {
+    m.roughness = clamp01(p.roughness, 0.4);
+    m.metalness = clamp01(p.metalness, 0);
+    m.specularIntensity = clamp01(p.specular, 0.5);
+    m.clearcoat = clamp01(p.clearcoat, 0);
+    if (glows) {
+        if (color) m.emissive.set(color); else m.emissive.setScalar(1);
+        m.emissiveIntensity = Math.max(0, fin(p.glow, 0));
+    }
+    // Something to reflect: the Background's world when it has one, else a plain studio.
+    const reflect = Math.max(0, fin(p.reflect, 0.6));
+    const env = reflect > 0 ? (f?.backdropCube?.() || metalEnvironment()) : null;
+    if (m.envMap !== env) { m.envMap = env; m.needsUpdate = true; }
+    m.envMapIntensity = reflect;
+}
+
 /** Which material a look is: lit, flat, normal or glass. */
 export const lookKind = (p) => (['flat', 'normal', 'glass'].includes(p.shading) ? p.shading : 'lit');
 
@@ -190,16 +213,7 @@ export class LookMaterials {
         const side = doubleSided ? THREE.DoubleSide : THREE.FrontSide;
         if (m.side !== side) { m.side = side; m.needsUpdate = true; }
         if (kind === 'lit') {
-            m.roughness = clamp01(p.roughness, 0.4);
-            m.metalness = clamp01(p.metalness, 0);
-            m.specularIntensity = clamp01(p.specular, 0.5);
-            m.clearcoat = clamp01(p.clearcoat, 0);
-            m.emissive.setScalar(1);
-            m.emissiveIntensity = Math.max(0, fin(p.glow, 0));
-            // Something to reflect: the Background's world when it has one, else a plain studio.
-            const env = fin(p.reflect, 0.6) > 0 ? (f?.backdropCube?.() || metalEnvironment()) : null;
-            if (m.envMap !== env) { m.envMap = env; m.needsUpdate = true; }
-            m.envMapIntensity = Math.max(0, fin(p.reflect, 0.6));
+            applySurface(m, p, f);
         }
         // Flat colour glows by going past white (a Glow effect blooms it).
         if (kind === 'flat') m.color.setScalar(1 + Math.max(0, fin(p.glow, 0)));

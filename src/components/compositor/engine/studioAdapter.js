@@ -31,6 +31,7 @@ import { spinAt } from '../model/spin';
 import { LAYER } from '../../../lib/scanAssets/windows';
 import { ENV_LAYER } from './takeRig';
 import { GLASS_SHARED } from './glass';
+import { LIGHT_LIST_GLSL, lightListUniforms } from './lighting';
 import { envsFor } from './manifoldAdapter';
 
 const D2R = Math.PI / 180;
@@ -79,6 +80,8 @@ export default class StudioAdapter {
             uKeyCol: { value: new THREE.Color(1, 1, 1) },
             uFillCol: { value: new THREE.Color(0.3, 0.3, 0.3) },
             uEnvInt: { value: 1 },
+            // The scene's Lights and emitters, as everything else takes them (lighting.js).
+            lightList: { glsl: LIGHT_LIST_GLSL, uniforms: lightListUniforms },
         };
         this.tool = make({ shared: this.shared, onDirty: () => {} });
         this.tool.glassLayer = LAYER.GLASS;
@@ -212,26 +215,22 @@ export default class StudioAdapter {
         return b.applyMatrix4(this.tool.object.matrixWorld);
     }
 
-    /** Its glow, for the compositor's Emission: where it is (its object's space) and in what colours. */
+    /** Its glow, for the compositor's Emission: where it is (its object's space), in what colours and how strong, as it glows now. */
     emitPoints() {
         const p = this.op;
         if (!p?.emitOn || !this.object.visible || !this.tool.glowLights) return null;
         // (A light of no sure strength would turn every lit surface near it black.)
         const lights = (this.tool.glowLights(p, this.t) || []).filter((l) => Number.isFinite(l.intensity) && l.intensity > 0);
         if (!lights.length) return null;
-        const top = Math.max(1e-6, ...lights.map((l) => l.intensity));
-        const n = lights.length;
-        const pos = new Float32Array(n * 3);
-        const col = new Float32Array(n * 3);
-        lights.forEach((l, i) => {
-            pos.set(l.pos, i * 3);
-            const k = l.intensity / top;
-            col[i * 3] = l.color.r * k;
-            col[i * 3 + 1] = l.color.g * k;
-            col[i * 3 + 2] = l.color.b * k;
-        });
+        // Each as wide as what it stands for: half the way to the next, or half the thing itself.
+        const b = this.tool.bounds?.();
+        const whole = b && !b.isEmpty() ? b.getSize(new THREE.Vector3()).length() * 0.2 : 0.2;
+        const size = (l) => Math.min(whole, 0.5 * lights.reduce((m, o) => (o === l ? m : Math.min(m, Math.hypot(o.pos[0] - l.pos[0], o.pos[1] - l.pos[1], o.pos[2] - l.pos[2]))), Infinity));
         return {
-            pos, col, count: n, matrixWorld: this.tool.object.matrixWorld, ordered: true,
+            // The tools' lights are for a room of theirs: a glow of 1 is about 2.6 there, 1 here.
+            rows: lights.map((l) => ({ at: l.pos, color: [l.color.r, l.color.g, l.color.b], share: l.intensity / 2.6, size: size(l) })),
+            count: lights.length,
+            matrixWorld: this.tool.object.matrixWorld,
         };
     }
 

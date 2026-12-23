@@ -36,8 +36,9 @@ import { solveLoose, isSplineObject } from '../model/globals';
 import { spinAt } from '../model/spin';
 import { gradientT, schemeAt, stopCount } from '../model/gradient';
 import GlyphAtlas from './glyphAtlas';
+import { byGlow, glowLevel } from './emission';
 import {
-    LookMaterials, VoxelMesh, FACING_SHAPES, FLAT_SHAPES as FLAT_VOXELS,
+    LookMaterials, VoxelMesh, applySurface, FACING_SHAPES, FLAT_SHAPES as FLAT_VOXELS,
 } from './surfaceLook';
 
 const D2R = Math.PI / 180;
@@ -599,7 +600,7 @@ void main() {
         const opts = { color: 0xffffff, transparent: true, side: flat ? THREE.DoubleSide : THREE.FrontSide };
         // Characters read their glyph's cell of the atlas (its colour white, so the dot's colour shows).
         if (glyph) Object.assign(opts, { map: this.glyphMap.value, alphaTest: 0.02 });
-        const m = lit ? new THREE.MeshLambertMaterial({ ...opts, flatShading: !glyph }) : new THREE.MeshBasicMaterial(opts);
+        const m = lit ? new THREE.MeshPhysicalMaterial({ ...opts, flatShading: !glyph }) : new THREE.MeshBasicMaterial(opts);
         m.onBeforeCompile = (shader) => {
             shader.vertexShader = shader.vertexShader
                 .replace('#include <common>', '#include <common>\nattribute float instanceAlpha;\nvarying float vInstAlpha;')
@@ -660,6 +661,7 @@ void main() {
         const mesh = this.mesh;
         if (this.glyph && mesh.material.map !== this.glyphMap.value) mesh.material.map = this.glyphMap.value;
         mesh.castShadow = !!opts.castShadow;
+        if (lit && opts.look) applySurface(mesh.material, opts.look, opts.frame, { glows: false });
         const flat = isFlat(shape);
         const col = mesh.instanceColor.array;
         const al = this.alpha.array;
@@ -981,6 +983,8 @@ export default class CurveAdapter {
         g.scale.setScalar((p.scale ?? 1) * Math.max(1e-3, mv('xfScale', 1)));
         this.bounds.makeEmpty();
         this.emitCount = 0; // what it drew this frame, for Emission (emitPoints)
+        this.emitRuns = [];
+        this.emitDrawn = 0;
         this.ribbon.mesh.castShadow = !!p.castShadow;
         // Hidden, its children (a spline's points) go too; faded out, only the curve does.
         g.visible = p.visible !== false;
@@ -1015,21 +1019,27 @@ export default class CurveAdapter {
     emitBuf(n) {
         if (!this.emit || this.emit.cap < n) {
             const cap = Math.max(n, 64);
-            this.emit = { cap, pos: new Float32Array(cap * 3), col: new Float32Array(cap * 3) };
+            this.emit = { cap, pos: new Float32Array(cap * 3), col: new Float32Array(cap * 3), weight: new Float32Array(cap) };
         }
         return this.emit;
     }
 
     /**
-     * What it drew this frame as an emitter (engine/emission.js): its dots, or
-     * its line's samples, in order along it, in the frame of this.group. They
-     * move from frame to frame, so they are gathered into lights along the
-     * curve rather than by k-means.
+     * What it drew this frame as an emitter (engine/emission.js): the line
+     * itself, as runs of samples (or its dots) in order along it, in the frame
+     * of this.group, each as bright as it is there (its fade, its Glow toward
+     * the end). It lights as much as is drawn of it.
      */
     emitPoints() {
         if (!this.emitCount || !this.emit || !this.group.visible) return null;
         return {
-            pos: this.emit.pos, col: this.emit.col, count: this.emitCount, matrixWorld: this.group.matrixWorld, ordered: true,
+            pos: this.emit.pos,
+            col: this.emit.col,
+            weight: this.emit.weight,
+            strips: this.emitRuns,
+            count: this.emitCount,
+            matrixWorld: this.group.matrixWorld,
+            level: (this.glows(this.op) ? glowLevel(this.op) : 1) * Math.min(1, this.emitDrawn),
         };
     }
 
@@ -1144,6 +1154,12 @@ export default class CurveAdapter {
         return out;
     }
 
+    /** Whether what it is drawn as has a Glow (a ribbon, dots and normals don't: they light by Intensity alone). */
+    glows(p) {
+        const draws = curveDraws(p);
+        return byGlow(p) && (draws === 'wire' || ((draws === 'voxels' || p.solidShape === 'tube') && draws !== 'points' && p.shading !== 'normal'));
+    }
+
     /** How much of its Glow a point u (0..1) along it has: Glow toward the end ramps it, as a tree's to its tips. */
     glowAt(p, u) {
         const r = Math.max(-1, Math.min(1, p.glowRamp || 0));
@@ -1200,13 +1216,19 @@ export default class CurveAdapter {
             let n = 0;
             strips.forEach((s) => { for (let i = 0; i < s.n; i++) if (s.ok[i]) n++; });
             const E = this.emitBuf(n);
+            const ramp = this.glows(p);
             strips.forEach((s) => {
+                let run = null;
                 for (let i = 0; i < s.n; i++) {
-                    if (!s.ok[i]) continue;
+                    if (!s.ok[i]) { run = null; continue; }
+                    if (!run) { run = [this.emitCount, 0]; this.emitRuns.push(run); }
+                    run[1]++;
                     E.pos.set(s.xyz.subarray(i * 3, i * 3 + 3), this.emitCount * 3);
                     E.col.set(s.rgba.subarray(i * 4, i * 4 + 3), this.emitCount * 3);
+                    E.weight[this.emitCount] = s.rgba[i * 4 + 3] * (ramp ? this.glowAt(p, s.u[i]) : 1);
                     this.emitCount++;
                 }
+                this.emitDrawn += Math.abs(s.u[s.n - 1] - s.u[0]) / C;
             });
         }
         // A tube, its wireframe or voxels instead of the ribbon.
@@ -1608,6 +1630,8 @@ export default class CurveAdapter {
         const spinRate = (p.spin || 0) * D2R;
         const out = [0, 0, 0];
         let j = 0;
+        let drawn = 0;
+        const runs = [];
         for (let k = 0; k < C; k++) {
             const [a, b] = copyRange(p, k);
             const frac = drawnFraction(p, k, time);
@@ -1616,11 +1640,17 @@ export default class CurveAdapter {
             if (!cut) continue;
             const [lo, hi] = cut;
             const { off, solid } = this.copyLook(p, k, C);
+            drawn += (b !== a ? Math.abs((hi - lo) / (b - a)) : 1) / C;
+            let last = Infinity;
             for (let i = 0; i < N; i++) {
                 // Still, the dots span the drawn range end to end; flowing,
                 // they move along it and wrap.
                 let v = flow ? i / N + flow * time : (N > 1 ? i / (N - 1) : 0);
                 if (flow) v -= Math.floor(v);
+                // (A run of them in order: a new one for each copy, and where flowing ones wrap.)
+                if (v < last) runs.push([j, 0]);
+                runs[runs.length - 1][1]++;
+                last = v;
                 const x = lo + (hi - lo) * v;
                 fn(x, k, out);
                 const o = j * 3;
@@ -1645,7 +1675,12 @@ export default class CurveAdapter {
         if (p.emitOn) {
             const E = this.emitBuf(j);
             E.pos.set(B.xyz.subarray(0, j * 3));
-            for (let i = 0; i < j; i++) E.col.set(B.rgba.subarray(i * 4, i * 4 + 3), i * 3);
+            for (let i = 0; i < j; i++) {
+                E.col.set(B.rgba.subarray(i * 4, i * 4 + 3), i * 3);
+                E.weight[i] = B.rgba[i * 4 + 3];
+            }
+            this.emitRuns = runs;
+            this.emitDrawn = drawn;
             this.emitCount = j;
         }
         this.dots.write(j, B.xyz, B.size, B.rgba, {
@@ -1653,6 +1688,8 @@ export default class CurveAdapter {
             atlas: glyphs ? this.atlas : null,
             shape: p.pointShape || 'tetra',
             lit: !!p.lit,
+            look: p,
+            frame: f,
             face: this.facing(f),
             spin: spinRate ? B.spin : null,
             opacity: p.opacity ?? 1,

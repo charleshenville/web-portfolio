@@ -6,7 +6,9 @@
 //   occluder  an invisible stand-in for the scan where its mesh is wrong or
 //             missing: depth only, so whatever is behind it is hidden, as
 //             the scan's own depth-only copy hides it (takeRig.js). It can
-//             catch shadows the way the scan does, is cut by windows that
+//             catch shadows the way the scan does, takes the scene's light
+//             as the kind of surface it is (matte, water, wet, metal:
+//             glowCatcher.js), is cut by windows that
 //             cut the scan mesh, and counts as the scan for things that hide
 //             behind it (Engine.renderScanDepth). While editing, an outline
 //             on the overlay shows where it is.
@@ -17,7 +19,9 @@
 
 import * as THREE from 'three';
 import { cutByWindows, LAYER } from '../../../lib/scanAssets/windows';
-import { makeGlowCatcher, catchOnce, CATCH_BIT } from './emission';
+import { makeGlowCatcher, catchOnce, CATCH_BIT, CATCH_ORDER } from './glowCatcher';
+import { surfacePoints, glowLevel } from './emission';
+import { applySurface } from './surfaceLook';
 import { glassMaterial, setGlass } from './glass';
 
 const D2R = Math.PI / 180;
@@ -108,10 +112,11 @@ export default class ShapeAdapter {
         this.catcher = new THREE.Mesh(this.geometry, this.catchMats.plain);
         this.catcher.receiveShadow = true;
         this.catcher.visible = false;
+        this.catcher.renderOrder = CATCH_ORDER.shadow;
         this.group.add(this.catcher);
         this.casting = false;
         this.shadowOpacity = 0.4;
-        // And the glow of emissive points on it (engine/emission.js).
+        // And the scene's light on it (engine/glowCatcher.js).
         this.glow = makeGlowCatcher(this.geometry);
         this.group.add(this.glow);
 
@@ -135,7 +140,7 @@ export default class ShapeAdapter {
             this.mats[kind] = kind === 'normal' ? new THREE.MeshNormalMaterial({ side })
                 : kind === 'flat' ? new THREE.MeshBasicMaterial({ side })
                     : kind === 'glass' ? glassMaterial()
-                        : new THREE.MeshStandardMaterial({ side, metalness: 0 });
+                        : new THREE.MeshPhysicalMaterial({ side, metalness: 0 });
         }
         return this.mats[kind];
     }
@@ -146,7 +151,7 @@ export default class ShapeAdapter {
     /** Whether windows that cut the scan mesh cut this stand-in. */
     get windowCut() { return this.op.windowCut !== false; }
 
-    sync(obj, p) {
+    sync(obj, p, f) {
         this.op = p;
         this.group.userData.objectId = obj.id;
         const key = geomKey(p);
@@ -179,12 +184,14 @@ export default class ShapeAdapter {
             this.mesh.userData.glass = kind === 'glass';
             m.wireframe = !!p.wireframe;
             if (kind === 'glass') {
-                setGlass(m, p);
+                setGlass(m, p, { glow: p.glow });
                 this.mesh.castShadow = false;
                 this.mesh.receiveShadow = false;
             } else {
                 if (m.color) m.color.set(p.color || '#d8d8d8');
-                if (m.roughness !== undefined) m.roughness = Math.max(0, Math.min(1, p.roughness ?? 0.6));
+                if (kind === 'lit') applySurface(m, p, f, { color: p.color || '#d8d8d8' });
+                // (Flat colour glows by going past white.)
+                if (kind === 'flat') m.color.multiplyScalar(1 + Math.max(0, p.glow || 0));
                 const op = Math.max(0, Math.min(1, p.opacity ?? 1));
                 const tr = op < 1;
                 if (m.transparent !== tr) { m.transparent = tr; m.needsUpdate = true; }
@@ -212,9 +219,36 @@ export default class ShapeAdapter {
         this.catcher.material.opacity = this.shadowOpacity;
     }
 
-    /** From the engine each frame: whether emissive points light hidden surfaces now. */
-    setGlowCatch(on) {
-        this.glow.visible = on && this.op.role === 'occluder';
+    /**
+     * From the engine each frame: whether any light lands on footage now, and
+     * (then) what the light and the take say: `ctx` { time, unit, front }.
+     */
+    setGlowCatch(on, ctx = null) {
+        this.glow.visible = on && this.op.role === 'occluder' && this.op.catchGlow !== false;
+        if (!this.glow.visible || !ctx) return;
+        this.glow.answer(this.op, ctx);
+        this.group.updateWorldMatrix(true, true);
+        this.glow.front(ctx.front?.(this.glow, this.op) || null);
+    }
+
+    /** Its surface as a light source, in its colour, when it emits (engine/emission.js). */
+    emitPoints() {
+        const p = this.op;
+        if (p.role === 'occluder' || !this.group.visible) return null;
+        if (this.emitKey !== this.key) {
+            this.emitKey = this.key;
+            this.emitPts = surfacePoints([{ geometry: this.geometry, matrix: new THREE.Matrix4() }]);
+        }
+        if (!this.emitPts) return null;
+        const c = this.emitCol || (this.emitCol = new THREE.Color());
+        c.set(p.shading === 'glass' ? p.glassTint || '#ffffff' : p.color || '#d8d8d8');
+        const key = c.getHexString();
+        if (this.emitPts.key !== key) {
+            const col = new Float32Array(this.emitPts.count * 3);
+            for (let i = 0; i < this.emitPts.count; i++) col.set([c.r, c.g, c.b], i * 3);
+            this.emitPts = { ...this.emitPts, col, key };
+        }
+        return { pos: this.emitPts.pos, col: this.emitPts.col, count: this.emitPts.count, matrixWorld: this.group.matrixWorld, level: glowLevel(p) };
     }
 
     /**

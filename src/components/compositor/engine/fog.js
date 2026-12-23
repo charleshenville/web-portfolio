@@ -24,7 +24,7 @@ import * as THREE from 'three';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass';
 
 export const MAX_FOGS = 4;
-export const MAX_FOG_LIGHTS = 8;
+export const MAX_FOG_LIGHTS = 24;
 const STEPS = 40;
 
 const GUIDE_COLOR = '#b9d2ff';
@@ -128,6 +128,7 @@ uniform vec4 uC[NF];        // drift (own frame, units/s) xyz, swirl
 uniform vec4 uD[NF];        // colour, light glow
 uniform int uNL;
 uniform vec3 uLPos[NL];
+uniform vec3 uLEnd[NL];     // a line's other end (a curve's light), or the same place
 uniform vec3 uLCol[NL];
 uniform vec3 uLRD[NL];      // reach (0: none), falloff, halo size
 varying vec2 vUv;
@@ -265,16 +266,26 @@ void main() {
         if (sig <= 0.0) continue;
         col /= sig;
         glow /= sig;
-        // Light from each point light that reaches here, scattered back towards the camera.
+        // Light from each light that reaches here, scattered back towards the camera.
         vec3 lit = vec3(0.0);
         for (int j = 0; j < NL; j++) {
             if (j >= uNL) continue;
-            vec3 dl = uLPos[j] - w;
-            float r2 = dot(dl, dl);
+            // Its halo, taken along the whole of a line's, so a curve hazes the air as a line.
+            vec3 A = uLPos[j] - w;
+            vec3 AB = uLEnd[j] - uLPos[j];
+            float len = length(AB);
+            float r2 = dot(A + 0.5 * AB, A + 0.5 * AB);
             float reach = uLRD[j].x;
             float fall = reach > 0.0 ? pow(clamp(1.0 - sqrt(r2) / reach, 0.0, 1.0), max(uLRD[j].y, 0.01)) : 1.0;
             float hs = uLRD[j].z;
-            lit += uLCol[j] * fall / (1.0 + r2 / (hs * hs));
+            float halo = 1.0 / (1.0 + r2 / (hs * hs));
+            if (len > 1e-5) {
+                vec3 T = AB / len;
+                float sa = dot(A, T);
+                float q = sqrt(hs * hs + max(dot(A, A) - sa * sa, 0.0));
+                halo = hs * hs / q * (atan((sa + len) / q) - atan(sa / q)) / len;
+            }
+            lit += uLCol[j] * fall * halo;
         }
         float a = 1.0 - exp(-sig * dt);
         L += T * a * (col + lit * glow);
@@ -308,6 +319,7 @@ export class FogPass {
             uD: { value: arr(MAX_FOGS, () => new THREE.Vector4()) },
             uNL: { value: 0 },
             uLPos: { value: arr(MAX_FOG_LIGHTS, () => new THREE.Vector3()) },
+            uLEnd: { value: arr(MAX_FOG_LIGHTS, () => new THREE.Vector3()) },
             uLCol: { value: arr(MAX_FOG_LIGHTS, () => new THREE.Vector3()) },
             uLRD: { value: arr(MAX_FOG_LIGHTS, () => new THREE.Vector3()) },
         };
@@ -333,7 +345,7 @@ export class FogPass {
      * Lay `fogs` (FogAdapter.fogNow()s) over the bound target, seen through
      * `cam`; `depth` the scene's depth (the real scene's in it where the
      * footage is fogged), `footage` whether footage covers what is not drawn,
-     * `lights` the point lights in the scene ({ at, color, intensity, distance, decay, fogGlow, unit }).
+     * `lights` the scene's lights (Emission.fogRows: { a, b, color, strength, reach, falloff, unit }).
      */
     render(r, cam, depth, footage, fogs, lights, time) {
         const u = this.uniforms;
@@ -381,10 +393,11 @@ export class FogPass {
         u.uNL.value = nl;
         for (let j = 0; j < nl; j++) {
             const l = lights[j];
-            u.uLPos.value[j].copy(l.at);
-            u.uLCol.value[j].set(l.color.r, l.color.g, l.color.b).multiplyScalar(l.intensity * (l.fogGlow ?? 1));
+            u.uLPos.value[j].copy(l.a);
+            u.uLEnd.value[j].copy(l.b);
+            u.uLCol.value[j].set(l.color[0], l.color[1], l.color[2]).multiplyScalar(l.strength);
             // The halo about it: a tenth of its reach, or a scene unit.
-            u.uLRD.value[j].set(l.distance || 0, l.decay ?? 2, Math.max(1e-3, l.distance > 0 ? l.distance * 0.12 : (l.unit || 1) * 0.6));
+            u.uLRD.value[j].set(l.reach || 0, l.falloff ?? 2, Math.max(1e-3, l.reach > 0 ? l.reach * 0.12 : (l.unit || 1) * 0.6));
         }
         this.quad.render(r);
     }

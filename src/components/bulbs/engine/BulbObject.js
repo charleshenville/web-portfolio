@@ -108,6 +108,7 @@ function makeUniforms(shared) {
         uKeyCol: shared.uKeyCol,
         uFillCol: shared.uFillCol,
         uEnvInt: shared.uEnvInt,
+        ...(shared.lightList ? shared.lightList.uniforms() : {}), // a host's lights
     };
 }
 
@@ -132,6 +133,7 @@ export default class BulbObject {
         this.object = new THREE.Group();
         this.object.name = 'bulb';
         this.uniforms = makeUniforms(shared);
+        this.lights = shared.lightList || null;
         this.mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshBasicMaterial());
         this.mesh.frustumCulled = false;
         this.mesh.renderOrder = 10;
@@ -159,7 +161,7 @@ export default class BulbObject {
         if (pass) { pass.gbuffer.dispose(); pass.depth.dispose(); }
         this.mesh.material = new THREE.ShaderMaterial({
             vertexShader: VERT,
-            fragmentShader: FRAG,
+            fragmentShader: FRAG(this.lights),
             uniforms: this.uniforms,
             defines: { ...defines },
             side: THREE.BackSide,
