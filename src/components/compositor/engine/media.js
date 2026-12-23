@@ -16,7 +16,9 @@
 import * as THREE from 'three';
 import { sourceUrl, storeUpload } from '../../../lib/scanAssets/screenVideo';
 import { computeSpectrogram } from '../../../lib/audioScene';
-import { clipSourceTime, sourceSpan } from '../model/timeline';
+import { clipSourceTime, sourceSpan, clipPitch } from '../model/timeline';
+import { startPitchWorker } from './pitchWorker';
+import { pitchShift } from './pitchShift';
 
 const PUB = process.env.PUBLIC_URL || '';
 
@@ -91,6 +93,71 @@ export async function mediaBuffer(m) {
     return decodeUrl(await mediaUrl(m));
 }
 
+// ---- Pitch: a clip's sound moved in pitch, its tempo kept --------------------------------
+//
+// A clip's Pitch (semitones and cents) plays a copy of its whole source moved that far
+// (engine/pitchShift.js, in a worker), the same length, so its in point,
+// rate and loops read it as they read the original. Each (sound, cents) is
+// made once.
+
+const pitched = new WeakMap(); // AudioBuffer -> Map(cents -> Promise<AudioBuffer>)
+let pitchWorker;
+let pitchSeq = 0;
+const pitchJobs = new Map(); // id -> { resolve, reject }
+
+/** `copies()`'s channels moved `cents`: in the worker, or here where there is none. */
+function shiftChannels(copies, cents) {
+    if (pitchWorker === undefined) {
+        pitchWorker = startPitchWorker();
+        if (pitchWorker) {
+            pitchWorker.onmessage = ({ data }) => {
+                const job = pitchJobs.get(data.id);
+                if (!job) return;
+                pitchJobs.delete(data.id);
+                if (data.error) job.reject(new Error(data.error)); else job.resolve(data.channels);
+            };
+            pitchWorker.onerror = (e) => {
+                // A worker that won't run: everything waiting (and to come) is done here instead.
+                pitchWorker = null;
+                pitchJobs.forEach((job) => job.resolve(null));
+                pitchJobs.clear();
+                e.preventDefault?.();
+            };
+        }
+    }
+    if (!pitchWorker) return Promise.resolve(pitchShift(copies(), cents));
+    const id = ++pitchSeq;
+    const channels = copies();
+    return new Promise((resolve, reject) => {
+        pitchJobs.set(id, { resolve, reject });
+        pitchWorker.postMessage({ id, channels, cents }, channels.map((c) => c.buffer));
+    }).then((out) => out || pitchShift(copies(), cents));
+}
+
+/** Whether `buf` moved `cents` is made yet (so a mix that needs it is quick). */
+export const isPitched = (buf, cents) => !!pitched.get(buf)?.has(Math.round(cents));
+
+/** `buf` moved `cents` in pitch (same length, same rate), made once. */
+export function pitchedBuffer(buf, cents) {
+    const c = Math.round(Number(cents) || 0);
+    if (!buf || !c) return Promise.resolve(buf);
+    if (!pitched.has(buf)) pitched.set(buf, new Map());
+    const made = pitched.get(buf);
+    if (!made.has(c)) {
+        // Copies go to the worker (transferred), the decoded sound stays as it is.
+        const copies = () => Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i).slice());
+        made.set(c, shiftChannels(copies, c).then((out) => {
+            const res = new AudioBuffer({ numberOfChannels: out.length, length: buf.length, sampleRate: buf.sampleRate });
+            out.forEach((ch, i) => res.copyToChannel(ch, i));
+            return res;
+        }).catch((e) => {
+            made.delete(c);
+            throw e;
+        }));
+    }
+    return made.get(c);
+}
+
 /**
  * Mix the project's sound into one buffer starting at timeline 0. `music`
  * mixes only the audio tracks (what the controllers listen to), each at its
@@ -116,7 +183,8 @@ export async function mixProject(project, { music = false, trackId = null } = {}
         return !music || c.trackId === trackId;
     });
     if (!wanted.length) return null;
-    const bufs = await Promise.all(wanted.map((c) => mediaBuffer(media.get(c.mediaId))));
+    // (A clip with a Pitch plays its sound moved that far.)
+    const bufs = await Promise.all(wanted.map(async (c) => pitchedBuffer(await mediaBuffer(media.get(c.mediaId)), clipPitch(c))));
     let end = 0;
     wanted.forEach((c) => { end = Math.max(end, c.start + c.dur); });
     const length = Math.max(1, Math.ceil(end * MIX_RATE));

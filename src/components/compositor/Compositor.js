@@ -11,11 +11,11 @@
 import React, {
     useCallback, useEffect, useMemo, useRef, useState,
 } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
     Play, Pause, SkipBack, Eye, Orbit, Pencil, PanelRight, Undo2, Redo2, Save, FolderOpen,
     Download, Upload, FilePlus, Move3d, Rotate3d, Scale3d, Volume2, VolumeX, Repeat, Copy, Trash2,
-    Video, Ghost, Pyramid, Square, Smartphone, Scan, Magnet, RectangleVertical,
+    Video, Ghost, Pyramid, Square, Smartphone, Scan, Magnet, RectangleVertical, Workflow,
 } from 'lucide-react';
 import { Film } from './ui/icons';
 import Engine, { cameraPoseAt } from './engine/Engine';
@@ -28,6 +28,7 @@ import { breakdownSoundKey } from './engine/breakdownAudio';
 import useBreakdowns from './ui/useBreakdowns';
 import { PairDialog } from './ui/BreakdownPanel';
 import SocialOverlay, { SOCIAL_UIS, SafeZoneGuide } from './ui/SocialOverlay';
+import Pipeline, { PIPELINE_API } from './ui/Pipeline';
 import {
     createProject, ensureTakeScene, addStageScene, takeMedia, takeKind, makeObject, newId, pruneScenes, removeScenes as dropScenes, migrateSuns, migrateProjectOverlays,
     outputForFirstVideo,
@@ -52,7 +53,7 @@ import {
     addGroup, ungroup, renameGroup, moveController, nextGroupName, groupFoldKey, groupsOf,
 } from './model/controllerGroups';
 import {
-    projectDuration, firstFit, clipEnd, is3D, clipSourceTime, retimeClips, semitoneRate,
+    projectDuration, firstFit, clipEnd, is3D, clipSourceTime, retimeClips, semitoneRate, clipPitch,
 } from './model/timeline';
 import { OBJECT_TYPES, SHAPE_KINDS, defaultParams, isPatchType } from './model/schema';
 import {
@@ -82,6 +83,7 @@ import Timeline from './ui/Timeline';
 import FrameTextOverlay from './ui/FrameTextOverlay';
 import TrackFrameOverlay from './ui/TrackFrameOverlay';
 import ExportDialog from './ui/ExportDialog';
+import { studioPresetOf } from './model/studioPresets';
 import styles from './compositor.module.css';
 
 // How each kind of Visualizer starts, beyond the type's defaults: its shape over the frame, and a look that suits it.
@@ -99,6 +101,8 @@ const METER_PRESETS = {
 const MANIFEST_URL = `${process.env.PUBLIC_URL}/mv/manifest.json`;
 
 const HISTORY = 120;
+// What Delete can remove: anything but a scene's standing objects (a Sun can go, and be added back).
+const deletable = (type) => !!type && (!type.unique || !!type.removable);
 const MODES = [
     ['preview', 'Preview', Eye, 'As rendered: the program camera, with effects'],
     ['orbit', 'Orbit', Orbit, 'Free camera with effects: drag to orbit, WASD to fly'],
@@ -316,7 +320,9 @@ export default function Compositor() {
         engineRef.current = engine;
         // A handle for poking at it from the console while developing.
         if (process.env.NODE_ENV !== 'production') {
-            window.__compositor = { engine, project: () => projRef.current, seek: (t) => transportRef.current.seek(t) };
+            window.__compositor = {
+                engine, project: () => projRef.current, seek: (t) => transportRef.current.seek(t), mix: () => transportRef.current.buffer,
+            };
         }
         const offPick = engine.on('pick', (id) => setSelection(id ? { kind: 'object', id } : null));
         // A scan's mesh edited: kept at once (the engine reads it next frame), saved when asked.
@@ -550,7 +556,7 @@ export default function Compositor() {
     // ---- Sound: the mix the transport plays, and what the controllers hear --------
 
     const audioKey = useMemo(() => JSON.stringify({
-        c: project.clips.map((c) => [c.trackId, c.mediaId, c.start, c.in, c.dur, c.rate, c.loop, c.withAudio]),
+        c: project.clips.map((c) => [c.trackId, c.mediaId, c.start, c.in, c.dur, c.rate, c.loop, c.withAudio, clipPitch(c)]),
         t: project.tracks.map((t) => [t.id, t.kind, t.params?.visible, t.params?.gain, t.params?.vizGain, t.params?.soundHidden]),
         // The video tracks some controller listens to (their sound is analysed alone).
         l: [...new Set(project.controllers.map((c) => c.track).filter(Boolean))].sort(),
@@ -565,6 +571,8 @@ export default function Compositor() {
                 // audio track, at its Visualizer gain); and each audio track's own,
                 // for the controllers that listen to one.
                 const P0 = projRef.current;
+                // (A pitched clip's sound is made the first time: a second or so a minute of it.)
+                if (P0.clips.some((c) => clipPitch(c))) setStatus('Pitching audio…');
                 // (And each video track a controller listens to: its clips' own sound.)
                 const heard = new Set(P0.controllers.map((c) => c.track).filter(Boolean));
                 const audioTracks = P0.tracks.filter((t) => t.kind === 'audio' || (t.kind === 'video' && heard.has(t.id)));
@@ -612,15 +620,22 @@ export default function Compositor() {
 
     // ---- Takes, library, uploads ------------------------------------------------------
 
+    // Scan takes and depth takes (backend/vidtrack/depth_take.py), each
+    // with its kind (model/project takeKind). Read again when the Pipeline
+    // page publishes one.
+    const refreshTakes = useCallback(() => fetch(MANIFEST_URL, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : []))
+        .then((list) => {
+            const next = list.map((t) => ({ ...t, kind: takeKind(t) }));
+            setTakes(next);
+            return next;
+        })
+        .catch(() => null), []);
+
     useEffect(() => {
-        // Scan takes and depth takes (backend/vidtrack/depth_take.py), each
-        // with its kind (model/project takeKind).
-        fetch(MANIFEST_URL).then((r) => (r.ok ? r.json() : []))
-            .then((list) => setTakes(list.map((t) => ({ ...t, kind: takeKind(t) }))))
-            .catch(() => setTakes([]));
+        refreshTakes().then((list) => { if (!list) setTakes([]); });
         listUploads().then(setUploads);
         listProjects().then(setRepoProjects);
-    }, []);
+    }, [refreshTakes]);
 
     // ---- Actions --------------------------------------------------------------------------
 
@@ -901,7 +916,8 @@ export default function Compositor() {
         let params = {};
         let extra;
         if (sceneId) {
-            const grounded = ['protagonist', 'sackboy', 'cat', 'prop', 'model'].includes(type);
+            // (A Fractal tree grows up from where it stands.)
+            const grounded = ['protagonist', 'sackboy', 'cat', 'prop', 'model', 'fractalTree'].includes(type);
             const at = scanCentre(sceneId, grounded);
             const r = scanRadius(sceneId);
             if (type === 'cloud') params = { ...at, radius: r * 1.4, pointSize: Math.max(0.0015, r * 0.004), maxPoints: 40000, samples: 20000 };
@@ -910,6 +926,27 @@ export default function Compositor() {
             if (type === 'equation' || type === 'spline' || type === 'soundSpline') params = { ...at, scale: Math.round(r * 0.6 * 1000) / 1000 || 1 };
             // A Manifold is about four units across in its own: scaled to a little over half the scan's.
             if (type === 'manifold') params = { ...at, scale: Math.round(r * 0.3 * 1000) / 1000 || 1 };
+            // A Bulb is about three units across in its own (a third of the scan's), a Fractal tree about as tall (a little over half).
+            if (type === 'bulb') params = { ...at, scale: Math.round(r * 0.25 * 1000) / 1000 || 1 };
+            if (type === 'fractalTree') params = { ...at, scale: Math.round(r * 0.4 * 1000) / 1000 || 1 };
+            // A glyph about a third of the scan across; a swarm through a box about the scan, or on a depth take's real scene.
+            if (type === 'glyph') params = { ...at, ...(engineRef.current?.facingRotation(sceneId) || {}), pitch: Math.round(r * 0.04 * 10000) / 10000 || 0.05 };
+            if (type === 'glyphSwarm') {
+                const rig = engineRef.current?.rig(sceneId);
+                const s3 = (k) => Math.round(r * k * 1000) / 1000 || 1;
+                params = rig?.isDepth
+                    ? { source: 'depth', glyphSize: Math.round((rig.zMed || r) * 0.012 * 1000) / 1000 || 0.1, count: 600 }
+                    : { ...at, boxW: s3(2), boxH: s3(1), boxD: s3(2), sphereR: s3(1), glyphSize: s3(0.08) };
+            }
+            // A light a little over the scan's middle; fog's box about the scan, its level the scan's floor.
+            if (type === 'light') params = { ...at, posY: Math.round((at.posY + r * 0.5) * 1000) / 1000, range: Math.round(r * 3 * 100) / 100 };
+            if (type === 'fog') {
+                const floor = scanCentre(sceneId, true);
+                const s = (k) => Math.round(r * k * 1000) / 1000 || 1;
+                params = {
+                    ...at, posY: floor.posY, width: s(1.6), height: s(0.6), depth: s(1.6), noiseScale: s(0.3), density: Math.round((0.6 / r) * 1000) / 1000 || 0.08,
+                };
+            }
             if (type === 'shape') {
                 // A fifth of the scan across, at its middle.
                 const s = Math.round(r * 0.2 * 1000) / 1000 || 0.5;
@@ -991,16 +1028,62 @@ export default function Compositor() {
         if (type === 'meter') obj.name = METER_KINDS.find(([v]) => v === obj.params.kind)?.[1] || obj.name;
         // A shape is named for what it starts as (Cube, Sphere 2…).
         const kind = type === 'shape' ? obj.params.shape : null;
-        if (kind) obj.name = SHAPE_KINDS.find(([v]) => v === kind)?.[1] || obj.name;
+        if (kind && !given?.name) obj.name = SHAPE_KINDS.find(([v]) => v === kind)?.[1] || obj.name;
         const same = projRef.current.objects.filter((o) => o.type === type && o.sceneId === sceneId && (!kind || o.params.shape === kind)
             && (type !== 'meter' || o.params.kind === obj.params.kind)
             // Solve cameras are named apart (Solve camera, Solve camera 2…).
             && (type !== 'camera' || o.params.source !== 'solve')).length;
         if (same && !given?.name) obj.name = `${obj.name} ${same + 1}`;
+        // A given name (Ground, Wall…) is numbered among its scene's own.
+        if (given?.name) {
+            const taken = new Set(projRef.current.objects.filter((o) => o.sceneId === sceneId).map((o) => o.name));
+            for (let i = 2; taken.has(obj.name); i++) obj.name = `${given.name} ${i}`;
+        }
+        // A Bulb or a Fractal tree opens on its first group, where its tool's presets load; a Glyph or swarm on its glyphs.
+        if (['bulb', 'fractalTree', 'glyph', 'glyphSwarm'].includes(type)) openGroups.current.add(`${obj.id}:${OBJECT_TYPES[type].groups[0].title}`);
         apply((p) => ({ ...p, objects: [...p.objects, obj] }), true);
         setSelection({ kind: 'object', id: obj.id });
         return obj;
     }, [apply]);
+
+    // ---- Scene geometry: stand-ins fitted to a depth take's real scene ----------------------
+    // (ui/SceneGeometry.js, engine/sceneFitTool.js). Picking stays on across
+    // fits, each made a Shape and selected, until stopped (Esc, or its button).
+    const [sceneFit, setSceneFit] = useState(null); // { sceneId, kind } while picking
+    const sceneFitRef = useRef(null);
+    sceneFitRef.current = sceneFit;
+    const placeFit = useCallback((sceneId, fit) => {
+        addObject(`shape:${fit.params.shape}`, sceneId, null, false, { name: fit.name, params: fit.params });
+        setStatus(fit.note);
+    }, [addObject]);
+    const stopSceneFit = useCallback(() => {
+        engineRef.current?.stopSceneFit();
+        setSceneFit(null);
+    }, []);
+    const startSceneFit = useCallback((sceneId, kind) => {
+        engineRef.current?.startSceneFit({
+            sceneId,
+            kind,
+            onFit: (fit) => placeFit(sceneId, fit),
+            onMessage: setStatus,
+            // The ground is one fit; planes and boxes keep picking.
+            onDone: () => { engineRef.current?.stopSceneFit(); setSceneFit(null); },
+        });
+        setSceneFit({ sceneId, kind });
+        setStatus({
+            box: 'Pick a box: click a face, or drag round one',
+            ground: 'Click the ground',
+        }[kind] || 'Pick a plane: click a surface, or drag round one');
+    }, [placeFit]);
+    const fitGround = useCallback(async (sceneId) => {
+        setStatus('Finding the ground across the take\u2026');
+        try {
+            const fit = await engineRef.current.fitGround(sceneId);
+            placeFit(sceneId, fit);
+        } catch (e) {
+            setStatus(`Couldn\u2019t find the ground: ${e.message}`);
+        }
+    }, [placeFit]);
 
     /**
      * Something in the program's stack (model/stack.js: a 2D object, an
@@ -1352,6 +1435,27 @@ export default function Compositor() {
         return clips === p.clips ? p : { ...p, clips };
     }, done, `semitones:${clipId || trackId}`), [apply]);
 
+    /**
+     * Pitch (tempo kept: engine/pitchShift.js) for clip `clipId`, or for
+     * every clip on track `trackId`: `patch` sets its semitones and/or cents
+     * ({ st, ct }). Nothing moves in time.
+     */
+    const setPitch = useCallback(({ clipId = null, trackId = null }, patch) => apply((p) => {
+        const kinds = new Map(p.media.map((m) => [m.id, m.kind]));
+        const val = (v, lim) => Math.max(-lim, Math.min(lim, Math.round(Number(v) || 0)));
+        let changed = false;
+        const clips = p.clips.map((x) => {
+            if (!(clipId ? x.id === clipId : x.trackId === trackId) || kinds.get(x.mediaId) === 'stage') return x;
+            const { pitchSt, pitchCt, ...rest } = x;
+            const st = 'st' in patch ? val(patch.st, 24) : (pitchSt || 0);
+            const ct = 'ct' in patch ? val(patch.ct, 100) : (pitchCt || 0);
+            if (st === (pitchSt || 0) && ct === (pitchCt || 0)) return x;
+            changed = true;
+            return { ...rest, ...(st ? { pitchSt: st } : {}), ...(ct ? { pitchCt: ct } : {}) };
+        });
+        return changed ? { ...p, clips } : p;
+    }, false, `pitch:${clipId || trackId}`), [apply]);
+
     const splitClip = useCallback((id) => {
         const t = transportRef.current.now();
         const c = projRef.current.clips.find((x) => x.id === id);
@@ -1481,8 +1585,9 @@ export default function Compositor() {
         setSelection({ kind: 'clip', id: clip.id });
     }, [apply]);
 
-    const addTake = useCallback(async (takeId) => {
-        const take = takes.find((t) => t.id === takeId);
+    /** A take from the manifest into the media bin (`entry`: its manifest entry, if just read). */
+    const addTake = useCallback(async (takeId, entry = null) => {
+        const take = entry || takes.find((t) => t.id === takeId);
         const url = `${process.env.PUBLIC_URL}/mv/${takeId}/${takeId}.mp4`;
         const info = await probe(url, 'video');
         let created;
@@ -1788,6 +1893,51 @@ export default function Compositor() {
         else go();
     }, []);
     const navigate = useNavigate();
+
+    // ---- The Pipeline page (/vfx/compositor/pipeline, ui/Pipeline.js) ----------------------
+    // Drawn over the editor, which stays mounted: the project, its undo
+    // history and the engine are all as they were on the way back.
+    const location = useLocation();
+    const onPipeline = /\/vfx\/compositor\/pipeline\/?$/.test(location.pathname);
+    const pipelineRef = useRef(onPipeline);
+    pipelineRef.current = onPipeline;
+    const [pipelineCount, setPipelineCount] = useState(0);
+    const wasPipeline = useRef(onPipeline);
+    useEffect(() => {
+        if (onPipeline) {
+            wasPipeline.current = true;
+            const tr = transportRef.current;
+            if (tr?.playing) { tr.pause(); setPlaying(false); }
+            return undefined;
+        }
+        // Back in the editor: takes it published are in Add media > Take.
+        if (wasPipeline.current) refreshTakes();
+        wasPipeline.current = false;
+        // Runs going, as a count on the bar's Pipeline button. A peek never
+        // starts the pipeline server, nor keeps it up.
+        let stop = false;
+        const peek = () => {
+            if (document.hidden) return;
+            fetch(`${PIPELINE_API}/summary?peek`, { cache: 'no-store' })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d) => { if (!stop) setPipelineCount(d ? d.running + d.queued : 0); })
+                .catch(() => { if (!stop) setPipelineCount(0); });
+        };
+        peek();
+        const id = setInterval(peek, 8000);
+        return () => { stop = true; clearInterval(id); };
+    }, [onPipeline, refreshTakes]);
+    const addPublishedTake = useCallback(async (takeId) => {
+        const list = await refreshTakes();
+        const m = await addTake(takeId, list?.find((t) => t.id === takeId));
+        if (m) placeMedia(m.id);
+        navigate('/vfx/compositor');
+    }, [refreshTakes, addTake, placeMedia, navigate]);
+    const projectTakes = useMemo(
+        () => new Set(project.media.filter((m) => m.kind === 'take').map((m) => m.src?.take)),
+        [project.media],
+    );
+
     useEffect(() => {
         const onUnload = (e) => {
             if (!isDirty()) return;
@@ -1840,12 +1990,21 @@ export default function Compositor() {
 
     const openFile = useCallback(async (file) => {
         try {
+            // A Bulbs or Fractalizer preset is a Bulb or Fractal tree with its look, added to the scene in view.
+            const pr = studioPresetOf(await file.text(), file.name);
+            if (pr) {
+                const sceneId = engineRef.current?.activeSceneId || projRef.current.scenes[0]?.id;
+                if (!sceneId) throw new Error('no scene to put it in');
+                addObject(pr.type, sceneId, null, false, { name: pr.name, params: pr.params });
+                setStatus(`Added ${pr.name} (${OBJECT_TYPES[pr.type].label}) from ${file.name}`);
+                return;
+            }
             replaceProject(await readProjectFile(file));
             setStatus(`Opened ${file.name}`);
         } catch (e) {
             setStatus(`Could not open ${file.name}: ${e.message}`);
         }
-    }, [replaceProject]);
+    }, [replaceProject, addObject]);
 
     const newProject = useCallback(() => {
         guard('start a new project', () => replaceProject(createProject()));
@@ -1870,7 +2029,15 @@ export default function Compositor() {
     useEffect(() => {
         const onKey = (e) => {
             const tag = e.target?.tagName;
-            if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+            const typing = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+            // The Pipeline page is over the editor; its keys are its own, and
+            // letters stay out of the engine's fly keys underneath.
+            if (pipelineRef.current) {
+                if (!typing && !e.metaKey && !e.ctrlKey && /^[a-z0-9]$/i.test(e.key)) e.preventDefault();
+                return;
+            }
+            if (typing) return;
+            if (e.key === 'Escape' && sceneFitRef.current) { e.preventDefault(); stopSceneFit(); return; }
             const mod = e.metaKey || e.ctrlKey;
             const sel = selectionRef.current;
             // In mesh edit mode its keys (and undo) are the mesh's.
@@ -1925,7 +2092,7 @@ export default function Compositor() {
                 if (sel.kind === 'clip') removeClip(sel.id);
                 else if (sel.kind === 'variable') removeVariable(sel.id);
                 else if (sel.kind === 'script') removeScript(sel.id);
-                else if (sel.kind === 'object' && !OBJECT_TYPES[projRef.current.objects.find((o) => o.id === sel.id)?.type]?.unique) removeObject(sel.id);
+                else if (sel.kind === 'object' && deletable(OBJECT_TYPES[projRef.current.objects.find((o) => o.id === sel.id)?.type])) removeObject(sel.id);
                 return;
             }
             // S (or C) cuts what is selected at the playhead: a Switch on to
@@ -1957,7 +2124,7 @@ export default function Compositor() {
         // Capture phase, ahead of the engine's fly keys.
         window.addEventListener('keydown', onKey, true);
         return () => window.removeEventListener('keydown', onKey, true);
-    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, removeScript, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, duplicateController, pasteObjects]);
+    }, [undo, redo, save, togglePlay, playStop, restack, seek, removeClip, removeObject, removeVariable, removeScript, cutSwitch, addKey, splitClip, mode, copySelection, removeSelection, duplicateClip, duplicateController, pasteObjects, stopSceneFit]);
 
     // ---- Timeline splitter ----------------------------------------------------------------------
 
@@ -2016,6 +2183,10 @@ export default function Compositor() {
         // An imported model's adapter: whether it has loaded, and what is in it.
         modelOf: (id) => engineRef.current?.adapterOf(id)?.adapter || null,
         rig: (sceneId) => engineRef.current?.rig(sceneId) || null,
+        sceneFit,
+        startSceneFit,
+        stopSceneFit,
+        fitGround,
         stageEl: engineRef.current?.stage || null,
         pulsePreset: (sceneId, kind, which, type) => engineRef.current?.pulsePreset(sceneId, kind, which, type) || null,
         roto,
@@ -2073,6 +2244,8 @@ export default function Compositor() {
         restack,
         // The colour on the frame at a point, with `owner`'s grade left out (a grade's eyedropper).
         pickColor: (x, y, owner) => engineRef.current?.pickColor(x, y, owner) || null,
+        // The last frame drawn (controllers and links at the playhead), for reading what a linked parameter is now.
+        frameNow: () => engineRef.current?.lastFrame || null,
         engineCanvas: () => engineRef.current?.renderer?.domElement || null,
         // The scene shown now (the program's at the playhead, or the selection's while editing), for new 2D objects.
         activeScene: () => engineRef.current?.activeSceneId || projRef.current.scenes[0]?.id || null,
@@ -2098,6 +2271,7 @@ export default function Compositor() {
         newCutId,
         updateClip,
         setSemitones,
+        setPitch,
         removeClip,
         splitClip,
         duplicateClip,
@@ -2237,6 +2411,19 @@ export default function Compositor() {
                             {anyMissing ? `${missingMedia.size} media file${missingMedia.size > 1 ? 's' : ''} need relocating` : status}
                         </span>
                     )}
+                    {/* Only under the dev server, which is what runs the pipeline (no repo projects: none here). */}
+                    {repoProjects !== null && (
+                        <button
+                            type="button"
+                            className={styles.btn}
+                            title={`The take pipeline: make a depth take from a video, or a scan take from a video and its GLB, and watch takes run${pipelineCount ? ` (${pipelineCount} going)` : ''}`}
+                            onClick={() => navigate('/vfx/compositor/pipeline')}
+                        >
+                            <Workflow size={14} />
+                            <span className={styles.btnLabel}>Pipeline</span>
+                            {pipelineCount > 0 && <span className={styles.plBadge}>{pipelineCount}</span>}
+                        </button>
+                    )}
                     <button type="button" className={styles.btn} title="Export an MP4, or one frame as a PNG" disabled={!project.clips.length} onClick={() => setDialog('export')}>
                         <Film size={14} />
                         <span className={styles.btnLabel}>Export</span>
@@ -2260,7 +2447,19 @@ export default function Compositor() {
                     <button type="button" className={`${styles.btn} ${sideOpen ? styles.btnOn : ''}`} title="Sidebar" onClick={() => setSideOpen(!sideOpen)}><PanelRight size={14} /></button>
                 </header>
 
-                <div className={styles.view}>
+                <div
+                    className={styles.view}
+                    // A Bulbs or Fractalizer preset dropped on the picture adds its object (projects open from Open).
+                    onDragOver={(e) => { if (Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault(); }}
+                    onDrop={async (e) => {
+                        if (!e.dataTransfer.files?.length) return;
+                        e.preventDefault();
+                        const f = Array.from(e.dataTransfer.files).find((x) => /\.json$/i.test(x.name));
+                        if (!f) { setStatus('Drop a Bulbs or Fractalizer preset (.json) here'); return; }
+                        const pr = studioPresetOf(await f.text(), f.name);
+                        if (pr) openFile(f); else setStatus(`${f.name} is not a Bulbs or Fractalizer preset (open projects from Open)`);
+                    }}
+                >
                     <div ref={mountRef} className={styles.mount} />
                     <span className={styles.viewBadge}>{mode}</span>
                     {recordingId && <span className={styles.recBadge}>● REC PATH</span>}
@@ -2277,8 +2476,9 @@ export default function Compositor() {
                     {social.on && <SocialOverlay mount={engineRef.current?.stage} kind={social.kind} safe={social.safe} />}
                     {social.guide && <SafeZoneGuide mount={engineRef.current?.stage} />}
                     {!project.clips.length && <span className={styles.viewHint}>Add a take, a 3D stage or a video from Media to start.</span>}
-                    {hasBase && meshEdit.on && <span className={styles.viewHint}>Mesh edit · 1 Connect · 2 Hole · 3 Move · 4 Erase · Enter fills (⇧ round a centre point) · Esc clears · Alt-drag orbits</span>}
-                    {hasBase && mode !== 'preview' && !meshEdit.on && <span className={styles.viewHint}>Drag to orbit · WASD / Q E to fly · F to frame · click to select · G R Y gizmo</span>}
+                    {sceneFit && <span className={styles.viewHint}>{sceneFit.kind === 'ground' ? 'Click the ground: it is followed through the whole take · Alt-drag orbits · Esc stops' : `Pick a ${sceneFit.kind} · click a surface, or drag a box round one · Alt-drag orbits · Esc stops`}</span>}
+                    {!sceneFit && hasBase && meshEdit.on && <span className={styles.viewHint}>Mesh edit · 1 Connect · 2 Hole · 3 Move · 4 Erase · Enter fills (⇧ round a centre point) · Esc clears · Alt-drag orbits</span>}
+                    {!sceneFit && hasBase && mode !== 'preview' && !meshEdit.on && <span className={styles.viewHint}>Drag to orbit · WASD / Q E to fly · F to frame · click to select · G R Y gizmo</span>}
                 </div>
 
                 <Sidebar open={sideOpen} />
@@ -2376,6 +2576,16 @@ export default function Compositor() {
                 </div>
             )}
             {dialog === 'pair' && <PairDialog onClose={() => setDialog(null)} />}
+            {onPipeline && (
+                <Pipeline
+                    takes={takes}
+                    projectTakes={projectTakes}
+                    onAddTake={addPublishedTake}
+                    onTakesChanged={refreshTakes}
+                    onEditor={() => navigate('/vfx/compositor')}
+                    onHome={() => guard('leave the compositor', () => navigate('/'))}
+                />
+            )}
             {dialog === 'video' && (
                 <div className={styles.modal} onClick={() => setDialog(null)}>
                     <div className={styles.dialog} onClick={(e) => e.stopPropagation()}>

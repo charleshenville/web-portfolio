@@ -119,5 +119,35 @@
     {
         "id": "cartwheel",
         "label": "Cartwheel"
+    },
+    {
+        "id": "parktag",
+        "label": "Park Tag",
+        "kind": "depth"
+    },
+    {
+        "id": "rosedalebridge",
+        "label": "Rosedale Bridge",
+        "kind": "depth"
+    },
+    {
+        "id": "bbpark",
+        "label": "Bbpark",
+        "kind": "depth"
+    },
+    {
+        "id": "newgarden",
+        "label": "Newgarden",
+        "kind": "depth"
+    },
+    {
+        "id": "bridge_1",
+        "label": "Bridge 1",
+        "kind": "depth"
+    },
+    {
+        "id": "skyline_2",
+        "label": "Skyline 2",
+        "kind": "depth"
     }
 ]

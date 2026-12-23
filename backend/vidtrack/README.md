@@ -265,15 +265,36 @@ Eyez: 285/285 frames, median 1171 inliers, flow residual 3-4 px; the focal
 settled at 1660-2160 px (the take is mostly a still framing, then a quick
 sideways move at the end, where frames 272-280 sit at ~15 px).
 
-## Batches and the take monitor
+## The Pipeline page, and batches
 
-Every run of `pipeline.py` or `depth_take.py` shows in the take monitor
-(`backend/utils/`, see its README): it starts by itself with the first run,
-at http://127.0.0.1:8790, and stops a minute after the last one ends. Each
-run's output also lands in `work/_runs/<run>.log`.
+Takes are made and watched from the compositor: its bar's **Pipeline**
+button, or http://localhost:3000/#/vfx/compositor/pipeline under `npm start`.
+A **depth take** is a video alone; a **scan take** a video and its GLB. Drop
+the files in, check the name (taken from the video's) and the options (the
+focal, the camera solved or still and the model for a depth take; the zoom
+and interior flags for a scan take; anything else as command-line arguments),
+and **Upload and run**. Files land in `work/_uploads/`, named by their
+contents; takes run one at a time, never alongside another run (one from a
+terminal waits too). Each run shows its stages, how far through the current
+one it is (frames written, depth's frames and rate, packing, the camera
+odometry and bundle adjustment, the focal sweep and anchors, refine's frame),
+its log, and what it has made so far: for a scan take the solve (frames,
+inliers, the focal through a zoom take) and the verify sheets, for a depth
+take the depth pack, the camera track and the preview video. A run can be
+stopped (it keeps what it made), a queued one cancelled, a failed or stopped
+one resumed from the stage it ended on, and a published take added to the
+open project. Leaving for the page and coming back keeps the project.
+
+Behind it is `backend/utils/pipeline_server.py` (see its README), which the
+dev server starts the first time the page asks. A take it starts runs in its
+own session, so it outlives the dev server.
+
+Every run of `pipeline.py` or `depth_take.py`, however it was started, is
+recorded in `work/_runs/` and shows on the page, with its output in
+`work/_runs/<run>.log`.
 
 `batch.py` runs a list of takes, scan or depth, one after another, and the
-monitor shows the whole queue:
+page shows the whole queue:
 
 ```
 ../venv/bin/python batch.py jobs.json   # resumable; --retry, --redo NAME
@@ -522,6 +543,7 @@ roto_server.py   the compositor's Roto mode back end (started by npm start)
 roto/<name>.json a take's roto session: objects, clicks, brush strokes
 pipeline.py      orchestrator
 batch.py         runs a list of takes (scan or depth) one after another
+../utils/        run records and the Pipeline page's back end (pipeline_server.py)
 depth_take.py    orchestrator for a take with no scan: per-frame depth instead
 depth.py         Video Depth Anything over a take -> raw.npy, the depth pack, a preview
 vda/             Video Depth Anything, vendored and trimmed (see vda/README.md)

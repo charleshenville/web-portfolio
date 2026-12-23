@@ -57,6 +57,11 @@ export const clipEnd = (c) => c.start + c.dur;
 
 /** The rate `st` semitones gives: speed and pitch together, as tape does (2^(st/12)). */
 export const semitoneRate = (st) => 2 ** (Math.max(-48, Math.min(48, Number(st) || 0)) / 12);
+/**
+ * A clip's Pitch in cents: its semitones and cents (pitchSt, pitchCt), the
+ * tempo kept (engine/pitchShift.js), within two octaves either way.
+ */
+export const clipPitch = (c) => Math.max(-2400, Math.min(2400, Math.round((Number(c?.pitchSt) || 0) * 100 + (Number(c?.pitchCt) || 0))));
 /** A rate's semitones (rounded to hundredths). */
 export const rateSemitones = (rate) => Math.round(12 * Math.log2(rate > 0 ? rate : 1) * 100) / 100;
 

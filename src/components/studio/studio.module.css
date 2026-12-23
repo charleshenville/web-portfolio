@@ -1,0 +1,44 @@
+/* The studio tools' own bits; the rest is Manifolds' (manifolds.module.css). */
+
+.gizmoBar {
+    position: absolute;
+    left: 10px;
+    top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 10px;
+    z-index: 2;
+}
+
+.seg {
+    display: flex;
+    background: rgba(10, 12, 14, 0.72);
+    border: 1px solid rgba(236, 235, 230, 0.18);
+}
+
+.seg button {
+    background: none;
+    border: none;
+    color: rgba(236, 235, 230, 0.7);
+    font: inherit;
+    letter-spacing: 0.04em;
+    padding: 4px 8px;
+    cursor: pointer;
+}
+
+.seg button:hover {
+    color: #fff;
+}
+
+.seg .segOn {
+    color: #38e1ff;
+}
+
+.gizmoHint {
+    padding: 3px 7px;
+    background: rgba(10, 12, 14, 0.72);
+    color: rgba(236, 235, 230, 0.6);
+    letter-spacing: 0.04em;
+}

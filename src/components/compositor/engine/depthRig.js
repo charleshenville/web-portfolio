@@ -12,8 +12,11 @@
 //             punching them out, the points-only glow.
 //   surface   the depth as a mesh (every second pixel, torn where depth
 //             jumps): what hides things placed behind the real scene (the
-//             Take's "Hide behind scan"), catches the sun's shadows, and
-//             what windows and text that hide behind the scan test against.
+//             Take's "Hide behind scan"), catches the sun's shadows and the
+//             glow of emissive points (as a scan's surface does: unless the
+//             Take says not), what windows and text that hide behind the
+//             scan test against, and what geometry is fitted to (fitGrid,
+//             engine/sceneFit.js: stand-ins on the real ground and walls).
 //   map       the frame's depth as a float texture, for the Depth map layer
 //             (depthMapLayer.js).
 //
@@ -41,7 +44,7 @@ import { takeBase } from './media';
 import {
     gradeUniforms, hookGrade, setGradeUniforms, disposeGrade,
 } from '../../../lib/pictureGrade';
-import { catchOnce, CATCH_BIT } from './emission';
+import { catchOnce, CATCH_BIT, makeGlowCatcher } from './emission';
 import Wisps from './wisps';
 import ParticleFlow from './particleFlow';
 import DepthPack from './depthPack';
@@ -312,7 +315,15 @@ export class DepthRig {
         this.catcher.receiveShadow = true;
         this.catcher.frustumCulled = false;
         this.catcher.visible = false;
+        // After stand-ins' catchers (theirs are 0 and 2): where geometry has
+        // been fitted to the scene, its clean surface takes the shadow and
+        // glow, and the depth's noisy one only catches what it doesn't cover.
+        this.catcher.renderOrder = 1;
         this.camGroup.add(this.catcher);
+        // The glow of emissive points on the real scene (engine/emission.js).
+        this.glowCatcher = makeGlowCatcher(geo);
+        this.glowCatcher.renderOrder = 3;
+        this.camGroup.add(this.glowCatcher);
     }
 
     get duration() { return this.track ? this.track.frame_count / this.track.fps : 0; }
@@ -564,6 +575,103 @@ export class DepthRig {
         if (!geo) return null;
         this.root.updateMatrixWorld(true);
         return { geometry: geo, matrixWorld: this.camGroup.matrixWorld };
+    }
+
+    /**
+     * This frame's depth surface for fitting geometry to (engine/sceneFit.js):
+     * its grid of vertices in the take's world (the scene root's frame), each
+     * one's depth from the camera, which have a surface (not sky), and where
+     * that camera was. Null until the depth is in.
+     */
+    fitGrid() {
+        if (!this.ensureSurface()) return null;
+        const S = this.surf;
+        const n = S.sw * S.sh;
+        this.camGroup.updateMatrix();
+        const e = this.camGroup.matrix.elements;
+        const P = new Float32Array(n * 3);
+        const ok = new Uint8Array(n);
+        const sky = this.ceiling * SKY;
+        for (let i = 0; i < n; i++) {
+            const x = S.pos[i * 3];
+            const y = S.pos[i * 3 + 1];
+            const z = S.pos[i * 3 + 2];
+            P[i * 3] = e[0] * x + e[4] * y + e[8] * z + e[12];
+            P[i * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+            P[i * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+            ok[i] = S.z[i] > 0 && S.z[i] < sky && Number.isFinite(S.z[i]) ? 1 : 0;
+        }
+        return {
+            sw: S.sw, sh: S.sh, P, z: Float32Array.from(S.z), ok,
+            eye: [e[12], e[13], e[14]],
+            frame: this.frame,
+        };
+    }
+
+    /**
+     * Points from across the whole take, each where its frame's camera puts
+     * it in the take's world (as edit mode's whole-take cloud, without the
+     * colours): a frame every `stepS` seconds, `per` points from each, never
+     * sky nor an edge in the depth. { P, z, camY (the height of the camera
+     * that saw each), count, frames, zMed, still }, for fitting what the
+     * camera sees all along (the ground of a walk).
+     */
+    async sampleTake({ stepS = 0.5, per = 3000, maxFrames = 40 } = {}) {
+        if (!this.track || !this.pack || !this.rays) return null;
+        const n = this.track.frame_count;
+        const every = Math.max(1, Math.round(stepS * this.track.fps));
+        let keys = [];
+        for (let f = 0; f < n; f += every) keys.push(f);
+        if (keys.length > maxFrames) keys = Array.from({ length: maxFrames }, (_, i) => keys[Math.round((i * (keys.length - 1)) / (maxFrames - 1))]);
+        const m = Math.min(per, this.N);
+        const P = new Float32Array(keys.length * m * 3);
+        const Z = new Float32Array(keys.length * m);
+        const camY = new Float32Array(keys.length * m);
+        const table = this.pack.table;
+        const sky = this.ceiling * SKY;
+        const amount = this.amount ?? 1;
+        const { W, H, perm, rays } = this;
+        const toWorld = new THREE.Matrix4();
+        const one = new THREE.Vector3(1, 1, 1);
+        let o = 0;
+        for (const f of keys) {
+            // eslint-disable-next-line no-await-in-loop
+            const codes = await this.pack.ensure(f);
+            if (this.disposed) return null;
+            const pose = this.poseOf(f);
+            if (!codes || !pose) continue;
+            const e = toWorld.compose(pose.pos, pose.quat, one).elements;
+            for (let k = 0; k < m; k++) {
+                const g = perm[k];
+                const z0 = table[codes[g]];
+                if (!(z0 > 0) || z0 >= sky) continue;
+                const gx = g % W;
+                const gy = (g / W) | 0;
+                let mx = z0;
+                let mn = z0;
+                if (gx > 0) { const q = table[codes[g - 1]]; if (q > mx) mx = q; if (q < mn) mn = q; }
+                if (gx < W - 1) { const q = table[codes[g + 1]]; if (q > mx) mx = q; if (q < mn) mn = q; }
+                if (gy > 0) { const q = table[codes[g - W]]; if (q > mx) mx = q; if (q < mn) mn = q; }
+                if (gy < H - 1) { const q = table[codes[g + W]]; if (q > mx) mx = q; if (q < mn) mn = q; }
+                if (mx / mn - 1 > WORLD_EDGE) continue;
+                const z = this.shaped(z0, amount);
+                const x = rays[k * 2] * z;
+                const y = rays[k * 2 + 1] * z;
+                P[o * 3] = e[0] * x + e[4] * y - e[8] * z + e[12];
+                P[o * 3 + 1] = e[1] * x + e[5] * y - e[9] * z + e[13];
+                P[o * 3 + 2] = e[2] * x + e[6] * y - e[10] * z + e[14];
+                Z[o] = z;
+                camY[o] = e[13];
+                o++;
+            }
+            // A breath between frames, so the editor keeps drawing.
+            // eslint-disable-next-line no-await-in-loop
+            await new Promise((r) => setTimeout(r, 0));
+        }
+        return {
+            P: P.subarray(0, o * 3), z: Z.subarray(0, o), camY: camY.subarray(0, o), count: o, frames: keys.length,
+            zMed: this.zMed, still: this.track.solver === 'static',
+        };
     }
 
     /** This frame's depth, in metres, as a float texture (for the Depth map layer). */
@@ -958,7 +1066,7 @@ export class DepthRig {
 
     /** The take's own parts, drawn first where stand-in shapes are (Engine.renderLayer). */
     get parts() {
-        return [this.cloud, this.wisps?.object, this.occluder, this.catcher].filter(Boolean);
+        return [this.cloud, this.wisps?.object, this.occluder, this.catcher, this.glowCatcher].filter(Boolean);
     }
 
     /** Put the points in front of the footage or behind it, and mark what the mattes do to them (`matte`). Returns how many are behind. */
@@ -979,10 +1087,11 @@ export class DepthRig {
             o.layers.enable(LAYER.SCAN_FRONT);
             o.layers.enable(LAYER.SCAN_BEHIND);
         });
-        if (this.catcher) {
-            this.catcher.layers.set(LAYER.FRONT);
-            this.catcher.layers.enable(LAYER.SCAN_FRONT);
-        }
+        [this.catcher, this.glowCatcher].forEach((o) => {
+            if (!o) return;
+            o.layers.set(LAYER.FRONT);
+            o.layers.enable(LAYER.SCAN_FRONT);
+        });
         return n;
     }
 
@@ -994,7 +1103,7 @@ export class DepthRig {
         this.dropWorld();
         this.pack?.dispose();
         this.wisps?.dispose();
-        [this.cloud, this.occluder, this.solidOccluder, this.catcher].forEach((o) => {
+        [this.cloud, this.occluder, this.solidOccluder, this.catcher, this.glowCatcher].forEach((o) => {
             if (!o) return;
             o.removeFromParent();
             o.material?.dispose();

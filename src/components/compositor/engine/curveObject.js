@@ -9,6 +9,18 @@
 //           camera; the solids can spin), flowing along it, jittered and
 //           pulsed by the bass as the old Curve's were; solid, or drawn by
 //           their edges alone (a cube's twelve, not its triangles')
+//   tube    (Solid, Round tube) a lit or glass tube round it, Sides round,
+//           its rings turned along it by parallel transport (no twist)
+//   wire    that tube's edges: rings and the lines along it, in wide lines
+//           of a fixed width, with arrowheads at its ends if asked
+//   voxels  the curve, Thickness across, made of voxels on the scene's grid
+//           or along it (turned with it), filled through or one across, some
+//           missing, some scattered off it
+//
+// The tube and the voxels take the look the glyphs and the Fractalizer's
+// branches have (engine/surfaceLook.js: lit, flat, normals or glass; glow);
+// all of the line's kinds share its samples (reveal, growth, series, taper,
+// colour and fade along it).
 //
 // Everything is a function of the timeline's time, so a paused frame holds
 // still and an export matches the preview.
@@ -18,11 +30,15 @@ import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { bassLevel } from '../../../lib/audioScene';
-import { isSeries, isPointsMode } from '../model/schema';
+import { isSeries, curveDraws } from '../model/schema';
 import { splineAt } from '../model/spline';
 import { solveLoose, isSplineObject } from '../model/globals';
 import { spinAt } from '../model/spin';
+import { gradientT, schemeAt, stopCount } from '../model/gradient';
 import GlyphAtlas from './glyphAtlas';
+import {
+    LookMaterials, VoxelMesh, FACING_SHAPES, FLAT_SHAPES as FLAT_VOXELS,
+} from './surfaceLook';
 
 const D2R = Math.PI / 180;
 
@@ -238,6 +254,209 @@ class Ribbon {
         this.geometry.dispose();
         this.material.dispose();
         this.depth.dispose();
+        this.mesh.removeFromParent();
+    }
+}
+
+// ---- Tubes, wireframes and voxels: frames along the curve -------------------------------
+
+/**
+ * A frame at each sample of strip `s` (tangent T, normal N, binormal B, each
+ * n*3), carried along it by parallel transport so it doesn't twist; each
+ * unbroken run of samples starts afresh. Samples that aren't numbers are left.
+ */
+function curveFrames(s, F) {
+    const { n, xyz, ok } = s;
+    if (!F.T || F.T.length < n * 3) {
+        F.T = new Float32Array(n * 3);
+        F.N = new Float32Array(n * 3);
+        F.B = new Float32Array(n * 3);
+    }
+    const { T, N, B } = F;
+    let have = false;
+    for (let i = 0; i < n; i++) {
+        if (!ok[i]) { have = false; continue; }
+        const pi = i > 0 && ok[i - 1] ? i - 1 : i;
+        const ni = i < n - 1 && ok[i + 1] ? i + 1 : i;
+        let tx = xyz[ni * 3] - xyz[pi * 3];
+        let ty = xyz[ni * 3 + 1] - xyz[pi * 3 + 1];
+        let tz = xyz[ni * 3 + 2] - xyz[pi * 3 + 2];
+        let l = Math.hypot(tx, ty, tz);
+        if (l < 1e-12) {
+            if (have) { tx = T[(i - 1) * 3]; ty = T[(i - 1) * 3 + 1]; tz = T[(i - 1) * 3 + 2]; } else { tx = 1; ty = 0; tz = 0; }
+            l = 1;
+        }
+        tx /= l; ty /= l; tz /= l;
+        let nx;
+        let ny;
+        let nz;
+        if (have) {
+            // The last normal, less its part along the new tangent.
+            const px = N[(i - 1) * 3];
+            const py = N[(i - 1) * 3 + 1];
+            const pz = N[(i - 1) * 3 + 2];
+            const d = px * tx + py * ty + pz * tz;
+            nx = px - tx * d; ny = py - ty * d; nz = pz - tz * d;
+        }
+        let nl = have ? Math.hypot(nx, ny, nz) : 0;
+        if (nl < 1e-6) {
+            // A run's start: square to the tangent, from the axis least along it.
+            const ax = Math.abs(tx) <= Math.abs(ty) && Math.abs(tx) <= Math.abs(tz) ? 1 : 0;
+            const ay = !ax && Math.abs(ty) <= Math.abs(tz) ? 1 : 0;
+            const az = !ax && !ay ? 1 : 0;
+            const d = ax * tx + ay * ty + az * tz;
+            nx = ax - tx * d; ny = ay - ty * d; nz = az - tz * d;
+            nl = Math.hypot(nx, ny, nz) || 1;
+        }
+        nx /= nl; ny /= nl; nz /= nl;
+        const o = i * 3;
+        T[o] = tx; T[o + 1] = ty; T[o + 2] = tz;
+        N[o] = nx; N[o + 1] = ny; N[o + 2] = nz;
+        B[o] = ty * nz - tz * ny;
+        B[o + 1] = tz * nx - tx * nz;
+        B[o + 2] = tx * ny - ty * nx;
+        have = true;
+    }
+    return F;
+}
+
+/** A round tube about each strip: rings of `sides` about every sample, closed at its ends if asked. */
+class Tube {
+    constructor() {
+        this.looks = new LookMaterials({ instanced: false });
+        this.geometry = new THREE.BufferGeometry();
+        this.mesh = new THREE.Mesh(this.geometry, this.looks.get('lit'));
+        this.mesh.frustumCulled = false;
+        this.mesh.userData.solid = true;
+        this.mesh.visible = false;
+        this.vcap = 0;
+        this.icap = 0;
+        this.frames = {};
+    }
+
+    ensure(nv, ni) {
+        const g = this.geometry;
+        if (nv > this.vcap) {
+            this.vcap = Math.ceil(nv * 1.25);
+            this.pos = new Float32Array(this.vcap * 3);
+            this.nor = new Float32Array(this.vcap * 3);
+            this.col = new Float32Array(this.vcap * 4);
+            this.glw = new Float32Array(this.vcap);
+            g.setAttribute('aGlow', new THREE.BufferAttribute(this.glw, 1).setUsage(THREE.DynamicDrawUsage));
+            g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
+            g.setAttribute('normal', new THREE.BufferAttribute(this.nor, 3).setUsage(THREE.DynamicDrawUsage));
+            g.setAttribute('color', new THREE.BufferAttribute(this.col, 4).setUsage(THREE.DynamicDrawUsage));
+        }
+        if (ni > this.icap) {
+            this.icap = Math.ceil(ni * 1.25);
+            this.idx = new Uint32Array(this.icap);
+            g.setIndex(new THREE.BufferAttribute(this.idx, 1).setUsage(THREE.DynamicDrawUsage));
+        }
+    }
+
+    /**
+     * The strips as tubes: each sample's radius its width times `k` / 2,
+     * `sides` round. Returns whether any of it is see-through (a fade).
+     */
+    write(strips, k, sides, caps, glowOf = null) {
+        let nv = 0;
+        let ni = 0;
+        strips.forEach((s) => {
+            for (let i = 0; i < s.n; i++) {
+                if (!s.ok[i]) continue;
+                nv += sides;
+                const start = i === 0 || !s.ok[i - 1];
+                const end = i === s.n - 1 || !s.ok[i + 1];
+                if (!end) ni += sides * 6;
+                if (caps && start) { nv += sides + 1; ni += sides * 3; }
+                if (caps && end) { nv += sides + 1; ni += sides * 3; }
+            }
+        });
+        this.ensure(Math.max(1, nv), Math.max(1, ni));
+        const { pos, nor, col, idx, glw } = this;
+        let v = 0;
+        let x = 0;
+        let faded = false;
+        const ring = (s, F, i, r, cap) => {
+            // A ring of `sides` about sample i: its normals out (or, for a cap, along the tangent).
+            const at = v;
+            const o = i * 3;
+            for (let j = 0; j < sides; j++) {
+                const a = (j / sides) * Math.PI * 2;
+                const ca = Math.cos(a);
+                const sa = Math.sin(a);
+                const dx = F.N[o] * ca + F.B[o] * sa;
+                const dy = F.N[o + 1] * ca + F.B[o + 1] * sa;
+                const dz = F.N[o + 2] * ca + F.B[o + 2] * sa;
+                pos[v * 3] = s.xyz[o] + dx * r;
+                pos[v * 3 + 1] = s.xyz[o + 1] + dy * r;
+                pos[v * 3 + 2] = s.xyz[o + 2] + dz * r;
+                nor[v * 3] = cap ? F.T[o] * cap : dx;
+                nor[v * 3 + 1] = cap ? F.T[o + 1] * cap : dy;
+                nor[v * 3 + 2] = cap ? F.T[o + 2] * cap : dz;
+                col.set(s.rgba.subarray(i * 4, i * 4 + 4), v * 4);
+                glw[v] = glowOf ? glowOf(s.u[i]) : 1;
+                v++;
+            }
+            return at;
+        };
+        const capAt = (s, F, i, r, dir) => {
+            const rim = ring(s, F, i, r, dir);
+            const c = v;
+            const o = i * 3;
+            pos[v * 3] = s.xyz[o]; pos[v * 3 + 1] = s.xyz[o + 1]; pos[v * 3 + 2] = s.xyz[o + 2];
+            nor[v * 3] = F.T[o] * dir; nor[v * 3 + 1] = F.T[o + 1] * dir; nor[v * 3 + 2] = F.T[o + 2] * dir;
+            col.set(s.rgba.subarray(i * 4, i * 4 + 4), v * 4);
+            glw[v] = glowOf ? glowOf(s.u[i]) : 1;
+            v++;
+            for (let j = 0; j < sides; j++) {
+                const a = rim + j;
+                const b = rim + ((j + 1) % sides);
+                if (dir > 0) { idx[x++] = c; idx[x++] = a; idx[x++] = b; } else { idx[x++] = c; idx[x++] = b; idx[x++] = a; }
+            }
+        };
+        strips.forEach((s) => {
+            const F = curveFrames(s, this.frames);
+            let last = -1;
+            for (let i = 0; i < s.n; i++) {
+                if (!s.ok[i]) { last = -1; continue; }
+                if (s.rgba[i * 4 + 3] < 0.999) faded = true;
+                const r = Math.max(0, s.width[i] * k * 0.5);
+                const start = i === 0 || !s.ok[i - 1];
+                const end = i === s.n - 1 || !s.ok[i + 1];
+                if (caps && start) capAt(s, F, i, r, -1);
+                const here = ring(s, F, i, r, 0);
+                if (last >= 0) {
+                    for (let j = 0; j < sides; j++) {
+                        const j1 = (j + 1) % sides;
+                        const a0 = last + j;
+                        const a1 = last + j1;
+                        const b0 = here + j;
+                        const b1 = here + j1;
+                        idx[x++] = a0; idx[x++] = a1; idx[x++] = b0;
+                        idx[x++] = a1; idx[x++] = b1; idx[x++] = b0;
+                    }
+                }
+                last = here;
+                if (caps && end) capAt(s, F, i, r, 1);
+            }
+        });
+        const g = this.geometry;
+        ['position', 'normal', 'color', 'aGlow'].forEach((key) => {
+            const a = g.getAttribute(key);
+            if (!a) return;
+            a.needsUpdate = true;
+            a.updateRange.count = -1;
+        });
+        if (g.index) g.index.needsUpdate = true;
+        g.setDrawRange(0, x);
+        this.mesh.visible = x > 0;
+        return faded;
+    }
+
+    dispose() {
+        this.geometry.dispose();
+        this.looks.dispose();
         this.mesh.removeFromParent();
     }
 }
@@ -689,6 +908,10 @@ export default class CurveAdapter {
         this.spinC = new THREE.Vector3();
         this.ribbon = new Ribbon();
         this.group.add(this.ribbon.mesh);
+        // Solid as a round tube, its wireframe, and voxels (made when first drawn).
+        this.tube = null;
+        this.wire = null;
+        this.vox = null;
         this.dots = new Dots();
         this.group.add(this.dots.object);
         this.knots = new Dots();
@@ -763,11 +986,11 @@ export default class CurveAdapter {
         g.visible = p.visible !== false;
         this.object.visible = g.visible;
         if (!g.visible || !f?.globals) return;
-        if ((p.opacity ?? 1) <= 0.002) { this.ribbon.mesh.visible = false; this.dots.hide(); this.knots.hide(); this.head.hide(); return; }
+        if ((p.opacity ?? 1) <= 0.002) { this.hideLine(); this.dots.hide(); this.knots.hide(); this.head.hide(); return; }
         this.error = null;
         f.renderer?.getDrawingBufferSize(this.size);
         const fn = this.sampler(obj, p, f.globals);
-        if (!fn) { this.ribbon.mesh.visible = false; this.dots.hide(); this.knots.hide(); this.head.hide(); this.applySpin(null); return; }
+        if (!fn) { this.hideLine(); this.dots.hide(); this.knots.hide(); this.head.hide(); this.applySpin(null); return; }
         // (Held as it is while its points are dragged.)
         if (f.holdSpin !== obj.id) {
             const q = f.frame ? spinAt(obj, f.time, f.frame.project, f.frame.analysis) : null;
@@ -775,8 +998,8 @@ export default class CurveAdapter {
         }
         this.span = obj.type === 'soundSpline' ? musicSpan(p, this.splineState?.sol, f.time) : null;
         this.object.updateMatrixWorld(true);
-        if (isPointsMode(p)) {
-            this.ribbon.mesh.visible = false;
+        if (curveDraws(p) === 'points') {
+            this.hideLine();
             this.drawDots(p, f, fn);
         } else {
             this.dots.hide();
@@ -910,9 +1133,27 @@ export default class CurveAdapter {
         return { off, solid };
     }
 
+    /** Its colour scheme's colours (start, the middle ones, end), kept and set afresh. */
+    schemeOf(p) {
+        const n = stopCount(p);
+        const sc = this.scheme || (this.scheme = [new THREE.Color(), new THREE.Color(), new THREE.Color(), new THREE.Color()]);
+        const hex = [p.colorStart, ...(n >= 3 ? [p.colorMidA] : []), ...(n >= 4 ? [p.colorMidB] : []), p.colorEnd];
+        const out = this.schemeList || (this.schemeList = []);
+        out.length = 0;
+        hex.forEach((h, i) => out.push(sc[i].set(h || '#ffffff')));
+        return out;
+    }
+
+    /** How much of its Glow a point u (0..1) along it has: Glow toward the end ramps it, as a tree's to its tips. */
+    glowAt(p, u) {
+        const r = Math.max(-1, Math.min(1, p.glowRamp || 0));
+        return r ? Math.max(0, Math.min(2, 1 + r * (2 * u - 1))) : 1;
+    }
+
     /** Colour and alpha at u (0..1 along the copy's whole range) into rgba at o. */
     shade(p, u, solid, rgba, o) {
-        const c = solid || this.ca.set(p.colorStart || '#ffffff').lerp(this.cb.set(p.colorEnd || '#ffffff'), u);
+        // Along it as its gradient runs (model/gradient.js: its 2 to 4 colours, there and back, where it changes, biased, eased, repeated, shifted).
+        const c = solid || schemeAt(this.schemeOf(p), gradientT(p, u), this.ca);
         rgba[o] = c.r;
         rgba[o + 1] = c.g;
         rgba[o + 2] = c.b;
@@ -948,6 +1189,7 @@ export default class CurveAdapter {
                 s.xyz[i * 3 + 1] = out[1] + off[1];
                 s.xyz[i * 3 + 2] = out[2] + off[2];
                 const u = (x - a) / (b - a);
+                s.u[i] = u;
                 s.width[i] = Math.max(0, (p.thickness ?? 0.02) * (ws + (we - ws) * u));
                 if (ok) this.grow(s.xyz, i * 3, pixels ? 0 : s.width[i] / 2);
                 this.shade(p, u, solid, s.rgba, i * 4);
@@ -966,6 +1208,18 @@ export default class CurveAdapter {
                     this.emitCount++;
                 }
             });
+        }
+        // A tube, its wireframe or voxels instead of the ribbon.
+        const draws = curveDraws(p);
+        const kind = draws === 'solid' ? (p.solidShape === 'tube' ? 'tube' : 'ribbon') : draws;
+        this.hideLine(kind);
+        if (kind !== 'ribbon') {
+            // Their widths in the curve's own units (pixels made into them where it is).
+            const k = pixels ? this.worldPerPixel(f.camera) / Math.max(1e-9, this.group.getWorldScale(this.ws).x) : 1;
+            if (kind === 'tube') this.drawTube(p, f, strips, k);
+            else if (kind === 'wire') this.drawWire(p, f, strips, k);
+            else this.drawVoxels(p, f, strips, k);
+            return;
         }
         const r = this.ribbon;
         r.write(strips);
@@ -988,12 +1242,332 @@ export default class CurveAdapter {
         let s = pool[k];
         if (!s || s.cap < n) {
             s = {
-                cap: n, xyz: new Float32Array(n * 3), ok: new Uint8Array(n), width: new Float32Array(n), rgba: new Float32Array(n * 4),
+                cap: n, xyz: new Float32Array(n * 3), ok: new Uint8Array(n), width: new Float32Array(n), rgba: new Float32Array(n * 4), u: new Float32Array(n),
             };
             pool[k] = s;
         }
         s.n = n;
         return s;
+    }
+
+    /** Hides every way of drawing the line but `keep` (ribbon, tube, wire, voxels). */
+    hideLine(keep = null) {
+        if (keep !== 'ribbon') this.ribbon.mesh.visible = false;
+        if (keep !== 'tube' && this.tube) this.tube.mesh.visible = false;
+        if (keep !== 'wire' && this.wire) this.wire.visible = false;
+        if (keep !== 'voxels' && this.vox) this.vox.hide();
+    }
+
+    /** Solid as a round tube, in the shared look (lit, flat, normals or glass). */
+    drawTube(p, f, strips, k) {
+        if (!this.tube) {
+            this.tube = new Tube();
+            this.tube.mesh.userData.objectId = this.object.userData.objectId;
+            this.group.add(this.tube.mesh);
+        }
+        const sides = Math.max(3, Math.min(32, Math.round(p.tubeSides || 8)));
+        const caps = p.tubeCaps !== false;
+        const faded = this.tube.write(strips, k, sides, caps, (u) => this.glowAt(p, u));
+        this.tube.looks.apply(this.tube.mesh, p, f, { doubleSided: !caps, faded });
+        this.growTo(strips, k);
+    }
+
+    /** This frame's bounds: every sample, as wide as it is drawn. */
+    growTo(strips, k) {
+        strips.forEach((s) => { for (let i = 0; i < s.n; i++) if (s.ok[i]) this.grow(s.xyz, i * 3, s.width[i] * k * 0.5); });
+    }
+
+    /**
+     * The tube's edges: a ring every so often (Rings along each copy) and
+     * `sides` lines along it, in wide lines Line width pixels across (of a
+     * 1080-tall frame), each in the curve's colour there (a fade darkens it;
+     * Glow brightens it past white for a Glow effect). Arrowheads at the ends.
+     */
+    drawWire(p, f, strips, k) {
+        if (!this.wire) {
+            const mat = new LineMaterial({
+                color: 0xffffff, vertexColors: true, linewidth: 1.5, transparent: true, worldUnits: false,
+            });
+            this.wire = new LineSegments2(new LineSegmentsGeometry(), mat);
+            this.wire.frustumCulled = false;
+            this.wire.userData.objectId = this.object.userData.objectId;
+            this.group.add(this.wire);
+        }
+        const sides = Math.max(3, Math.min(32, Math.round(p.tubeSides || 8)));
+        const rings = Math.max(0, Math.round(p.wireRings ?? 48));
+        const along = p.wireAlong !== false;
+        const glow = 1 + Math.max(0, p.glow || 0);
+        const arrow = p.arrows ? Math.max(0, p.arrowSize ?? 0.06) : 0;
+        const F = this.wireFrames || (this.wireFrames = {});
+        const pos = [];
+        const col = [];
+        const ringPt = (s, i, j, r, out) => {
+            const o = i * 3;
+            const a = (j / sides) * Math.PI * 2;
+            const ca = Math.cos(a);
+            const sa = Math.sin(a);
+            out[0] = s.xyz[o] + (F.N[o] * ca + F.B[o] * sa) * r;
+            out[1] = s.xyz[o + 1] + (F.N[o + 1] * ca + F.B[o + 1] * sa) * r;
+            out[2] = s.xyz[o + 2] + (F.N[o + 2] * ca + F.B[o + 2] * sa) * r;
+            return out;
+        };
+        const P = [0, 0, 0];
+        const Q = [0, 0, 0];
+        const seg = (a, b, s, ia, ib) => {
+            pos.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+            [ia, ib].forEach((i) => {
+                const al = s.rgba[i * 4 + 3];
+                const g = 1 + (glow - 1) * this.glowAt(p, s.u[i]);
+                col.push(s.rgba[i * 4] * al * g, s.rgba[i * 4 + 1] * al * g, s.rgba[i * 4 + 2] * al * g);
+            });
+        };
+        strips.forEach((s) => {
+            curveFrames(s, F);
+            let valid = 0;
+            for (let i = 0; i < s.n; i++) if (s.ok[i]) valid++;
+            const every = rings > 0 ? Math.max(1, Math.round(Math.max(1, valid - 1) / rings)) : Infinity;
+            let at = 0;
+            for (let i = 0; i < s.n; i++) {
+                if (!s.ok[i]) continue;
+                const r = Math.max(0, s.width[i] * k * 0.5);
+                const end = i === s.n - 1 || !s.ok[i + 1];
+                const start = i === 0 || !s.ok[i - 1];
+                if (rings > 0 && (at % every === 0 || end || start)) {
+                    for (let j = 0; j < sides; j++) seg(ringPt(s, i, j, r, P), ringPt(s, i, j + 1, r, Q), s, i, i);
+                }
+                if (along && !end) {
+                    const r1 = Math.max(0, s.width[i + 1] * k * 0.5);
+                    for (let j = 0; j < sides; j++) seg(ringPt(s, i, j, r, P), ringPt(s, i + 1, j, r1, Q), s, i, i + 1);
+                }
+                if (arrow && end && !start) {
+                    // An arrowhead at the end, pointing on along it (four barbs, square to each other).
+                    const o = i * 3;
+                    const tip = [s.xyz[o], s.xyz[o + 1], s.xyz[o + 2]];
+                    for (const [u, w] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                        const b = [0, 1, 2].map((d) => tip[d] - F.T[o + d] * arrow + (F.N[o + d] * u + F.B[o + d] * w) * arrow * 0.5);
+                        seg(b, tip, s, i, i);
+                    }
+                }
+                at++;
+            }
+        });
+        const line = this.wire;
+        line.visible = pos.length > 0;
+        if (!pos.length) return;
+        const geo = new LineSegmentsGeometry();
+        geo.setPositions(pos);
+        geo.setColors(col);
+        line.geometry.dispose();
+        line.geometry = geo;
+        const m = line.material;
+        m.resolution.copy(this.size);
+        m.linewidth = Math.max(0.25, p.wireWidth ?? 1.5) * (this.size.y / 1080);
+        m.opacity = Math.max(0, Math.min(1, p.opacity ?? 1));
+        line.castShadow = false;
+        this.growTo(strips, k);
+    }
+
+    /**
+     * The curve as voxels (Voxel size apart): on the scene's grid, each
+     * sample's cell and, with Fill the thickness, every cell within its
+     * radius; or along it, a cross-section of them every Voxel size,
+     * turned with the curve's frame. Missing leaves cells out (the same
+     * ones while they stay where they are), Scatter throws extra ones off
+     * it. Each in the curve's colour and fade there, in the shared look.
+     */
+    drawVoxels(p, f, strips, k) {
+        if (!this.vox) this.vox = new VoxelMesh(this.group, this.object.userData.objectId);
+        const vs = Math.max(0.0005, p.voxelSize ?? 0.02);
+        const grid = p.voxelGrid !== 'along';
+        const fillIn = p.voxelSolid !== false;
+        const drop = Math.max(0, Math.min(0.95, p.dropout || 0));
+        const scat = Math.max(0, Math.min(1, p.scatter || 0));
+        const reach = Math.max(0, p.scatterReach ?? 0.1);
+        const MAX = 300000;
+        const V = this.voxBuf || (this.voxBuf = {
+            n: 0, cap: 0, xyz: null, q: null, rgba: null, id: null, u: null,
+        });
+        V.n = 0;
+        const room = (n) => {
+            if (V.cap >= n) return;
+            const cap = Math.max(1024, Math.ceil(n * 1.5));
+            const grow = (a, w) => { const b = new Float32Array(cap * w); if (a) b.set(a); return b; };
+            V.xyz = grow(V.xyz, 3); V.q = grow(V.q, 4); V.rgba = grow(V.rgba, 4); V.id = grow(V.id, 1); V.u = grow(V.u, 1);
+            V.cap = cap;
+        };
+        let capped = false;
+        const add = (x, y, z, q, rgba, ro, id) => {
+            if (V.n >= MAX) { capped = true; return; }
+            room(V.n + 1);
+            const n = V.n++;
+            V.xyz[n * 3] = x; V.xyz[n * 3 + 1] = y; V.xyz[n * 3 + 2] = z;
+            if (q) { V.q[n * 4] = q[0]; V.q[n * 4 + 1] = q[1]; V.q[n * 4 + 2] = q[2]; V.q[n * 4 + 3] = q[3]; } else { V.q[n * 4] = 0; V.q[n * 4 + 1] = 0; V.q[n * 4 + 2] = 0; V.q[n * 4 + 3] = 1; }
+            V.rgba[n * 4] = rgba[ro]; V.rgba[n * 4 + 1] = rgba[ro + 1]; V.rgba[n * 4 + 2] = rgba[ro + 2]; V.rgba[n * 4 + 3] = rgba[ro + 3];
+            V.id[n] = id;
+            V.u[n] = curU;
+        };
+        const seen = this.voxSeen || (this.voxSeen = new Set());
+        seen.clear();
+        // A cell's number (17 bits an axis: ±65536 cells).
+        const cellKey = (ix, iy, iz) => ((ix + 65536) * 131072 + (iy + 65536)) * 131072 + (iz + 65536);
+        const C = [0, 0, 0];
+        const col = new Float32Array(4);
+        let curU = 0; // where along it the voxels being placed are (for their glow)
+        const putCell = (x, y, z) => {
+            const ix = Math.round(x / vs);
+            const iy = Math.round(y / vs);
+            const iz = Math.round(z / vs);
+            if (Math.abs(ix) > 65535 || Math.abs(iy) > 65535 || Math.abs(iz) > 65535) return;
+            const key = cellKey(ix, iy, iz);
+            if (seen.has(key)) return;
+            seen.add(key);
+            if (drop > 0 && hash3(ix, iy, iz + 101) < drop) return;
+            add(ix * vs, iy * vs, iz * vs, null, col, 0, hash3(ix, iy, iz + 211));
+        };
+        const F = this.voxFrames || (this.voxFrames = {});
+        const q = [0, 0, 0, 1];
+        const m3 = new THREE.Matrix4();
+        const qq = new THREE.Quaternion();
+        const tN = [0, 0, 0];
+        const tB = [0, 0, 0];
+        const tT = [0, 0, 0];
+        let stepNo = 0;
+        strips.forEach((s, si) => {
+            if (!grid) curveFrames(s, F);
+            let carry = 0; // along: how far past the last voxel the run has come
+            for (let i = 0; i < s.n - 1; i++) {
+                if (!s.ok[i] || !s.ok[i + 1]) continue;
+                const a = i * 3;
+                const b = (i + 1) * 3;
+                const len = Math.hypot(s.xyz[b] - s.xyz[a], s.xyz[b + 1] - s.xyz[a + 1], s.xyz[b + 2] - s.xyz[a + 2]);
+                // On the grid: every half cell (so none is skipped), the run's last point too;
+                // along: every Voxel size, the distance carried on across samples.
+                const runStart = i === 0 || !s.ok[i - 1];
+                const runEnd = i === s.n - 2 || !s.ok[i + 2];
+                const at = this.voxAt || (this.voxAt = []);
+                at.length = 0;
+                if (grid) {
+                    const steps = Math.max(1, Math.ceil(len / (vs * 0.5)));
+                    for (let q = 0; q < steps; q++) at.push((q / steps) * len);
+                    if (runEnd) at.push(len);
+                } else {
+                    if (runStart) carry = vs;
+                    let d = vs - carry;
+                    for (; d <= len + 1e-12; d += vs) at.push(Math.min(len, d));
+                    carry = at.length ? len - at[at.length - 1] : carry + len;
+                }
+                for (let ai = 0; ai < at.length; ai++) {
+                    const d = at[ai];
+                    const t = len > 0 ? Math.min(1, d / len) : 0;
+                    for (let e = 0; e < 3; e++) C[e] = s.xyz[a + e] + (s.xyz[b + e] - s.xyz[a + e]) * t;
+                    for (let e = 0; e < 4; e++) col[e] = s.rgba[i * 4 + e] + (s.rgba[(i + 1) * 4 + e] - s.rgba[i * 4 + e]) * t;
+                    curU = s.u[i] + (s.u[i + 1] - s.u[i]) * t;
+                    const r = Math.max(0, (s.width[i] + (s.width[i + 1] - s.width[i]) * t) * k * 0.5);
+                    const n = fillIn && r > vs * 0.6 ? Math.ceil(r / vs) : 0;
+                    if (grid) {
+                        if (n) {
+                            for (let dx = -n; dx <= n; dx++) {
+                                for (let dy = -n; dy <= n; dy++) {
+                                    for (let dz = -n; dz <= n; dz++) {
+                                        if ((dx * dx + dy * dy + dz * dz) * vs * vs <= r * r) putCell(C[0] + dx * vs, C[1] + dy * vs, C[2] + dz * vs);
+                                    }
+                                }
+                            }
+                        } else putCell(C[0], C[1], C[2]);
+                    } else {
+                        // The frame here (between the samples'), and a cross-section of voxels square to it.
+                        for (let e = 0; e < 3; e++) {
+                            tT[e] = F.T[a + e] + (F.T[b + e] - F.T[a + e]) * t;
+                            tN[e] = F.N[a + e] + (F.N[b + e] - F.N[a + e]) * t;
+                        }
+                        const lt = Math.hypot(tT[0], tT[1], tT[2]) || 1;
+                        for (let e = 0; e < 3; e++) tT[e] /= lt;
+                        const dn = tN[0] * tT[0] + tN[1] * tT[1] + tN[2] * tT[2];
+                        for (let e = 0; e < 3; e++) tN[e] -= tT[e] * dn;
+                        const ln = Math.hypot(tN[0], tN[1], tN[2]) || 1;
+                        for (let e = 0; e < 3; e++) tN[e] /= ln;
+                        tB[0] = tT[1] * tN[2] - tT[2] * tN[1];
+                        tB[1] = tT[2] * tN[0] - tT[0] * tN[2];
+                        tB[2] = tT[0] * tN[1] - tT[1] * tN[0];
+                        m3.set(tT[0], tN[0], tB[0], 0, tT[1], tN[1], tB[1], 0, tT[2], tN[2], tB[2], 0, 0, 0, 0, 1);
+                        qq.setFromRotationMatrix(m3);
+                        q[0] = qq.x; q[1] = qq.y; q[2] = qq.z; q[3] = qq.w;
+                        for (let u = -n; u <= n; u++) {
+                            for (let w = -n; w <= n; w++) {
+                                if (n && (u * u + w * w) * vs * vs > r * r) continue;
+                                const id = hash3(stepNo * 97 + (u + 64) * 131 + (w + 64), si, 307);
+                                if (drop > 0 && hash3(stepNo, (u + 64) * 131 + (w + 64), si + 401) < drop) continue;
+                                add(
+                                    C[0] + (tN[0] * u + tB[0] * w) * vs,
+                                    C[1] + (tN[1] * u + tB[1] * w) * vs,
+                                    C[2] + (tN[2] * u + tB[2] * w) * vs,
+                                    q, col, 0, id,
+                                );
+                            }
+                        }
+                    }
+                    // Scatter: now and then one thrown off it, within Scatter reach.
+                    if (scat > 0 && hash3(stepNo, si, 503) < scat * 0.35) {
+                        const z = hash3(stepNo, si, 509) * 2 - 1;
+                        const ang = hash3(stepNo, si, 521) * Math.PI * 2;
+                        const rr = Math.sqrt(Math.max(0, 1 - z * z));
+                        const dist = reach * Math.cbrt(hash3(stepNo, si, 523));
+                        const x = C[0] + rr * Math.cos(ang) * dist;
+                        const y = C[1] + rr * Math.sin(ang) * dist;
+                        const zz = C[2] + z * dist;
+                        if (grid) putCell(x, y, zz);
+                        else add(x, y, zz, q, col, 0, hash3(stepNo, si, 541));
+                    }
+                    stepNo++;
+                }
+            }
+        });
+        this.voxelsCapped = capped;
+        // Into the instanced voxels: Fill of a cell each, turned (the frame's; the camera's for
+        // squares and discs that face it), Voxel spin on top.
+        const vox = this.vox;
+        const geo = vox.geometryFor(p, V.n);
+        vox.ensure(V.n, geo);
+        const mesh = vox.mesh;
+        const M = mesh.instanceMatrix.array;
+        const IC = mesh.instanceColor.array;
+        const IA = vox.alpha.array;
+        const IG = vox.glow.array;
+        const shape = p.voxelShape || 'cube';
+        const facing = FACING_SHAPES.has(shape);
+        const face = facing ? this.facing(f) : null;
+        const fill = Math.max(0, p.fill ?? 0.9);
+        const size = vs * fill;
+        const spin = (p.voxelSpin || 0) * D2R;
+        const axis = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[p.voxelSpinAxis] || null;
+        const together = !!p.voxelSpinTogether;
+        const time = f.time || 0;
+        const tq = new THREE.Quaternion();
+        const sq = new THREE.Quaternion();
+        const av = new THREE.Vector3();
+        const pv = new THREE.Vector3();
+        const sv = new THREE.Vector3(size, size, size);
+        let faded = false;
+        for (let n = 0; n < V.n; n++) {
+            if (face) tq.copy(face);
+            else tq.set(V.q[n * 4], V.q[n * 4 + 1], V.q[n * 4 + 2], V.q[n * 4 + 3]);
+            if (spin && !facing) {
+                const id = V.id[n];
+                if (axis) av.fromArray(axis);
+                else av.set(hash3(Math.floor(id * 1e6), 0, 7) - 0.5, hash3(Math.floor(id * 1e6), 0, 8) - 0.5, hash3(Math.floor(id * 1e6), 0, 9) - 0.5).normalize();
+                tq.multiply(sq.setFromAxisAngle(av, spin * time + (together ? 0 : id * Math.PI * 2)));
+            }
+            pv.set(V.xyz[n * 3], V.xyz[n * 3 + 1], V.xyz[n * 3 + 2]);
+            m3.compose(pv, tq, sv);
+            m3.toArray(M, n * 16);
+            IC[n * 3] = V.rgba[n * 4]; IC[n * 3 + 1] = V.rgba[n * 4 + 1]; IC[n * 3 + 2] = V.rgba[n * 4 + 2];
+            IA[n] = V.rgba[n * 4 + 3];
+            IG[n] = this.glowAt(p, V.u[n]);
+            if (IA[n] < 0.999) faded = true;
+            this.grow(V.xyz, n * 3, size);
+        }
+        vox.finish(V.n);
+        vox.looks.apply(mesh, p, f, { doubleSided: FLAT_VOXELS.has(shape), faded });
     }
 
     /** Which way flat dots face: the camera, in the curve's own frame. */
@@ -1171,6 +1745,9 @@ export default class CurveAdapter {
 
     dispose() {
         this.ribbon.dispose();
+        this.tube?.dispose();
+        if (this.wire) { this.wire.geometry.dispose(); this.wire.material.dispose(); this.wire.removeFromParent(); }
+        this.vox?.dispose();
         this.dots.dispose();
         this.atlas?.dispose();
         this.knots.dispose();

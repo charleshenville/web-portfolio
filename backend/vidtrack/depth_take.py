@@ -39,6 +39,7 @@ Usage:
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -53,7 +54,7 @@ import depth as D  # noqa: E402
 import depth_track  # noqa: E402
 from export_track import write_reverse  # noqa: E402
 from pipeline import PUBLIC, WORK, place_public, probe_fps, register_take, stage_frames  # noqa: E402
-from runlog import attach, run_main  # noqa: E402  (the take monitor; backend/utils, via pipeline)
+from runlog import attach, run_main  # noqa: E402  (run records for the Pipeline page; backend/utils, via pipeline)
 
 STAGES = ["frames", "depth", "export", "track", "verify", "publish"]
 
@@ -72,7 +73,11 @@ def count_frames(video: Path) -> int:
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
          "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(video)],
         check=True, capture_output=True, text=True).stdout
-    return int(out.strip().split(",")[0])
+    # Side data (a phone's rotation matrix) can repeat the row: "465\n\n465".
+    nums = re.findall(r"\d+", out)
+    if not nums:
+        raise SystemExit(f"[export] ffprobe gave no frame count for {video}: {out!r}")
+    return int(nums[0])
 
 
 def transcode(source: Path, dst: Path) -> None:

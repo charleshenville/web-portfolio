@@ -54,3 +54,10 @@ __pycache__/
 
 # Manifolds presets (written by the dev server from the Manifolds tool)
 /manifolds-presets
+
+# Bulbs and Fractalizer presets (written by the dev server from those tools)
+/bulbs-presets
+/fractalizer-presets
+
+# The compositor's glyph library (sets of bitmap glyphs, written by the dev server)
+/glyph-library

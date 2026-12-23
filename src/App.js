@@ -64,7 +64,8 @@ function App() {
                     <Route path="*" element={<E404 />} />
                 </Route>
                 <Route element={<ToolLayout />}>
-                    <Route path="/vfx/:slug" element={<VfxTool />} />
+                    {/* /vfx/compositor/pipeline is the compositor's own page; the tool stays mounted. */}
+                    <Route path="/vfx/:slug/*" element={<VfxTool />} />
                 </Route>
                 {/* old links */}
                 <Route path="/visualizer" element={<Navigate to="/vfx/compositor" replace />} />

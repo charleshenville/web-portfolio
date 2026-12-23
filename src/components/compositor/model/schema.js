@@ -50,6 +50,8 @@ import {
     TRACK_BLENDS, TRACK_KEYS, TRACK_FITS, BASE_PICTURES,
 } from '../engine/videoFrame';
 import { GLASS_DEFAULTS } from '../engine/glass';
+import { VOXEL_SHAPES, REVEAL_ORDERS, DEFAULT_GLYPH } from './glyphs';
+import { GRADIENT_DEFAULTS } from './gradient';
 import { BACKDROP_KINDS } from '../engine/backdrop';
 import { MODEL_LOOKS } from '../engine/modelFormats';
 import { GRADE_FIELDS, GRADE_DEFAULTS, VIGNETTE_FIELD } from '../../../lib/gradeParams';
@@ -57,6 +59,8 @@ import {
     COMPOSITOR_OBJECT_GROUPS as MANIFOLD_GROUPS, OBJECT_LINE_GROUPS as MANIFOLD_LINE_GROUPS,
     COMPOSITOR_OBJECT_DEFAULTS as MANIFOLD_DEFAULTS, EFFECT_LINE_GROUPS, EFFECT_LINE_DEFAULTS,
 } from '../../manifolds/params';
+import { COMPOSITOR_GROUPS as BULB_GROUPS, COMPOSITOR_DEFAULTS as BULB_DEFAULTS } from '../../bulbs/params';
+import { COMPOSITOR_GROUPS as TREE_GROUPS, COMPOSITOR_DEFAULTS as TREE_DEFAULTS } from '../../fractalizer/params';
 
 // The colour grade (lib/pictureGrade.js): the one grade the Grade effect,
 // the footage, video tracks and screens all use, shown by the Grade panel
@@ -128,6 +132,59 @@ const glassParams = (when, patch) => [
     num('glassReflect', 'Reflection', 0, 1, 0.005, GLASS_DEFAULTS.glassReflect, { when }),
     num('glassShine', 'Highlights', 0, 4, 0.01, GLASS_DEFAULTS.glassShine, { when }),
 ];
+// ---- A surface's look and its voxels (engine/surfaceLook.js) ---------------------------
+//
+// Shared by glyphs (their Voxels and Look) and curves drawn as tubes or as
+// voxels, with the Fractalizer's branches' properties: lit (Roughness,
+// Metalness, Specular, Clear coat, Reflections), flat colour, normals or
+// glass, and a Glow in their own colours. `on` limits when they show.
+const litShading = (p) => (p.shading || 'lit') === 'lit';
+const onAnd = (on, f) => (on ? (p) => on(p) && f(p) : f);
+const shadingParam = (on = null) => select('shading', 'Shading', [['lit', 'Lit'], ['flat', 'Flat colour'], ['normal', 'Normals'], ['glass', 'Glass']], 'lit', { when: on || undefined });
+const surfaceParams = (on = null) => [
+    num('roughness', 'Roughness', 0, 1, 0.01, 0.4, { when: onAnd(on, litShading) }),
+    num('metalness', 'Metalness', 0, 1, 0.01, 0, { when: onAnd(on, litShading) }),
+    num('specular', 'Specular', 0, 1, 0.01, 0.5, { when: onAnd(on, litShading) }),
+    num('clearcoat', 'Clear coat', 0, 1, 0.01, 0, { when: onAnd(on, litShading) }),
+    num('reflect', 'Reflections', 0, 3, 0.01, 0.6, { when: onAnd(on, litShading) }),
+    num('glow', 'Glow', 0, 10, 0.01, 0, { when: onAnd(on, (p) => litShading(p) || p.shading === 'flat' || p.shading === 'glass') }),
+];
+const SURFACE_HINT = 'Lit: Roughness, Metalness, Specular and Clear coat are its surface (Reflections: the Background’s world, or a plain studio, in it). Flat colour ignores the light; Normals shows which way it faces. Glow makes it shine in its own colours, glass too (a Glow effect blooms it). Light from what emits (Emission, its own included) lands on lit and glass alike. Glass sees what is behind it through it (its own group).';
+const surfaceGlassGroup = (on = null) => ({
+    title: 'Glass',
+    when: onAnd(on, (p) => p.shading === 'glass'),
+    hint: `${GLASS_HINT} Its own colours tints it by each part’s own colour as well (a curve’s along it, a glyph’s per voxel), as a Fractal tree’s glass takes its scheme: with Tint amount at 0 it is all its own colours.`,
+    params: [...glassParams(undefined, false), num('glassColors', 'Its own colours', 0, 1, 0.005, 0)],
+});
+// The voxels themselves (glyphs' cells, curves' voxels).
+const voxelNotFacing = (p) => p.voxelShape !== 'square' && p.voxelShape !== 'disc';
+const voxelShapeParams = (on = null) => [
+    select('voxelShape', 'Shape', VOXEL_SHAPES, 'cube', { when: on || undefined }),
+    num('radius', 'Radius', 0, 1, 0.01, 0, { when: onAnd(on, (p) => (p.voxelShape || 'cube') === 'cube') }),
+    num('fill', 'Fill', 0, 1.5, 0.005, 0.9, { when: on || undefined }),
+];
+const voxelSpinParams = (on = null) => [
+    num('voxelSpin', 'Voxel spin (°/s)', -720, 720, 1, 0, { when: onAnd(on, voxelNotFacing) }),
+    select('voxelSpinAxis', 'Voxels spin about', [['random', 'An axis of each one’s own'], ['x', 'X'], ['y', 'Y'], ['z', 'Z']], 'random', { when: onAnd(on, (p) => !!p.voxelSpin && voxelNotFacing(p)) }),
+    bool('voxelSpinTogether', 'Voxels in step', false, { when: onAnd(on, (p) => !!p.voxelSpin && voxelNotFacing(p)) }),
+    num('voxelDetail', 'Detail', 0, 6, 1, 0, { when: onAnd(on, (p) => ['cube', 'sphere', 'dot', 'disc'].includes(p.voxelShape || 'cube')) }),
+];
+
+// How a colour gradient runs along it (model/gradient.js): curves' and glyphs'.
+const GRADIENT_HINT = 'Colours: 2 to 4, evenly between the start and the end (as a Fractal tree’s scheme); Bias leans it toward the start colour (above 1) or the end (below 1). Runs: start colour to end colour, or there and back (the start colour at both ends, the end colour in the middle: no seam where a loop’s ends meet). Starts and Finishes changing at are how far along (of each half, there and back) the blend begins and is done: the start colour is held before, the end colour after, so 0.4 to 0.6 is a short blend in the middle and 0 to 1 the whole way. Blend eases it. Repeats runs it that many times along; Shift slides it along (link it to a controller to make the colours travel).';
+const gradientParams = (on = null) => [
+    num('colorStops', 'Colours', 2, 4, 1, GRADIENT_DEFAULTS.colorStops, { when: on || undefined }),
+    color('colorMidA', 'Colour 2', GRADIENT_DEFAULTS.colorMidA, { when: onAnd(on, (p) => (p.colorStops || 2) >= 3) }),
+    color('colorMidB', 'Colour 3', GRADIENT_DEFAULTS.colorMidB, { when: onAnd(on, (p) => (p.colorStops || 2) >= 4) }),
+    num('colorBias', 'Bias', 0.2, 4, 0.01, GRADIENT_DEFAULTS.colorBias, { when: on || undefined }),
+    select('colorRun', 'Runs', [['ramp', 'Start → end'], ['mirror', 'Start → end → start (no seam on a loop)']], GRADIENT_DEFAULTS.colorRun, { when: on || undefined }),
+    num('colorFrom', 'Starts changing at', 0, 1, 0.001, GRADIENT_DEFAULTS.colorFrom, { when: on || undefined }),
+    num('colorTo', 'Finishes changing at', 0, 1, 0.001, GRADIENT_DEFAULTS.colorTo, { when: on || undefined }),
+    select('colorEase', 'Blend', [['linear', 'Even'], ['smooth', 'Smooth (eased both ends)'], ['in', 'Slow, then fast'], ['out', 'Fast, then slow']], GRADIENT_DEFAULTS.colorEase, { when: on || undefined }),
+    num('colorRepeat', 'Repeats', 0.1, 32, 0.01, GRADIENT_DEFAULTS.colorRepeat, { when: on || undefined }),
+    num('colorShift', 'Shift', -4, 4, 0.001, GRADIENT_DEFAULTS.colorShift, { when: on || undefined }),
+];
+
 const glassOn = (p) => !!p.glassOn;
 // Text's, a picture's and a visualizer's, in the scene.
 const PATCH_GLASS_GROUP = {
@@ -305,7 +362,7 @@ const emitting = (p) => !!p.emitOn;
 const EMIT_GROUP = {
     title: 'Emission',
     collapsed: true,
-    hint: 'The points light meshes, props, models and shapes near them. On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do.',
+    hint: 'The points light meshes, props, models and shapes near them. On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do: it brightens the footage there as light does a surface, so dark ground stays dark. Shine on dark surfaces adds that much of the light in its own colour as well, so it pools on the ground (the planes and stand-ins you placed, the scan, the depth) whatever the footage is.',
     params: [
         bool('emitOn', 'Emits light', false),
         num('emitIntensity', 'Intensity', 0, 20, 0.01, 1, { when: emitting }),
@@ -315,6 +372,7 @@ const EMIT_GROUP = {
         color('emitColor', 'Solid', '#ffd9a0', { when: (p) => emitting(p) && p.emitColorMode === 'solid' }),
         num('emitLights', 'Light sources', 1, 8, 1, 4, { rebuilds: true, when: emitting }),
         bool('emitOnHidden', 'Glow on hidden surfaces', true, { when: emitting }),
+        num('emitShine', 'Shine on dark surfaces', 0, 4, 0.01, 0, { when: (p) => emitting(p) && p.emitOnHidden !== false }),
     ],
 };
 
@@ -322,7 +380,7 @@ const EMIT_GROUP = {
 // what is near them, as an emitting cloud's points do. Not over the frame,
 // where it isn't in the scene.
 const EMIT_DEFAULTS = {
-    emitOn: false, emitIntensity: 1, emitReach: 1.5, emitFalloff: 2, emitColorMode: 'points', emitColor: '#ffd9a0', emitLights: 4, emitOnHidden: true,
+    emitOn: false, emitIntensity: 1, emitReach: 1.5, emitFalloff: 2, emitColorMode: 'points', emitColor: '#ffd9a0', emitLights: 4, emitOnHidden: true, emitShine: 0,
 };
 const TEXT_EMIT_GROUP = {
     ...EMIT_GROUP,
@@ -332,6 +390,15 @@ const TEXT_EMIT_GROUP = {
         ? select('emitColorMode', 'Light colour', [['points', 'From the letters'], ['solid', 'Solid']], 'points', { when: emitting })
         : d)),
 };
+
+// A Bulb's or a Fractal tree's emission: its glow lights what is near it,
+// in its own colours (where its glow is, as much as has grown).
+const STUDIO_EMIT_GROUP = {
+    ...EMIT_GROUP,
+    hint: 'Its glow lights meshes, props, models and shapes near it, in its own colours (a tree’s as far as it has grown). Glow (in its Material or Colour) has to be on. On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do.',
+    params: EMIT_GROUP.params.filter((d) => d.key !== 'emitColorMode' && d.key !== 'emitColor'),
+};
+const { emitColor: _skipColor, ...STUDIO_EMIT_DEFAULTS } = { ...EMIT_DEFAULTS, emitColorMode: 'points' };
 
 const transform = (range = 10, step = 0.005) => ({
     title: 'Transform',
@@ -428,7 +495,15 @@ const MANIFOLD_AXIS_DEFAULTS = { axisX: 'time', axisY: 'loudness', axisZ: 'centr
 //
 // Shared by the Equation and Spline types (engine/curveObject.js draws both).
 
-export const CURVE_MODES = [['points', 'Points'], ['solid', 'Solid'], ['seriesSolid', 'Series of solids'], ['seriesPoints', 'Series of points']];
+export const CURVE_MODES = [
+    ['points', 'Points'], ['solid', 'Solid'], ['wire', 'Wireframe'], ['voxels', 'Voxels'],
+    ['seriesSolid', 'Series of solids'], ['seriesPoints', 'Series of points'], ['seriesWire', 'Series of wireframes'], ['seriesVoxels', 'Series of voxels'],
+];
+// What a mode draws, series or not: points, solid, wire or voxels.
+const SERIES_OF = {
+    seriesSolid: 'solid', seriesPoints: 'points', seriesWire: 'wire', seriesVoxels: 'voxels',
+};
+export const curveDraws = (p) => SERIES_OF[p.mode] || (['points', 'solid', 'wire', 'voxels'].includes(p.mode) ? p.mode : 'solid');
 export const POINT_SHAPES = [
     ['square', 'Flat square'], ['disc', 'Flat disc'], ['tetra', 'Tetrahedron'], ['cube', 'Cube'],
     ['octa', 'Octahedron'], ['dodeca', 'Dodecahedron'], ['icosa', 'Icosahedron'], ['sphere', 'Sphere'],
@@ -438,9 +513,14 @@ const CURVE_POINT_SHAPES = [...POINT_SHAPES, ['glyphs', 'Characters']];
 const glyphing = (p) => isPointsMode(p) && p.pointShape === 'glyphs';
 // Wireframe draws a shape's own edges (a cube's twelve), not its triangles'.
 export const POINT_STYLES = [['solid', 'Solid'], ['wire', 'Wireframe (edges)']];
-export const isSeries = (p) => p.mode === 'seriesSolid' || p.mode === 'seriesPoints';
-export const isPointsMode = (p) => p.mode === 'points' || p.mode === 'seriesPoints';
+export const isSeries = (p) => !!SERIES_OF[p.mode];
+export const isPointsMode = (p) => curveDraws(p) === 'points';
 const solidMode = (p) => !isPointsMode(p);
+const tubeMode = (p) => curveDraws(p) === 'solid' && p.solidShape === 'tube';
+const wireMode = (p) => curveDraws(p) === 'wire';
+const voxelMode = (p) => curveDraws(p) === 'voxels';
+// Drawn with a surface of its own (surfaceLook.js): a tube, or voxels.
+const surfaced = (p) => tubeMode(p) || voxelMode(p);
 const growing = (p) => !!p.growOn;
 
 const CURVE_LOOK_DEFAULTS = {
@@ -529,13 +609,29 @@ function curveLookGroups(v) {
     return [
         {
             title: 'Draw as',
-            hint: 'Sizes are in the curve\u2019s own units.',
+            hint: 'Sizes are in the curve\u2019s own units. Solid: a flat ribbon facing the camera, or a round tube (lit, glass, with its own Material) Thickness across. Wireframe: that tube\u2019s edges, its rings and the lines along it, in lines of a fixed width. Voxels: the curve, Thickness across, made of voxels Voxel size apart, on the scene\u2019s grid (they hop from cell to cell as it moves) or along it (turned with it); Fill the thickness fills it through, else one voxel across; Missing leaves some out, Scatter throws some off it (up to Scatter reach). Points: dots of a shape along it.',
             params: [
                 VISIBLE,
                 select('mode', 'Mode', CURVE_MODES, 'solid'),
                 num('samples', 'Resolution', 8, 4000, 1, 400, { rebuilds: true, when: solidMode }),
+                select('solidShape', 'Shape', [['ribbon', 'Flat ribbon (faces the camera)'], ['tube', 'Round tube']], 'ribbon', { when: (p) => curveDraws(p) === 'solid' }),
                 num('thickness', 'Thickness', 0, 0.5, 0.0005, 0.02, { when: solidMode, swing: 0.02 }),
                 select('thicknessUnits', 'Thickness in', [['world', 'Scene units'], ['pixels', 'Pixels (of 1080)']], 'world', { when: solidMode }),
+                num('tubeSides', 'Sides', 3, 32, 1, 8, { when: (p) => tubeMode(p) || wireMode(p) }),
+                bool('tubeCaps', 'Closed ends', true, { when: tubeMode }),
+                num('wireRings', 'Rings', 0, 1000, 1, 48, { when: wireMode }),
+                bool('wireAlong', 'Lines along it', true, { when: wireMode }),
+                num('wireWidth', 'Line width (px)', 0.25, 12, 0.05, 1.5, { when: wireMode }),
+                bool('arrows', 'Arrows', false, { when: wireMode }),
+                num('arrowSize', 'Arrow size', 0.001, 1, 0.001, 0.06, { when: (p) => wireMode(p) && p.arrows }),
+                num('voxelSize', 'Voxel size', 0.001, 1, 0.0005, 0.02, { when: voxelMode, swing: 0.02 }),
+                select('voxelGrid', 'Voxels sit', [['grid', 'On a grid (the scene’s)'], ['along', 'Along it (turned with it)']], 'grid', { when: voxelMode }),
+                bool('voxelSolid', 'Fill the thickness', true, { when: voxelMode }),
+                num('dropout', 'Missing', 0, 0.95, 0.01, 0, { when: voxelMode }),
+                num('scatter', 'Scatter', 0, 1, 0.01, 0, { when: voxelMode }),
+                num('scatterReach', 'Scatter reach', 0, 2, 0.001, 0.1, { when: (p) => voxelMode(p) && p.scatter > 0 }),
+                ...voxelShapeParams(voxelMode),
+                ...voxelSpinParams(voxelMode),
                 num('dotCount', 'Points', 1, 5000, 1, 240, { rebuilds: true, when: isPointsMode }),
                 select('pointShape', 'Point shape', CURVE_POINT_SHAPES, 'tetra', { when: isPointsMode }),
                 // Each point is one of these; spaces are skipped, and one typed twice counts once.
@@ -566,14 +662,29 @@ function curveLookGroups(v) {
         },
         {
             title: 'Colour',
+            hint: `From Start to End along the curve (each copy of a series its own colour if Colour by copy). ${GRADIENT_HINT}`,
             params: [
                 color('colorStart', 'Start', '#ffffff'),
                 color('colorEnd', 'End', '#ffffff'),
+                ...gradientParams((p) => !(isSeries(p) && p.seriesColors !== false)),
                 bool('seriesColors', 'Colour by copy', true, { when: isSeries }),
                 color('seriesColorA', 'First copy', '#ff3b3b', { when: (p) => isSeries(p) && p.seriesColors }),
                 color('seriesColorB', 'Last copy', '#3bb0ff', { when: (p) => isSeries(p) && p.seriesColors }),
             ],
         },
+        {
+            title: 'Material',
+            when: (p) => surfaced(p) || wireMode(p),
+            hint: `${SURFACE_HINT} Its colour is the curve\u2019s (Colour), along it. A wireframe takes only Glow.`,
+            params: [
+                shadingParam(surfaced),
+                ...surfaceParams(surfaced),
+                num('glow', 'Glow', 0, 10, 0.01, 0, { when: wireMode }),
+                num('glowRamp', 'Glow toward the end', -1, 1, 0.01, 0, { when: (p) => (surfaced(p) || wireMode(p)) && p.glow > 0 && (wireMode(p) || p.shading !== 'normal') }),
+                bool('receiveShadow', 'Takes shadows', true, { when: (p) => surfaced(p) && litShading(p) }),
+            ],
+        },
+        surfaceGlassGroup(surfaced),
         {
             title: 'Series',
             when: isSeries,
@@ -752,6 +863,139 @@ function blobGroups(k = '', title = '', on = null) {
 /** `defaults` with every key prefixed `k`. */
 const prefixed = (defaults, k) => Object.fromEntries(Object.entries(defaults).map(([key, v]) => [`${k}${key}`, v]));
 
+
+// ---- Glyphs -------------------------------------------------------------------------
+//
+// A bitmap made of voxels (engine/glyphObject.js): one glyph from the
+// library, text in a font or in a bitmap font set, or a swarm of glyphs.
+
+const glyphText = (p) => p.source === 'text' || p.source === 'set';
+const fontText = (p) => p.source === 'text';
+const swarmFont = (p) => p.glyphFrom === 'font';
+const notGlassOrNormal = (p) => p.shading !== 'glass' && p.shading !== 'normal';
+const GLYPH_WEIGHT_MENU = [100, 200, 300, 400, 500, 600, 700, 800, 900].map((w) => [w, String(w)]);
+const GLYPH_CURVE_DEFAULT = [[0, 1], [1, 1]];
+
+const glyphFontParams = (on) => [
+    select('fontFamily', 'Font', FONTS.map(([id, label]) => [id, label]), 'grotesk', { when: on }),
+    string('fontCustom', 'Font name', '', { when: (p) => on(p) && p.fontFamily === 'custom', placeholder: 'An installed font' }),
+    select('weight', 'Weight', GLYPH_WEIGHT_MENU, 700, { when: on }),
+    bool('italic', 'Italic', false, { when: on }),
+    num('textRows', 'Height (cells)', 4, 64, 1, 12, { when: on }),
+    num('threshold', 'Threshold', 0.05, 0.95, 0.01, 0.45, { when: on }),
+];
+
+const glyphVoxelGroup = (swarm) => ({
+    title: 'Voxels',
+    hint: `Each filled cell is a voxel${swarm ? ' (every glyph’s the same size: the tallest glyph is Size high)' : ''}. Radius rounds a cube from sharp (0) to a sphere (1). Fill is how much of its cell each voxel fills: shrunk or grown about the cell’s middle. Depth stacks the glyph in layers, a whole number of voxels deep. Voxel spin turns every voxel on its own, about an axis of each one’s own or one of the glyph’s (the whole ${swarm ? 'glyph’s' : 'glyph’s, or each letter’s,'} spin is under Spin); Voxels in step turns them all alike. Detail is how finely round shapes are made (0: by how many voxels there are).`,
+    params: [
+        ...voxelShapeParams(),
+        num('layers', 'Depth (voxels)', 1, 32, 1, 1),
+        select('layersGo', 'Goes', [['back', 'Behind its face'], ['both', 'Both ways (centred)'], ['front', 'Out of its face']], 'back', { when: (p) => p.layers > 1 }),
+        num('layerGap', 'Layer spacing', 0, 4, 0.01, 1, { when: (p) => p.layers > 1 }),
+        num('layerFade', 'Darker towards the back', 0, 1, 0.01, 0, { when: (p) => p.layers > 1 }),
+        ...voxelSpinParams(),
+    ],
+});
+
+const glyphLookGroups = (swarm) => [
+    {
+        title: 'Look',
+        hint: `Lit: Roughness, Metalness and Specular are its surface (Reflections: the Background’s world, or a plain studio, in it); Glow makes it shine in its own colours (a Glow effect blooms it). Colour can be one, a gradient${swarm ? ' up each glyph' : ''} or random between A and B${swarm ? ', or by depth (near A, far B)' : ''}. A gradient (and by depth) runs as Runs, Starts and Finishes changing at, Blend, Repeats and Shift say: ${GRADIENT_HINT}`,
+        params: [
+            shadingParam(),
+            select('colorMode', 'Colour', [
+                ['solid', 'One colour'], ['gradient', swarm ? 'Gradient up each glyph (A → B)' : 'Gradient (A → B)'], ['random', 'Random between A and B'],
+                ...(swarm ? [['depth', 'By depth (near A, far B)']] : []),
+            ], 'solid', { when: notGlassOrNormal }),
+            color('color', 'Colour', '#ffffff', { when: notGlassOrNormal }),
+            color('colorB', 'Colour B', '#ff4fa3', { when: (p) => notGlassOrNormal(p) && (p.colorMode !== 'solid' || (p.flowOn && p.flowColor > 0)) }),
+            ...(swarm ? [] : [select('gradientAxis', 'Gradient runs', [['up', 'Bottom to top'], ['across', 'Left to right'], ['out', 'Middle out'], ['depth', 'Front to back']], 'up', { when: (p) => notGlassOrNormal(p) && p.colorMode === 'gradient' })]),
+            ...gradientParams((p) => notGlassOrNormal(p) && (p.colorMode === 'gradient' || p.colorMode === 'depth')),
+            ...surfaceParams(),
+            OPACITY,
+            bool('castShadow', 'Casts a shadow', true, { when: (p) => p.shading !== 'glass' }),
+            bool('receiveShadow', 'Takes shadows', true, { when: (p) => (p.shading || 'lit') === 'lit' }),
+            ...PLACED_LAYER,
+        ],
+    },
+    surfaceGlassGroup(),
+];
+
+const glyphFlowGroup = (swarm) => {
+    const on = (p) => !!p.flowOn;
+    const stream = (p) => on(p) && p.flowMode === 'stream';
+    return {
+        title: 'Flow field',
+        hint: swarm
+            ? 'A field of swirls the glyphs move through. Sway: each moves about its place (Move, in scene units). Stream: each leaves its place along the flow and re-forms there, a Life at a time (Move is its speed, Drift pushes them all one way). Each of the rest is how much the field does that to them where they are: Swell grows and shrinks them, Turn turns them, Colour pulls them toward Colour B. Scale is the size of its swirls (scene units).'
+            : 'A field of swirls through the glyph, changing over time. Each of these is how much it does that to every voxel where it is: Move pushes them (in voxels), Swell grows and shrinks them, Turn turns them, Colour pulls them toward Colour B. Scale is the size of its swirls, in voxels.',
+        params: [
+            bool('flowOn', 'On', false),
+            ...(swarm ? [select('flowMode', 'Kind', [['sway', 'Sway about their places'], ['stream', 'Stream (leave and re-form)']], 'sway', { when: on })] : []),
+            num('flowScale', 'Scale', swarm ? 0.02 : 0.5, swarm ? 20 : 64, 0.01, swarm ? 1 : 6, { when: on }),
+            num('flowChange', 'Change', 0, 5, 0.01, 0.4, { when: on }),
+            num('flowMove', 'Move', 0, swarm ? 10 : 16, 0.001, swarm ? 0.1 : 0.5, { when: on }),
+            num('flowLife', 'Life (s)', 0.1, 30, 0.01, 4, { when: stream }),
+            num('drift', 'Drift', 0, 4, 0.01, 0, { when: stream }),
+            select('driftDir', 'Drift toward', [['up', 'Up'], ['down', 'Down'], ['right', '+X'], ['left', '−X'], ['toward', '+Z'], ['away', '−Z']], 'up', { when: (p) => stream(p) && p.drift > 0 }),
+            num('flowFill', 'Swell', 0, 2, 0.01, 0, { when: on }),
+            num('flowTurn', 'Turn', 0, 2, 0.01, 0, { when: on }),
+            num('flowColor', 'Colour (toward B)', 0, 2, 0.01, 0, { when: on }),
+        ],
+    };
+};
+
+// The whole glyph's spin (a swarm's: each glyph's; text's: as a whole, or
+// each letter or line). Rates are integrated (model/spin.js integralsAt), so
+// a rate linked to a controller speeds up and slows down rather than jumping.
+export const GLYPH_SPIN_RATES = ['spinRate', 'turnRate', 'tiltRate', 'tumbleRate', 'rockRate'];
+const glyphSpinGroup = (swarm) => {
+    const each = (p) => swarm || (glyphText(p) && (p.spinEach || 'whole') !== 'whole');
+    const turning = (p) => !!(p.spinRate || p.turnRate || p.tiltRate || p.tumbleRate || p.rockAmt);
+    const anySpin = (p) => !!(p.spinRate || p.turnRate || p.tiltRate);
+    return {
+        title: 'Spin',
+        hint: swarm
+            ? 'Turns each glyph as a whole, about its own axes, in degrees a second: Spin about its face, Turn about its up, Tilt about its width; Tumble about an axis of each one’s own. Rock swings it back and forth (degrees each way, swings a second) about one of its axes. About is where in each glyph it turns. Speeds vary makes some faster and some slower (Some the other way turns half of them backwards); Start angles: each its own, all in step, or a wave across, up or through the depth (Stagger is how far ahead one end is of the other). Steps makes it tick round, that many degrees at a time. Linked rates speed up and slow down rather than jump. Facing (under Each glyph) comes first: a glyph facing the camera spins on its face.'
+            : 'Turns the whole glyph (or text: each letter, or each line, on its own) about its own axes, in degrees a second: Spin about its face, Turn about its up, Tilt about its width; Tumble about an axis of its own. Rock swings it back and forth (degrees each way, swings a second) about one of its axes. About is where in it (in each letter) it turns. With letters or lines, Speeds vary makes some faster (Some the other way turns half backwards), and Start angles sets them each their own, all in step, or a wave across or up (Stagger is how far ahead one end is of the other). Steps makes it tick round, that many degrees at a time. Linked rates speed up and slow down rather than jump. It turns inside its Transform and Move, and with Face the camera on, on its face to the camera.',
+        params: [
+            ...(swarm ? [] : [select('spinEach', 'Spins', [['whole', 'As a whole'], ['letter', 'Each letter'], ['line', 'Each line']], 'whole', { when: glyphText })]),
+            num('spinRate', 'Spin (°/s)', -1440, 1440, 0.5, 0),
+            num('turnRate', 'Turn (°/s)', -1440, 1440, 0.5, 0),
+            num('tiltRate', 'Tilt (°/s)', -1440, 1440, 0.5, 0),
+            num('tumbleRate', 'Tumble (°/s)', -1440, 1440, 0.5, 0),
+            num('rockAmt', 'Rock (°)', 0, 180, 0.5, 0),
+            num('rockRate', 'Rock speed (/s)', 0, 20, 0.01, 1, { when: (p) => !!p.rockAmt }),
+            select('rockAxis', 'Rocks about', [['face', 'Its face (Z)'], ['up', 'Its up (Y)'], ['width', 'Its width (X)']], 'face', { when: (p) => !!p.rockAmt }),
+            select('pivot', 'About', [['middle', 'Its middle'], ['bottom', 'Its foot'], ['top', 'Its top'], ['left', 'Its left side'], ['right', 'Its right side']], 'middle', { when: turning }),
+            num('spinStep', 'Steps (°)', 0, 180, 0.5, 0, { when: anySpin }),
+            num('spinVar', 'Speeds vary', 0, 1, 0.01, 0, { when: (p) => each(p) && turning(p) }),
+            bool('spinBoth', 'Some the other way', false, { when: (p) => each(p) && turning(p) }),
+            select('spinStart', 'Start angles', [
+                ['random', 'Each its own'], ['together', 'All in step'], ['across', 'A wave across'], ['up', 'A wave up'],
+                ...(swarm ? [['depth', 'A wave through the depth']] : []),
+            ], 'random', { when: (p) => each(p) && turning(p) }),
+            num('spinStagger', 'Stagger (°)', -1440, 1440, 1, 180, { when: (p) => each(p) && turning(p) && ['across', 'up', 'depth'].includes(p.spinStart) }),
+        ],
+    };
+};
+
+const GLYPH_EMIT_GROUP = {
+    ...EMIT_GROUP,
+    hint: 'Its voxels light meshes, props, models and shapes near them, in their own colours (where they are now). On hidden surfaces, the glow lands on the footage where the scan mesh and stand-in shapes are, shown or not, as shadows do.',
+    params: EMIT_GROUP.params.map((d) => (d.key === 'emitColorMode'
+        ? select('emitColorMode', 'Light colour', [['points', 'From the voxels'], ['solid', 'Solid']], 'points', { when: emitting })
+        : d)),
+};
+
+const GLYPH_COMMON_DEFAULTS = {
+    visible: true, opacity: 1, depthLayer: 'front', ...EMIT_DEFAULTS, ...PATCH_MOVE,
+    fontFamily: 'grotesk', fontCustom: '', weight: 700, italic: false, textRows: 12, threshold: 0.45,
+    spinEach: 'whole', spinRate: 0, turnRate: 0, tiltRate: 0, tumbleRate: 0, rockAmt: 0, rockRate: 1, rockAxis: 'face', pivot: 'middle',
+    spinStep: 0, spinVar: 0, spinBoth: false, spinStart: 'random', spinStagger: 180, voxelSpinAxis: 'random', voxelSpinTogether: false,
+};
+
 export const OBJECT_TYPES = {
     // ---- A take's own scene --------------------------------------------------
 
@@ -794,6 +1038,16 @@ export const OBJECT_TYPES = {
                     bool('occlude', 'Hide behind the depth', false, { when: (p) => !!p.depthTake }),
                     bool('mattesOn', 'Use mattes (holdouts & windows)', true),
                     bool('mattesOverHidden', 'Mattes show over hidden footage', false, { when: (p) => p.mattesOn !== false }),
+                ],
+            },
+            {
+                title: 'Scene geometry',
+                when: (p) => !!p.depthTake,
+                custom: 'sceneGeometry',
+                hint: 'What of the real scene light and shadow land on. The depth catches them itself; fitted geometry (invisible stand-ins on its ground, walls and surfaces) catches them cleaner, and takes over from the depth wherever it covers.',
+                params: [
+                    bool('depthShadows', 'The depth catches shadows', true),
+                    bool('depthGlow', 'The depth catches glow', true),
                 ],
             },
             {
@@ -1082,6 +1336,8 @@ export const OBJECT_TYPES = {
         label: 'Sun',
         category: 'scene',
         unique: true,
+        // One a scene at most, but it can go (and come back from Add): no sun, no light from it.
+        removable: true,
         gizmo: 'sun',
         defaults: {
             azimuth: 45, elevation: 47, intensity: 1.1, color: '#ffffff', ambient: 0.55,
@@ -1089,7 +1345,7 @@ export const OBJECT_TYPES = {
         },
         groups: [{
             title: 'Sun',
-            hint: 'Shadows land on the scan.',
+            hint: 'Shadows land on the scan. Hidden, the sun gives no light or shadows but its Sky fill stays; deleted (it can be added back), the scene has neither and only a dim fill (Lights and emitting objects still light it).',
             params: [
                 num('azimuth', 'Azimuth', -180, 180, 1, 45),
                 num('elevation', 'Elevation', 2, 90, 0.5, 47),
@@ -1101,6 +1357,115 @@ export const OBJECT_TYPES = {
                 num('shadowSoftness', 'Softness (cm)', 0, 20, 0.05, 0.5, { when: (p) => p.shadows }),
             ],
         }],
+    },
+
+    // A point light (engine/lightObject.js): as many as wanted in a scene,
+    // each lighting what is lit around it and, if asked, casting shadows from
+    // where it is (onto lit surfaces, and onto the footage where the scan,
+    // a depth take's surface or a stand-in catches them).
+    light: {
+        label: 'Light',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: { visible: true },
+        groups: [
+            {
+                title: 'Light',
+                hint: 'A point of light, shining every way from where it is. Range is how far its light reaches, in the scene’s units, fading on the way by Falloff (higher fades sooner; 0 keeps it even to the end); at Range 0 it has no end and does not fade at all. The bulb is drawn when it has a size (in the render too), glowing in the light’s colour. In fog its light scatters, as a lamp’s does on a misty night.',
+                params: [
+                    VISIBLE,
+                    color('color', 'Colour', '#ffe2b8'),
+                    num('intensity', 'Intensity', 0, 50, 0.01, 2, { swing: 2 }),
+                    num('range', 'Range', 0, 200, 0.01, 10, { swing: 4 }),
+                    num('decay', 'Falloff', 0, 3, 0.01, 2),
+                    num('bulbSize', 'Bulb size', 0, 2, 0.001, 0),
+                    num('bulbGlow', 'Bulb brightness', 0, 20, 0.01, 3, { when: (p) => p.bulbSize > 0 }),
+                    num('fogGlow', 'Glow in fog', 0, 4, 0.01, 1),
+                ],
+            },
+            {
+                title: 'Shadows',
+                hint: 'What casts in the sun casts from this light too, glass included. Darkness is how dark its shadows land on the footage (on lit surfaces they are as dark as its light is strong there). Softness blurs their edges.',
+                params: [
+                    bool('shadows', 'Cast shadows', false),
+                    num('shadowOpacity', 'Darkness', 0, 1, 0.01, 0.6, { when: (p) => p.shadows }),
+                    num('shadowSoftness', 'Softness', 0, 10, 0.01, 1.5, { when: (p) => p.shadows }),
+                    select('shadowSize', 'Detail', [[512, 'Low'], [1024, 'Medium'], [2048, 'High']], 1024, { when: (p) => p.shadows }),
+                    num('shadowBias', 'Bias', -0.01, 0.01, 0.0001, -0.0005, { when: (p) => p.shadows }),
+                ],
+            },
+            {
+                title: 'Transform',
+                params: [
+                    num('posX', 'X', -100, 100, 0.001, 0),
+                    num('posY', 'Y', -100, 100, 0.001, 0),
+                    num('posZ', 'Z', -100, 100, 0.001, 0),
+                ],
+            },
+        ],
+    },
+
+    // Fog (engine/fog.js): the scene's air thickened, everywhere or inside a
+    // box, laid over the 3D by how much of it each pixel's view passes through.
+    fog: {
+        label: 'Fog',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: { visible: true },
+        groups: [
+            {
+                title: 'Fog',
+                hint: 'Everywhere: the whole scene’s air, thinning with height above the fog’s own level (its Y). In a box: only inside it (moved, turned and sized like a shape), its edges softened. Density is how much it thickens per unit of the scene it is looked through; Most it hides how much of what is behind it it can ever hide. The backdrop (where nothing is drawn: a sky, a colour) is fogged as if it were Backdrop distance away (0: left clear). Footage is fogged at its depth (the scan’s, or a depth take’s) where that is known, else as the backdrop.',
+                params: [
+                    VISIBLE,
+                    select('fogShape', 'Where', [['all', 'Everywhere'], ['box', 'In a box']], 'all'),
+                    color('fogColor', 'Colour', '#c9d4e6'),
+                    num('density', 'Density', 0, 4, 0.001, 0.08, { swing: 0.1 }),
+                    num('fogMax', 'Most it hides', 0, 1, 0.005, 0.85),
+                    num('fogStart', 'Starts at', 0, 100, 0.01, 0),
+                    num('heightFalloff', 'Thins with height', 0, 10, 0.01, 0.4),
+                    num('backDistance', 'Backdrop distance', 0, 500, 0.1, 40),
+                    num('lightGlow', 'Light glow', 0, 8, 0.01, 1),
+                    bool('fogFootage', 'Fog the footage', true),
+                ],
+            },
+            {
+                title: 'Box',
+                when: (p) => p.fogShape === 'box',
+                params: [
+                    num('width', 'Width', 0.01, 200, 0.001, 4),
+                    num('height', 'Height', 0.01, 200, 0.001, 2),
+                    num('depth', 'Depth', 0.01, 200, 0.001, 4),
+                    num('edge', 'Soft edges', 0, 1, 0.005, 0.3),
+                    bool('showGuide', 'Show its outline (editing)', true),
+                ],
+            },
+            {
+                title: 'Drift',
+                hint: 'Fog in wisps rather than even: Wisps is how patchy it is, Wisp size how big its patches are (in the scene’s units), Drift how fast they move (units a second) and which way.',
+                params: [
+                    num('noise', 'Wisps', 0, 1, 0.005, 0.5),
+                    num('noiseScale', 'Wisp size', 0.05, 50, 0.01, 2, { when: (p) => p.noise > 0 }),
+                    num('driftSpeed', 'Drift', 0, 5, 0.001, 0.15, { when: (p) => p.noise > 0 }),
+                    num('driftX', 'Drift X', -1, 1, 0.01, 1, { when: (p) => p.noise > 0 }),
+                    num('driftY', 'Drift Y', -1, 1, 0.01, 0.15, { when: (p) => p.noise > 0 }),
+                    num('driftZ', 'Drift Z', -1, 1, 0.01, 0.3, { when: (p) => p.noise > 0 }),
+                    num('swirl', 'Swirl', 0, 2, 0.01, 0.3, { when: (p) => p.noise > 0 }),
+                ],
+            },
+            {
+                title: 'Transform',
+                params: [
+                    num('posX', 'X', -100, 100, 0.001, 0),
+                    num('posY', 'Y', -100, 100, 0.001, 0),
+                    num('posZ', 'Z', -100, 100, 0.001, 0),
+                    num('rotX', 'Rotate X', -180, 180, 0.1, 0, { when: (p) => p.fogShape === 'box' }),
+                    num('rotY', 'Rotate Y', -180, 180, 0.1, 0, { when: (p) => p.fogShape === 'box' }),
+                    num('rotZ', 'Rotate Z', -180, 180, 0.1, 0, { when: (p) => p.fogShape === 'box' }),
+                    num('scale', 'Scale', 0.001, 100, 0.001, 1, { when: (p) => p.fogShape === 'box' }),
+                ],
+            },
+        ],
     },
 
     camera: {
@@ -1576,6 +1941,136 @@ export const OBJECT_TYPES = {
                     bool('showGuide', 'Outline while editing', true, { rebuilds: true }),
                 ],
             },
+        ],
+    },
+
+    // ---- Glyphs (engine/glyphObject.js) --------------------------------------------
+
+    glyph: {
+        label: 'Glyph',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: {
+            ...GLYPH_COMMON_DEFAULTS, source: 'glyph', glyph: { ...DEFAULT_GLYPH, rows: [...DEFAULT_GLYPH.rows] }, glyphSet: null, text: 'HELLO',
+        },
+        groups: [
+            {
+                title: 'Glyph',
+                custom: 'glyphSource',
+                hint: 'A glyph from the library (Library… to draw and keep your own), text in any font made into cells (Height is its cells a line, Threshold how much of a cell must be ink), or text typed in a bitmap font: a set of glyphs made from a font (or drawn) in the library, one a character. The object keeps its own copy: change the library’s and pick it again to bring it here.',
+                params: [
+                    select('source', 'From', [['glyph', 'A glyph (library)'], ['text', 'Text in a font'], ['set', 'Text in a bitmap font (glyph set)']], 'glyph'),
+                    text('text', 'Text', 'HELLO', { when: glyphText }),
+                    ...glyphFontParams(fontText),
+                    num('textSpacing', 'Letter spacing (cells)', -2, 8, 0.05, 0, { when: fontText }),
+                    num('setSpacing', 'Letter spacing (cells)', 0, 8, 1, 1, { when: (p) => p.source === 'set' }),
+                    bool('mono', 'Fixed width', false, { when: (p) => p.source === 'set' }),
+                    num('lineGap', 'Line gap (cells)', 0, 16, 1, 1, { when: glyphText }),
+                    select('align', 'Align', [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']], 'center', { when: glyphText }),
+                    num('pitch', 'Voxel size', 0.0005, 2, 0.0005, 0.05),
+                    bool('faceCamera', 'Face the camera', false),
+                    VISIBLE,
+                ],
+            },
+            glyphVoxelGroup(false),
+            ...glyphLookGroups(false),
+            {
+                title: 'Reveal & motion',
+                hint: 'Shown brings the voxels in (or takes them out) in its Order, each popping in over Softness of the way; link it to a controller to build the glyph on the beat. Ripple swells and shrinks them in waves across it. Scatter throws them apart from the middle, turning as they go (it is a share of the glyph’s size). Shuffle picks another random order.',
+                params: [
+                    num('reveal', 'Shown', 0, 1, 0.001, 1),
+                    select('revealOrder', 'Order', REVEAL_ORDERS, 'random'),
+                    num('revealSoft', 'Softness', 0, 1, 0.01, 0.15),
+                    num('rippleAmt', 'Ripple', 0, 1, 0.01, 0),
+                    select('rippleDir', 'Ripple runs', [['across', 'Across'], ['up', 'Up'], ['out', 'Out from the middle'], ['depth', 'Through its depth']], 'across', { when: (p) => p.rippleAmt > 0 }),
+                    num('rippleLen', 'Ripple length (voxels)', 0.5, 64, 0.1, 8, { when: (p) => p.rippleAmt > 0 }),
+                    num('rippleSpeed', 'Ripple speed (/s)', -10, 10, 0.01, 1, { when: (p) => p.rippleAmt > 0 }),
+                    num('scatter', 'Scatter', 0, 4, 0.005, 0),
+                    num('seed', 'Shuffle', 0, 999, 1, 0),
+                ],
+            },
+            glyphSpinGroup(false),
+            glyphFlowGroup(false),
+            GLYPH_EMIT_GROUP,
+            { title: 'Move', hint: 'On top of its Transform, so a controller can move it: moved along the scene’s axes, turned about its own axes (turn about its up, tilt about its width, spin about its face), and scaled.', params: MOVE_PARAMS },
+            transform(),
+        ],
+    },
+
+    glyphSwarm: {
+        label: 'Glyph swarm',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: {
+            ...GLYPH_COMMON_DEFAULTS, glyphs: [{ ...DEFAULT_GLYPH, rows: [...DEFAULT_GLYPH.rows] }], chars: 'ABC123',
+            densityCurve: GLYPH_CURVE_DEFAULT, sizeCurve: GLYPH_CURVE_DEFAULT,
+        },
+        groups: [
+            {
+                title: 'Glyphs',
+                custom: 'glyphList',
+                hint: 'What each of the swarm is: one of these glyphs (add from the library, a whole set at once), or a character of those typed, in a font. Picked at random or in turn; Change swaps each for the next that many times a second, each at its own moment.',
+                params: [
+                    select('glyphFrom', 'Glyphs', [['list', 'From the library'], ['font', 'Characters in a font']], 'list'),
+                    string('chars', 'Characters', 'ABC123', { when: swarmFont }),
+                    ...glyphFontParams(swarmFont),
+                    select('glyphOrder', 'Picked', [['random', 'At random'], ['order', 'In turn']], 'random'),
+                    num('glyphRate', 'Change (/s)', 0, 30, 0.01, 0),
+                    VISIBLE,
+                ],
+            },
+            {
+                title: 'Placement',
+                hint: 'Where the glyphs are: through a box or a sphere (scene units, about the object’s middle), or on a depth take’s real scene: its points from all along the take, where they are in the world, as many at each depth as Across depth says. Glyphs is how many (more keeps the ones there). Shuffle places them again.',
+                params: [
+                    select('source', 'Placed through', [['box', 'A box'], ['sphere', 'A sphere'], ['depth', 'The depth take’s real scene']], 'box'),
+                    num('count', 'Glyphs', 1, 50000, 1, 300),
+                    num('boxW', 'Width', 0, 100, 0.01, 2, { when: (p) => (p.source || 'box') === 'box' }),
+                    num('boxH', 'Height', 0, 100, 0.01, 1, { when: (p) => (p.source || 'box') === 'box' }),
+                    num('boxD', 'Depth', 0, 100, 0.01, 2, { when: (p) => (p.source || 'box') === 'box' }),
+                    num('sphereR', 'Radius', 0, 100, 0.01, 1, { when: (p) => p.source === 'sphere' }),
+                    bool('shell', 'On its surface only', false, { when: (p) => p.source === 'sphere' }),
+                    num('seed', 'Shuffle', 0, 999, 1, 0),
+                ],
+            },
+            {
+                title: 'Across depth',
+                custom: 'glyphDepth',
+                when: (p) => p.source === 'depth',
+                hint: 'How many glyphs at each depth (Density, near to far) and how big (Size): drag the points, double-click to add one or take one away. Depth is the distance from the camera that saw each point, from Near to Far (the take’s typical nearest and farthest, unless you set your own), on a log scale: the curve’s middle is the distance halfway between them as a ratio, not in metres. Density × thins them all (link it to bring the swarm in). Spread lifts each glyph off the surface, a random way, up to that far (metres).',
+                params: [
+                    bool('rangeAuto', 'The take’s own range', true),
+                    num('near', 'Near (m)', 0, 1000, 0.01, 1, { when: (p) => p.rangeAuto === false }),
+                    num('far', 'Far (m)', 0, 5000, 0.1, 20, { when: (p) => p.rangeAuto === false }),
+                    num('density', 'Density ×', 0, 1, 0.005, 1),
+                    num('spread', 'Spread (m)', 0, 10, 0.001, 0),
+                ],
+            },
+            {
+                title: 'Each glyph',
+                hint: 'Size is the tallest glyph’s height (scene units); Size varies makes some smaller. Facing: the camera (all square on to it), the camera but upright (turning only about their up), every way at random, or all as the object is turned. How each spins is under Spin.',
+                params: [
+                    num('glyphSize', 'Size', 0.001, 10, 0.001, 0.2),
+                    num('sizeVar', 'Size varies', 0, 1, 0.01, 0.3),
+                    select('orient', 'Facing', [['camera', 'The camera'], ['upright', 'The camera, upright'], ['random', 'Every way'], ['world', 'All as it is turned']], 'camera'),
+                ],
+            },
+            glyphSpinGroup(true),
+            glyphVoxelGroup(true),
+            ...glyphLookGroups(true),
+            {
+                title: 'Reveal',
+                hint: 'Shown brings the glyphs in (or takes them out): at random, nearest first or farthest first, each popping in over Softness of the way. Link it to a controller to fill the scene with them.',
+                params: [
+                    num('reveal', 'Shown', 0, 1, 0.001, 1),
+                    select('revealOrder', 'Order', [['random', 'At random'], ['near', 'Nearest first'], ['far', 'Farthest first']], 'random'),
+                    num('revealSoft', 'Softness', 0, 1, 0.01, 0.15),
+                ],
+            },
+            glyphFlowGroup(true),
+            GLYPH_EMIT_GROUP,
+            { title: 'Move', when: (p) => p.source !== 'depth', hint: 'On top of its Transform, so a controller can move it: moved along the scene’s axes, turned about its own axes, and scaled.', params: MOVE_PARAMS },
+            { ...transform(), when: (p) => p.source !== 'depth' },
         ],
     },
 
@@ -2201,6 +2696,53 @@ export const OBJECT_TYPES = {
             },
             ...MANIFOLD_GROUPS,
             ...MANIFOLD_LINE_GROUPS,
+            SPIN_GROUP,
+            transform(),
+            CURVE_MOVE,
+        ],
+    },
+
+    // The Bulbs tool's object (components/bulbs): a fractal blob ray-marched
+    // in its proxy box (noise, metaballs, Mandelbulb, Julia, Mandelbox,
+    // folded IFS, gyroid), in a lit surface, liquid glass or light. Every one
+    // of its parameters, the noise's w and the bulb's power among them, can
+    // follow a controller.
+    bulb: {
+        label: 'Bulb',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: { ...STUDIO_EMIT_DEFAULTS, ...BULB_DEFAULTS },
+        groups: [
+            {
+                title: 'Bulb',
+                custom: 'studioPreset',
+                params: [VISIBLE, ...PLACED_LAYER],
+            },
+            ...BULB_GROUPS,
+            STUDIO_EMIT_GROUP,
+            SPIN_GROUP,
+            transform(),
+            CURVE_MOVE,
+        ],
+    },
+
+    // The Fractalizer's object (components/fractalizer): a tree grown from
+    // its origin, as tubes, wireframe, lines, glass or voxels, with platonic
+    // solids, numbers and tracked boxes at its sites. Max depth (grow) is any
+    // fraction of a level: link it to a controller and the tree evolves.
+    fractalTree: {
+        label: 'Fractal tree',
+        category: 'placed',
+        gizmo: 'transform',
+        defaults: { ...STUDIO_EMIT_DEFAULTS, ...TREE_DEFAULTS },
+        groups: [
+            {
+                title: 'Fractal tree',
+                custom: 'studioPreset',
+                params: [VISIBLE, ...PLACED_LAYER, bool('castShadow', 'Casts a shadow', true)],
+            },
+            ...TREE_GROUPS,
+            STUDIO_EMIT_GROUP,
             SPIN_GROUP,
             transform(),
             CURVE_MOVE,
@@ -2856,7 +3398,7 @@ export const isPatchType = (type) => type === 'text' || type === 'image' || type
 
 /** What the Add menu offers, by section. */
 export const ADDABLE = {
-    placed: ['cloud', 'curve', 'equation', 'spline', 'soundSpline', 'manifold', 'protagonist', 'sackboy', 'cat', 'prop', 'model', 'shape', 'window', 'text', 'image', 'meter'],
+    placed: ['cloud', 'curve', 'equation', 'spline', 'soundSpline', 'manifold', 'bulb', 'fractalTree', 'glyph', 'glyphSwarm', 'protagonist', 'sackboy', 'cat', 'prop', 'model', 'shape', 'window', 'text', 'image', 'meter', 'light', 'fog'],
     camera: ['camera'],
     effect: ['glow', 'haze', 'grade', 'grain', 'flare', 'distort', 'chromatic', 'motionblur', 'quadtree', 'pixelsort', 'blobs', 'lines'],
 };

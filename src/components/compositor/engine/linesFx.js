@@ -95,12 +95,14 @@ export class SceneGBuffer {
             if (!m || m.isShadowMaterial || m.visible === false || (m.transparent && m.opacity < 0.02)) { hidden.push(o); return; }
             let use;
             if (m.colorWrite === false) use = m.depthWrite === false ? null : this.occluder;
+            // Objects drawn by shaders of their own (a Bulb's ray march, a Fractal tree's growth) bring their own G-buffer and depth.
+            else if (o.userData.passMaterials) use = only ? o.userData.passMaterials.depth : o.userData.passMaterials.gbuffer;
             else if (o.userData.manifold) use = !only || o.userData.manifold === only ? o.userData.manifold.gbuffer : this.occluder;
             else use = only ? this.occluder : this.material;
             if (!use) { hidden.push(o); return; }
             swapped.push([o, o.material]);
             // Text, pictures and visualizers in the scene: only where they draw something (cutout.js).
-            o.material = withCut(use, o);
+            o.material = o.userData.passMaterials ? use : withCut(use, o);
             if (realScene && o.layers.isEnabled(LAYER.AT_DEPTH)) deep.push(o);
         });
         hidden.forEach((o) => { o.visible = false; });

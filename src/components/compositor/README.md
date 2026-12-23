@@ -35,7 +35,8 @@ model/      plain data and pure functions, no three.js, no React
                   (project.controllerGroups, a controller's `group`); open or folded is UI state
   controllerCopy.js copying controllers: the paste is the same controller (inputs and all) linked
                   to nothing yet; into another project, what its inputs read comes along
-  timeline.js     clips, source time (hold / loop / ping-pong), the program at t; semitones
+  timeline.js     clips, source time (hold / loop / ping-pong), the program at t; semitones (speed),
+                  a clip's Pitch (semitones and cents, the tempo kept)
                   (a clip or a whole track: speed and pitch together, retimeClips stretching
                   each to play the same source and moving the later ones along)
   stack.js        the Layers: the video tracks, 2D objects and effects over the 3D picture, in one order
@@ -48,12 +49,33 @@ model/      plain data and pure functions, no three.js, no React
                   what's chosen to snap (clips, keys, cuts, the playhead), bar.beat.sixteenth
   meshEdits.js    a scan's mesh edits (holes filled, faces cut, vertices moved) as a patch on its triangles
   storage.js      save / open (dev server → compositor-projects/, or files)
+  studioPresets.js the Bulbs / Fractalizer tools' presets as objects' looks and back; a preset file opened
+                  (Open, or dropped on the picture) adds its Bulb or Fractal tree to the scene in view
+  glyphs.js       glyphs: bitmaps 4x4 to 32x32 ({ w, h, rows: ['0110'…] }), in sets (a set whose glyphs have
+                  characters is a bitmap font: layoutBitmapText types text in it); the editor's edits (resize,
+                  shift, flip, turn, line, box, ellipse, fill, mirror), the swarm's Density / Size curves
+                  (monotone cubic, never overshooting) and the Starter set (in the code, never saved over)
+  glyphLibrary.js the glyph library: each set a file the dev server keeps in glyph-library/ (gitignored), or,
+                  with no dev server, this browser's
 engine/     three.js and media, no React
   Engine.js       renderer, scenes, cameras, modes, gizmo, compositing passes
   takeRig.js      a take's scan (mesh / points / wireframe) and its solve
   depthRig.js     a depth take's (no scan; backend/vidtrack/depth_take.py): its pixels as points at
                   their depth, in the world through each frame's solved camera; the depth as a
-                  mesh (hide behind it, shadows on it); the map's texture
+                  mesh (hide behind it, shadows and glow on it, unless the Take leaves them to
+                  fitted geometry); the map's texture; the surface and the whole take's points
+                  for fitting geometry to (fitGrid, sampleTake)
+  sceneFit.js     geometry fitted to a depth take's real scene, the maths (pure): a surface grown
+                  from a click (out over the depth while it neither tears nor turns more than 35°
+                  from the region: monocular depth bends flat things, so flatness can't be the
+                  test), the biggest plane in a box (RANSAC, its largest joined piece), a
+                  rectangle on it (least area, kept level when nearly as small), as stand-in
+                  shape parameters (a plane, or a box behind the face)
+  sceneFitTool.js the Take's Scene geometry in the view: picking (click, or drag a box; each vertex
+                  of the depth surface projected through the view, only the nearest at each spot),
+                  what was taken shown a moment on the overlay; the ground across the whole take,
+                  found (the plane most points below the camera lie in, within 45° of level: the
+                  take's world is levelled for roll, not pitch) or followed from a click
   depthMapLayer.js a depth take's Depth map: its depth through a colour map, over the footage
   depthPack.js    a depth take's depth.bin, decoded frame by frame in a worker (depthPack.worker.js)
   depthCodec.js   the pack's format (bit-exact with backend/vidtrack/depth.py); depthPalettes.js its colour maps
@@ -64,7 +86,15 @@ engine/     three.js and media, no React
                   model's leaves can't lay over them where they are in front). His Sleep pose lies him on his
                   stomach, head turned and laid on his paws; Rest on the floor (Motion) lowers him until his lowest point,
                   headphones and all, is on it
-  curveObject.js  Equations and Splines: ribbon lines, instanced or wire points
+  curveObject.js  Equations and Splines: ribbon lines, round tubes (lit or glass), the tube's wireframe (rings and
+                  lines along it, with arrowheads), voxels (on the scene's grid or along it, filled through,
+                  some missing, some scattered), instanced or wire points; the tube and voxels in surfaceLook's look
+  model/gradient.js how a colour gradient runs (start to end, or there and back with no seam on a loop; where the
+                  blend begins and ends, its easing, repeats and shift), for curves' colours and glyph gradients
+  surfaceLook.js  a surface's look, shared by glyph voxels and curve tubes and voxels (the Fractalizer's branch
+                  properties: lit with roughness, metalness, specular, clear coat, reflections; flat; normals;
+                  glass; glow in each one's own colour) and their voxels (rounded cubes, spheres, the platonic
+                  solids, flat squares and discs: one InstancedMesh, an alpha each)
   wisps.js        ribbons streaming off a point cloud (flow, drift, splash, gather), traced in the shader
   particleFlow.js a cloud's points moved as particles (splash, drag toward flow + drift, gather), traced in the shader
   flowField.js    the curled-wave flow field both of those move through
@@ -87,6 +117,29 @@ engine/     three.js and media, no React
                   (Add media → 3D model as its own stage, or Import, or drop the file). modelFormats.js: its formats
   manifoldAdapter.js a Manifold (components/manifolds): the tool's object placed and spun; it reflects its own sky or
                   the scene (a cube capture of the scan's unlit copy and the 3D in front); its points edited as corners
+  glyphObject.js  Glyph and Glyph swarm: a bitmap as voxels (one per filled cell, Depth layers deep), one
+                  InstancedMesh of one small shape (a cube rounded by Radius from sharp to a sphere, a sphere,
+                  the platonic solids, flat squares or discs in its plane or facing the camera). Every voxel's
+                  place, turn, size and colour is worked out on the CPU from the resolved parameters and the
+                  timeline's time (Reveal, Ripple, Scatter, Spin, the flow field: flowField.js's waves evaluated
+                  here, moving and, each on its own amount, swelling, turning and colouring them), so every
+                  material and pass draws them unpatched (glass, shadows, Lines, at depth; only the lit glow is
+                  patched to each voxel's colour) and an export matches. A still one is written only when it
+                  changes. A swarm places glyphs through a box, a sphere or a depth take's real scene
+                  (DepthRig.sampleTake, once; adapters get their scene's rig as ctx.rig), how many at each depth
+                  by its Density curve and how big by its Size curve (depth on a log scale, Near to Far);
+                  Stream traces each along the flow from where it was a life ago, so it too is pure in time.
+                  Spin turns the whole glyph (a swarm: each glyph; text: each letter or line, from the letter
+                  maps glyphRaster/layoutBitmapText return) about its own axes, plus a rock and a tumble, about
+                  a pivot, by how far each rate has carried it (model/spin.js integralsAt, so linked rates
+                  ease); a whole glyph turns on a node between its group and the mesh, so it writes nothing
+  glyphRaster.js  text as cells: drawn large in any font and each cell filled where enough of it is ink (a
+                  line of text; a character fitted into a grid; a bitmap font set, a glyph a character)
+  studioAdapter.js a Bulb (components/bulbs) or a Fractal tree (components/fractalizer): the studio tool's object
+                  placed and spun, given the sun, the glass pass, reflections (its sky, or the scene captured and
+                  prefiltered), a shadow fitted to its bounds, Emission from its glow, and a 2D overlay (a tree's
+                  boxes and labels). Its meshes bring their own G-buffer and depth (userData.passMaterials), which
+                  linesFx and objects at depth use, so a Bulb's field and a tree's growth show in them as drawn
   linesFx.js      Lines & fill (the tool's EdgeFx): the 3D as a G-buffer (normals, depth, coverage), for the Lines
                   effect over the picture and for a Manifold's lines on itself alone
   latex.js        MathJax, loaded on first use (mathjax.js), drawn as paths
@@ -99,13 +152,32 @@ engine/     three.js and media, no React
   glass.js        Glass: shapes (Shading: Glass) and text, pictures and visualizers in the scene (their drawing's
                   outline the shape, its edges bevelled; extruded, a block). Refraction, Thickness, Fringe
                   (dispersion over six wavelengths), Frost (a mipmapped, ring-tapped blur), Tint, Reflection
-                  (Fresnel), Highlights (the sun), all in screen space off a copy of the frame (Engine.drawGlass)
+                  (Fresnel), Highlights (the sun), all in screen space off a copy of the frame (Engine.drawGlass).
+                  It takes Emission's light as a lit surface does (emission.js EMIT_ALL, / π, more as it frosts);
+                  voxels and tubes (surfaceLook.js) also tint it by their own colours (Its own colours) and Glow
+                  in them, an amount each (a curve's Glow toward the end), as a Fractal tree's glass does
+  lightObject.js  a Light: a point light where it is (colour, intensity, Range, Falloff, a bulb drawn in the render,
+                  its glow in fog), casting shadows if asked from a cube map (what casts in the sun casts from it,
+                  glass too: Engine.placeLights marks casters on layer 23), onto lit surfaces and the catchers
+                  (scan, depth surface, stand-ins). The lights are a pool of four the engine keeps once any scene
+                  has one, so lit materials compile once. The Sun can be hidden (no light or shadows, Sky fill
+                  kept) or deleted and added back (Add → Sun): no sun, a dim fill
+  fog.js          Fog, everywhere (thinning with height above its level) or in a box (turned, sized, soft-edged),
+                  patchy with drifting wisps: a pass over the 3D after glass (Engine.drawFog) that follows each
+                  pixel's view to the scene's depth (a depth-only draw, growth and cut-outs kept; the real scene's
+                  depth where the footage is fogged; the backdrop as if Backdrop distance away), with the scene's
+                  point lights (Lights and emitters, a tree's glow) scattered in it
+                  The catchers (shadows and emissive glow on the scan, a depth take's surface and stand-ins) only
+                  catch while the real scene is there: the footage or Depth map shown, or the scan mesh drawn.
+                  Hidden, they would lay shadows and glow over whatever stands in for the place (a backdrop, a model)
   videoFrame.js   a video track's Crop, Frame and Blend & key: the base track's crop and frame (of the frame as
                   its camera shows it) as a 2D change following the camera's projection (the 3D, footage,
                   mattes and depth map framed together, 2D over the frame left where it is, the backdrop
                   where it no longer covers: Engine.maskBase); a video layer's quad cropped, fitted, placed,
                   keyed (luma / chroma, spill) and soft-edged, then laid with its blend (Engine.drawTracks)
   media.js        media links, audio mix + analysis, <video> pool
+  pitchShift.js   pitch without tempo (phase vocoder, peak-locked, stereo kept, then resampled), run in
+                  pitchShift.worker.js; media.js mixes a pitched clip from its source moved so, made once
   transport.js    the clock (the audio hardware's while sound plays)
   exporter.js     offline frame-exact MP4 export (WebCodecs), and stills: one frame as a PNG,
                   previewed and scrubbed in the Export dialog, as large as the browser will draw
@@ -124,7 +196,14 @@ ui/         React: Sidebar (outliner) + Inspector, Timeline (with the tempo grid
             the top video track in front), Params (link menu),
             Maths (expression fields, spline points, variables), SoundSpline (its sound and keypoints),
             ManifoldPanel (a Manifold's look from a Manifolds preset, and its points),
-            MeshEdit (the Scan mesh's Edit mesh panel), GradePanel (the colour grade, wherever one is),
+            GlyphEditor (the glyph library: its sets, the bitmap editor with undo, a voxel preview, a
+            character of a font fitted into the grid, a bitmap font set made from a font), GlyphPanel (a
+            Glyph's glyph or bitmap font, a swarm's glyphs, and its Density and Size curves across depth),
+            StudioPresetPanel (a Bulb's or Fractal tree's look from a Bulbs / Fractalizer preset, and saved or
+            downloaded as one),
+            MeshEdit (the Scan mesh's Edit mesh panel), SceneGeometry (a depth take's Scene geometry:
+            Find the ground, Click the ground, Pick a plane, Pick a box; each fit an invisible stand-in
+            Shape, selected to adjust), GradePanel (the colour grade, wherever one is),
             BreakdownPanel / BreakdownLanes / useBreakdowns (sample breakdowns: settings, the timeline's
             lanes to tweak matches, making them and running the matcher), SocialOverlay (a phone app's UI
             over the frame while editing), TrackFrameOverlay (a selected video track's picture over the
@@ -133,6 +212,11 @@ ui/         React: Sidebar (outliner) + Inspector, Timeline (with the tempo grid
             completion, smart indent and error marks; every object, track and controller's Script id, copied
             with a click, renamed with a dialog offering to change the scripts that use it; the "py" mark on
             a parameter a script sets now),
+            Pipeline (the Pipeline page, /vfx/compositor/pipeline: a depth take made from a video, or a
+            scan take from a video and its GLB, uploaded and queued; every run of the take tools as it
+            goes, its stages, progress, results and log; stop, cancel, resume from the stage it ended on,
+            and add a published take to the project. Drawn over the editor, which stays mounted, so the
+            project is as it was on the way back. Its back end is backend/utils/pipeline_server.py),
             FrameTextOverlay (2D text, pictures and visualizers over the frame: Box sizes its box, Stretch
             pulls what it draws, Warp moves each corner). With the toolbar's Snap on, both snap when
             brought near the frame: a move its middle to the frame's middle and its sides to the frame's
@@ -140,6 +224,15 @@ ui/         React: Sidebar (outliner) + Inspector, Timeline (with the tempo grid
 ```
 
 Rules of the road:
+
+- A depth take's real scene catches light and shadow as a scan's does: its
+  depth surface takes the sun's shadows and emissive glow (depthRig.js), and
+  geometry fitted to it (sceneFit.js) is ordinary invisible stand-in Shapes
+  in the take's world, so they stay on the footage as the camera moves and
+  are adjusted like any shape. Where a stand-in covers the depth, its clean
+  surface catches and the depth's doesn't (the depth's catchers draw after
+  stand-ins', each pixel caught once: emission.js catchOnce); the Take can
+  turn the depth's own catching off.
 
 - Every parameter is a plain value on its object; a controller link
   (`object.links[key]`) overrides it at render time. Nothing writes modulated

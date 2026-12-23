@@ -1,14 +1,15 @@
 """
-Run records for the take tools, and the monitor that shows them.
+Run records for the take tools, which the compositor's Pipeline page shows.
 
 pipeline.py (scan takes), depth_take.py (depth takes) and batch.py call this
 when they start. Each run gets a record in backend/vidtrack/work/_runs/: what
 take, which kind, which stages, the stage it is on, and how it ended. All
 its output - its own prints and every subprocess's, ffmpeg's included - still
 goes to the terminal, and is copied into <run>.log beside the record, which
-is what the monitor tails. Starting a run starts the monitor
-(take_monitor.py, http://127.0.0.1:8790) if it is not already up; it stops
-itself once no run is left.
+is what the page tails. The page is in the compositor (/vfx/compositor/
+pipeline, under `npm start`); pipeline_server.py reads these records for it,
+and starts runs of its own from there. A run started by hand shows there just
+the same.
 
     from runlog import attach, run_main
     def main():
@@ -18,8 +19,8 @@ itself once no run is left.
     if __name__ == "__main__":
         run_main(main)
 
-TAKE_MONITOR=0 in the environment leaves the monitor off (the run is still
-recorded). batch.py hands each take its queued record with TAKE_RUN_ID.
+batch.py and pipeline_server.py hand each take its queued record with
+TAKE_RUN_ID.
 """
 
 import atexit
@@ -27,7 +28,6 @@ import json
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -39,8 +39,8 @@ UTILS = Path(__file__).resolve().parent
 BACKEND = UTILS.parent
 WORK = BACKEND / "vidtrack" / "work"
 RUNS = WORK / "_runs"
-MONITOR = UTILS / "take_monitor.py"
-PORT = int(os.environ.get("TAKE_MONITOR_PORT", "8790"))
+# Where the runs show (the dev server's default port).
+PAGE_URL = "http://localhost:3000/#/vfx/compositor/pipeline"
 
 # A stage's banner, as pipeline.py and depth_take.py print it:
 # "=== solve: eyez ===", "=== verify (blend): eyez ===".
@@ -93,38 +93,6 @@ def count_frames(video) -> int | None:
         return int(out[0]) if out and out[0].isdigit() else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-
-
-# ---- the monitor ---------------------------------------------------------------
-
-def monitor_up(port: int = PORT) -> bool:
-    """Whether the take monitor answers on `port`."""
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as s:
-            s.sendall(b"GET /api/ping HTTP/1.0\r\nHost: localhost\r\n\r\n")
-            return b"take-monitor" in s.recv(4096)
-    except OSError:
-        return False
-
-
-def ensure_monitor(port: int = PORT) -> str | None:
-    """Start the monitor unless it is running (or turned off); its URL."""
-    if os.environ.get("TAKE_MONITOR") == "0":
-        return None
-    url = f"http://127.0.0.1:{port}"
-    if monitor_up(port):
-        return url
-    RUNS.mkdir(parents=True, exist_ok=True)
-    with open(RUNS / "monitor.log", "a") as log:
-        # Its own session: it outlives this run, and a Ctrl-C here is not its.
-        subprocess.Popen([sys.executable, str(MONITOR), "--port", str(port)],
-                         stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                         start_new_session=True, cwd=str(UTILS))
-    for _ in range(20):
-        if monitor_up(port):
-            break
-        time.sleep(0.1)
-    return url
 
 
 # ---- this process's run --------------------------------------------------------
@@ -232,12 +200,12 @@ class _Run:
 def attach(name: str, kind: str, stages: list, all_stages: list, video=None, glb=None,
            label: str | None = None) -> dict:
     """
-    Record this process as a run of take `name` and start the monitor.
+    Record this process as a run of take `name`.
 
     Args:
         kind: 'scan' (pipeline.py) or 'depth' (depth_take.py)
         stages: the stages this run does, in order
-        all_stages: every stage the tool has, for the monitor to lay out
+        all_stages: every stage the tool has, for the Pipeline page to lay out
     """
     global _run
     if _run is not None:
@@ -260,9 +228,8 @@ def attach(name: str, kind: str, stages: list, all_stages: list, video=None, glb
     (RUNS / rec["log"]).write_bytes(b"")
     _run.save(force=True)
     _run.tee = _Tee(RUNS / rec["log"], _run.on_line)
-    url = ensure_monitor()
-    if url:
-        print(f"[monitor] {url}")
+    if not os.environ.get("TAKE_RUN_QUIET"):
+        print(f"[pipeline] {PAGE_URL}")
     return rec
 
 

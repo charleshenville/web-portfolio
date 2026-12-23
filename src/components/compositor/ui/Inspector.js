@@ -29,6 +29,7 @@ import { CATEGORIES, DEFAULT_SCREEN } from '../../../lib/scanAssets/library';
 import { fitCornersToMesh } from '../../../lib/scanAssets/props';
 import RotoEditor from './Roto';
 import MeshEditPanel from './MeshEdit';
+import SceneGeometry from './SceneGeometry';
 import {
     LOOK_FIELDS, LOOK_DEFAULTS, LOOK_PARTS, isNeutralLook, normaliseLook,
 } from '../../../lib/scanAssets/takeLooks';
@@ -46,6 +47,8 @@ import {
 } from './Maths';
 import SoundSplineEditor from './SoundSpline';
 import ManifoldPanel from './ManifoldPanel';
+import StudioPresetPanel from './StudioPresetPanel';
+import { GlyphSource, GlyphList, GlyphDepth } from './GlyphPanel';
 import GradePanel from './GradePanel';
 import BreakdownPanel from './BreakdownPanel';
 import { SOCIAL_UIS } from './SocialOverlay';
@@ -860,6 +863,7 @@ const CUSTOM = {
     windowMatte: WindowMatte,
     roto: RotoSection,
     meshEdit: MeshEditPanel,
+    sceneGeometry: SceneGeometry,
     scanLook: ScanLook,
     library: LibraryPanel,
     windowCorners: WindowCorners,
@@ -875,6 +879,10 @@ const CUSTOM = {
     usedVariables: UsedVariables,
     soundSpline: SoundSplineEditor,
     manifoldPanel: ManifoldPanel,
+    studioPreset: StudioPresetPanel,
+    glyphSource: GlyphSource,
+    glyphList: GlyphList,
+    glyphDepth: GlyphDepth,
 };
 
 // ---- Objects ---------------------------------------------------------------------
@@ -904,6 +912,9 @@ function ObjectInspector({ obj }) {
                         {!type.child && <button type="button" className={styles.olToggle} title="Duplicate" onClick={() => comp.duplicateObject(obj.id)}><Copy size={12} /></button>}
                         <button type="button" className={styles.olToggle} title={type.child ? 'Delete (and the point with it)' : 'Delete'} onClick={() => comp.removeObject(obj.id)}><Trash2 size={12} /></button>
                     </>
+                )}
+                {type.unique && type.removable && (
+                    <button type="button" className={styles.olToggle} title={`Delete (Add brings a ${type.label} back)`} onClick={() => comp.removeObject(obj.id)}><Trash2 size={12} /></button>
                 )}
             </div>
             <ScriptIdRow kind="objects" entity={obj} />
@@ -1629,6 +1640,26 @@ function CameraMenu({
     );
 }
 
+/**
+ * Pitch with the tempo kept, in semitones and cents (a clip's, or every clip
+ * on a track's: `mixed` when they differ).
+ */
+function PitchFields({
+    st, ct, onSet, mixed = false,
+}) {
+    return (
+        <Field label="Pitch (st, ct)">
+            <span title="Semitones, the tempo kept (±24)" style={{ flex: 1, minWidth: 0 }}>
+                <NumberBox value={mixed ? NaN : st} step={1} onCommit={(v) => onSet({ st: v })} />
+            </span>
+            <span title="Cents: hundredths of a semitone (±100)" style={{ flex: 1, minWidth: 0 }}>
+                <NumberBox value={mixed ? NaN : ct} step={1} onCommit={(v) => onSet({ ct: v })} />
+            </span>
+            {mixed && <span className={styles.olTag}>mixed</span>}
+        </Field>
+    );
+}
+
 function ClipInspector({ clip }) {
     const comp = useComp();
     const media = comp.project.media.find((m) => m.id === clip.mediaId);
@@ -1653,9 +1684,12 @@ function ClipInspector({ clip }) {
                     <>
                         <Field label="In (s)"><NumberBox value={clip.in} step={0.001} onCommit={(v) => { set('in')(Math.max(0, v)); comp.commit(); }} /></Field>
                         <Field label="Rate"><NumberBox value={clip.rate} step={0.01} onCommit={(v) => { set('rate')(Math.max(0.05, v)); comp.commit(); }} /></Field>
-                        <Field label="Semitones">
+                        <Field label="Speed (st)">
                             <NumberBox value={rateSemitones(clip.rate)} step={1} onCommit={(v) => comp.setSemitones({ clipId: clip.id }, v)} />
                         </Field>
+                        {(media?.kind === 'audio' || clip.withAudio !== false) && (
+                            <PitchFields st={clip.pitchSt || 0} ct={clip.pitchCt || 0} onSet={(patch) => comp.setPitch({ clipId: clip.id }, patch)} />
+                        )}
                         <Field label="At the end">
                             <select className={styles.select} value={clip.loop} onChange={(e) => { set('loop')(e.target.value); comp.commit(); }}>
                                 {LOOP_MODES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
@@ -1770,7 +1804,8 @@ function ListensTo({ ctrl }) {
 /**
  * Semitones for a whole track: every clip on it at that rate (speed and
  * pitch together), each stretched to play the same stretch of its source,
- * the later ones moved along so they still follow on.
+ * the later ones moved along so they still follow on; and its Pitch alone
+ * (semitones and cents, the tempo kept), every clip moved as far.
  */
 function TrackSemitones({ track }) {
     const comp = useComp();
@@ -1778,13 +1813,16 @@ function TrackSemitones({ track }) {
     const clips = comp.project.clips.filter((c) => c.trackId === track.id && kinds.get(c.mediaId) !== 'stage');
     if (!clips.length) return null;
     const sts = [...new Set(clips.map((c) => rateSemitones(c.rate)))];
+    const pitches = [...new Set(clips.map((c) => `${c.pitchSt || 0}:${c.pitchCt || 0}`))];
+    const [pst, pct] = pitches[0].split(':').map(Number);
     return (
         <>
-            <Field label="Semitones">
+            <Field label="Speed (st)">
                 <NumberBox value={sts.length === 1 ? sts[0] : NaN} step={1} onCommit={(v) => comp.setSemitones({ trackId: track.id }, v)} />
                 {sts.length > 1 && <span className={styles.olTag}>mixed</span>}
             </Field>
-            <p className={styles.hint}>Speed and pitch together, on every clip of the track (-12 is an octave down at half speed). Each clip stretches to play the same part of its source, and the ones after it move along.</p>
+            <PitchFields st={pst} ct={pct} mixed={pitches.length > 1} onSet={(patch) => comp.setPitch({ trackId: track.id }, patch)} />
+            <p className={styles.hint}>On every clip of the track. Speed is speed and pitch together, as tape (-12 is an octave down at half speed): each clip stretches to play the same part of its source, and the ones after it move along. Pitch moves the pitch alone, in semitones and cents, the tempo and timing kept (made the first time, a second or so a minute of sound).</p>
         </>
     );
 }

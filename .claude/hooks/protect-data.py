@@ -12,7 +12,8 @@ repo's irreplaceable or slow-to-rebuild data, which git does not keep
     compositor-projects             compositor projects
     compositor-audio                sample breakdowns' audio
     public/mv                       published takes (video, depth, scans)
-    quadtree-presets, manifolds-presets
+    quadtree-presets, manifolds-presets, bulbs-presets, fractalizer-presets,
+    glyph-library                   the compositor's glyph sets
 
 Blocked: rm / rmdir / unlink / trash / shred / mv (as the source) / find
 -delete / rsync --delete aimed at one of them, something inside one, or a
@@ -41,6 +42,9 @@ PROTECTED = [
     "public/mv",
     "quadtree-presets",
     "manifolds-presets",
+    "bulbs-presets",
+    "fractalizer-presets",
+    "glyph-library",
 ]
 PROT_ABS = [os.path.join(ROOT, p) for p in PROTECTED]
 

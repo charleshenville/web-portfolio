@@ -11,7 +11,11 @@
 // and stand-in shapes', drawn over what is already in the frame and brightening
 // it by the light that lands there, so the glow falls on the footage where the
 // real surfaces are, the mesh shown or not. It multiplies what is under it, as
-// light on a surface does: a dark wall glows less than a white one.
+// light on a surface does: a dark wall glows less than a white one. On night
+// footage that leaves dark ground dark and the light's own colour unseen, so
+// each emitter can also Shine on dark surfaces: that much of its light added
+// in its own colour (a second, additive pass of the catcher), a pool of it
+// on the ground whatever the ground is.
 //
 // Models (the protagonist, Sackboy, the cat) take the real lights and, by
 // their Catch glow, the catcher's brightening on their lit colour too
@@ -33,10 +37,23 @@ export const EMIT = {
     uEmitPos: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
     uEmitCol: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
     uEmitRD: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector2(1, 2)) }, // reach, falloff
+    uEmitAdd: { value: new Array(MAX_EMIT_LIGHTS).fill(0) }, // Shine on dark surfaces, each
+};
+
+/**
+ * Every one of this frame's light sources (not only those lighting hidden
+ * surfaces), as glass reads them (glass.js): lit surfaces take all the real
+ * lights, so glass takes them all too.
+ */
+export const EMIT_ALL = {
+    uEmitN: { value: 0 },
+    uEmitPos: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
+    uEmitCol: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector3()) },
+    uEmitRD: { value: Array.from({ length: MAX_EMIT_LIGHTS }, () => new THREE.Vector2(1, 2)) },
 };
 
 /** The stencil bit each kind of catcher marks a pixel with (catchOnce). */
-export const CATCH_BIT = { shadow: 1, glow: 2 };
+export const CATCH_BIT = { shadow: 1, glow: 2, shine: 4 };
 
 /**
  * Let a catcher (shadow or glow) take each pixel once. Several catch
@@ -79,6 +96,7 @@ uniform int uEmitN;
 uniform vec3 uEmitPos[MAX_EMIT];
 uniform vec3 uEmitCol[MAX_EMIT];
 uniform vec2 uEmitRD[MAX_EMIT];
+uniform float uEmitAdd[MAX_EMIT];
 uniform sampler2D tWinCut;
 uniform float winCutOn;
 varying vec3 vEmitW;
@@ -102,8 +120,17 @@ void main() {
         float base = uEmitRD[i].x > 0.0 ? clamp(1.0 - r / uEmitRD[i].x, 0.0, 1.0) : 1.0;
         // pow(0, y) is undefined for y <= 0 (falloff 0 is no falloff).
         float f = base > 0.0 ? pow(base, max(uEmitRD[i].y, 0.0)) : 0.0;
+#ifdef SHINE
+        L += uEmitCol[i] * abs(dot(n, d / r)) * f * uEmitAdd[i];
+#else
         L += uEmitCol[i] * abs(dot(n, d / r)) * f;
+#endif
     }
+#ifdef SHINE
+    // As a lit (Lambert) white surface takes it: light / π.
+    L *= 0.3183098861837907;
+    if (max(L.r, max(L.g, L.b)) < 1e-4) discard;
+#endif
     // Anything not a finite, positive amount of light lights nothing.
     if (!(L.r >= 0.0 && L.g >= 0.0 && L.b >= 0.0 && L.r < 1e4 && L.g < 1e4 && L.b < 1e4)) discard;
     gl_FragColor = vec4(L, 1.0);
@@ -114,7 +141,36 @@ void main() {
  * there by the light landing on that surface (dst + dst * light).
  */
 export function makeGlowCatcher(geometry) {
-    const m = new THREE.ShaderMaterial({
+    const m = catcherMaterial(false);
+    catchOnce(m, CATCH_BIT.glow);
+    const mesh = new THREE.Mesh(geometry, m);
+    mesh.frustumCulled = false;
+    mesh.visible = false;
+    mesh.renderOrder = 2; // after the shadow catcher, so shadowed footage glows less
+    mesh.raycast = () => {};
+    // Shine on dark surfaces: the same surface again, its light added in its own
+    // colour. A child: shown, layered and placed as the catcher is (the same
+    // layers object), on whatever geometry the catcher is given.
+    const shine = new THREE.Mesh(geometry, catchOnce(catcherMaterial(true), CATCH_BIT.shine));
+    shine.frustumCulled = false;
+    shine.renderOrder = 2.5;
+    shine.raycast = () => {};
+    shine.layers = mesh.layers;
+    mesh.add(shine);
+    let geo = geometry;
+    Object.defineProperty(mesh, 'geometry', {
+        get: () => geo,
+        set: (g) => { geo = g; shine.geometry = g; },
+        configurable: true,
+    });
+    const own = mesh.material;
+    const dispose = own.dispose.bind(own);
+    own.dispose = () => { dispose(); shine.material.dispose(); };
+    return mesh;
+}
+
+function catcherMaterial(add) {
+    return new THREE.ShaderMaterial({
         uniforms: { ...EMIT, tWinCut: MESH_CUT.tWinCut, winCutOn: MESH_CUT.winCutOn },
         vertexShader: CATCH_VERT,
         fragmentShader: CATCH_FRAG,
@@ -126,17 +182,12 @@ export function makeGlowCatcher(geometry) {
         polygonOffsetUnits: -4,
         blending: THREE.CustomBlending,
         blendEquation: THREE.AddEquation,
-        blendSrc: THREE.DstColorFactor,
+        // The glow multiplies what is there (dst + dst * light); the shine adds to it (dst + light).
+        blendSrc: add ? THREE.OneFactor : THREE.DstColorFactor,
         blendDst: THREE.OneFactor,
+        defines: add ? { SHINE: '' } : {},
         extensions: { derivatives: true },
     });
-    catchOnce(m, CATCH_BIT.glow);
-    const mesh = new THREE.Mesh(geometry, m);
-    mesh.frustumCulled = false;
-    mesh.visible = false;
-    mesh.renderOrder = 2; // after the shadow catcher, so shadowed footage glows less
-    mesh.raycast = () => {};
-    return mesh;
 }
 
 /**
@@ -279,6 +330,40 @@ export function chunkPoints(pos, col, count, k) {
     return out;
 }
 
+/**
+ * Points gathered into sources by where they rest: each joins the centre
+ * (from k-means over the rest positions) nearest its own rest position, and
+ * each source is where its points are now, in their colour. Rest positions
+ * don't move with time, so neither does who is in which group: the lights
+ * follow the points without jumping, and a frame is the same however it is
+ * reached.
+ */
+export function restGroups(pos, col, rest, count, centres) {
+    const k = centres.length;
+    const acc = centres.map(() => [0, 0, 0, 0, 0, 0, 0]);
+    for (let i = 0; i < count; i++) {
+        const j = i * 3;
+        let b = 0;
+        let bd = Infinity;
+        for (let c = 0; c < k; c++) {
+            const dx = rest[j] - centres[c][0];
+            const dy = rest[j + 1] - centres[c][1];
+            const dz = rest[j + 2] - centres[c][2];
+            const d = dx * dx + dy * dy + dz * dz;
+            if (d < bd) { bd = d; b = c; }
+        }
+        const a = acc[b];
+        a[0] += pos[j]; a[1] += pos[j + 1]; a[2] += pos[j + 2];
+        if (col) { a[3] += col[j]; a[4] += col[j + 1]; a[5] += col[j + 2]; }
+        a[6]++;
+    }
+    return acc.filter((a) => a[6] > 0).map((a) => ({
+        at: [a[0] / a[6], a[1] / a[6], a[2] / a[6]],
+        color: col ? [a[3] / a[6], a[4] / a[6], a[5] / a[6]] : [1, 1, 1],
+        share: a[6] / Math.max(1, count),
+    }));
+}
+
 export class Emission {
     constructor(scene) {
         this.scene = scene;
@@ -305,7 +390,7 @@ export class Emission {
      */
     update(sources) {
         const on = sources.filter((s) => s.count > 0 && (s.p.emitIntensity ?? 1) > 0);
-        if (!on.length && !this.lights) { EMIT.uEmitN.value = 0; return false; }
+        if (!on.length && !this.lights) { EMIT.uEmitN.value = 0; EMIT_ALL.uEmitN.value = 0; return false; }
         this.ensure();
         // Each its own number of sources, all of them fitting in the pool.
         const want = on.map((s) => Math.max(1, Math.round(s.p.emitLights ?? 4)));
@@ -328,6 +413,15 @@ export class Emission {
             if (s.ordered) {
                 // A curve: drawn afresh every frame, so gathered every frame (cheaply).
                 c = { key, clusters: chunkPoints(s.pos, solid ? null : s.col, s.count, want[si]) };
+            } else if (s.rest && s.restBase) {
+                // Points that move about places of their own (a glyph's voxels): grouped by those
+                // places (k-means over all of them, again only when they change), each light
+                // where its group is now (restGroups).
+                if (!c || c.key !== key || c.base !== s.restBase) {
+                    c = { key, base: s.restBase, centres: clusterPoints(s.restBase, null, s.restBase.length / 3, want[si]).map((g) => g.at) };
+                    this.cache.set(s.id, c);
+                }
+                c.clusters = restGroups(s.pos, solid ? null : s.col, s.rest, s.count, c.centres);
             } else if (!c || c.key !== key || c.pos !== s.pos || c.col !== s.col) {
                 c = { key, pos: s.pos, col: s.col, clusters: clusterPoints(s.pos, solid ? null : s.col, s.count, want[si]) };
                 this.cache.set(s.id, c);
@@ -346,10 +440,14 @@ export class Emission {
                 l.intensity = intensity * k.share;
                 l.distance = reach;
                 l.decay = falloff;
+                EMIT_ALL.uEmitPos.value[li].copy(at);
+                EMIT_ALL.uEmitCol.value[li].set(l.color.r, l.color.g, l.color.b).multiplyScalar(l.intensity);
+                EMIT_ALL.uEmitRD.value[li].set(reach, falloff);
                 if (p.emitOnHidden !== false) {
                     EMIT.uEmitPos.value[ci].copy(at);
                     EMIT.uEmitCol.value[ci].set(l.color.r, l.color.g, l.color.b).multiplyScalar(l.intensity);
                     EMIT.uEmitRD.value[ci].set(reach, falloff);
+                    EMIT.uEmitAdd.value[ci] = Math.max(0, fin(p.emitShine, 0));
                     ci++;
                 }
                 li++;
@@ -357,6 +455,7 @@ export class Emission {
         });
         for (let i = li; i < MAX_EMIT_LIGHTS; i++) this.lights[i].intensity = 0;
         EMIT.uEmitN.value = ci;
+        EMIT_ALL.uEmitN.value = li;
         const ids = new Set(on.map((s) => s.id));
         Array.from(this.cache.keys()).forEach((id) => { if (!ids.has(id)) this.cache.delete(id); });
         return ci > 0;

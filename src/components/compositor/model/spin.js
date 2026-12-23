@@ -110,3 +110,68 @@ export function spinAt(obj, time, project, analysis) {
     mul(d, 0, e.q, k * 4, out, 0);
     return out;
 }
+
+// ---- Rates integrated one by one -------------------------------------------
+//
+// A glyph's (and each glyph of a swarm's) spin is a turn about each of its
+// own axes, plus a rock and a tumble, each at a rate: how far each has gone
+// by a time is the rate's integral, ∫ rate dt, worked out the same way as
+// above (exact when unlinked, stepped and kept when linked), but on its own,
+// so a swarm can scale it glyph by glyph (some faster, some the other way)
+// and stay continuous.
+
+const integrals = new Map(); // `${id}|${keys}` -> { sig, controllers, analysis, v, n }
+
+/**
+ * ∫₀ᵗ rate dt for each of `keys` (in the param's own units times seconds:
+ * degrees for °/s), links applied. Without a project (no links to read),
+ * just value × time.
+ */
+export function integralsAt(obj, keys, time, project, analysis) {
+    const p = obj?.params || {};
+    const t = Math.max(0, time || 0);
+    const nk = keys.length;
+    const linked = !!project && keys.some((k) => !!obj.links?.[k]);
+    if (!linked) return keys.map((k) => (Number.isFinite(p[k]) ? p[k] : 0) * t);
+
+    const id = `${obj.id}|${keys.join(',')}`;
+    const sig = JSON.stringify([keys.map((k) => p[k] || 0), keys.map((k) => obj.links?.[k] || null)]);
+    let e = integrals.get(id);
+    if (!e || e.sig !== sig || e.controllers !== project.controllers || e.analysis !== analysis) {
+        e = {
+            sig, controllers: project.controllers, analysis, v: new Float64Array(nk * 1024), n: 1,
+        };
+        integrals.set(id, e);
+        if (integrals.size > 128) integrals.delete(integrals.keys().next().value);
+    }
+    const defs = paramDefs(obj.type);
+    const rates = (at) => {
+        const frame = makeFrame(project, at, analysis);
+        return keys.map((k) => {
+            let v = Number.isFinite(p[k]) ? p[k] : 0;
+            const link = obj.links?.[k];
+            const def = defs.get(k);
+            if (link && def) {
+                const x = linkValue(def, link, frame);
+                if (Number.isFinite(x)) v = x;
+            }
+            return v;
+        });
+    };
+    const k = Math.floor(t / STEP);
+    if (e.n <= k) {
+        if (e.v.length < nk * (k + 1)) {
+            const grown = new Float64Array(Math.max(nk * (k + 1), e.v.length * 2));
+            grown.set(e.v);
+            e.v = grown;
+        }
+        for (let i = e.n - 1; i < k; i++) {
+            const r = rates((i + 0.5) * STEP);
+            for (let j = 0; j < nk; j++) e.v[(i + 1) * nk + j] = e.v[i * nk + j] + r[j] * STEP;
+        }
+        e.n = k + 1;
+    }
+    const r = rates((k + 0.5) * STEP);
+    const dt = t - k * STEP;
+    return keys.map((_, j) => e.v[k * nk + j] + r[j] * dt);
+}

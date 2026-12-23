@@ -318,6 +318,33 @@ export function migrateWindowSize(o) {
 }
 
 /**
+ * A glyph swarm's spin was Spin (°/s, each at 0.5 to 1.5 times it) and
+ * Tumble (turns every 4 s); it is the Spin group's Spin, Speeds vary ½ and
+ * Tumble in °/s now, so nothing turns differently.
+ */
+export function migrateGlyphSpin(o) {
+    if (o.type !== 'glyphSwarm' || !o.params || !('glyphSpin' in o.params || 'tumble' in o.params)) return o;
+    const params = { ...o.params };
+    const links = { ...(o.links || {}) };
+    if (params.glyphSpin || links.glyphSpin) {
+        params.spinRate = params.glyphSpin || 0;
+        params.spinVar = 0.5;
+        params.spinStart = 'together';
+        if (links.glyphSpin) links.spinRate = links.glyphSpin;
+    }
+    if (params.tumble || links.tumble) {
+        params.tumbleRate = (params.tumble || 0) * 90;
+        const l = links.tumble;
+        if (l) links.tumbleRate = { ...l, from: (l.from ?? 0) * 90, to: (l.to ?? 1) * 90 };
+    }
+    delete params.glyphSpin;
+    delete params.tumble;
+    delete links.glyphSpin;
+    delete links.tumble;
+    return { ...o, params, links };
+}
+
+/**
  * A file from before the project had a tempo: it gets 120, and the tempo
  * fields left at their old defaults follow it, where that changes nothing
  * that plays (a tempo LFO at 120; a nod at 96 that is off). A nod that is on
@@ -355,7 +382,7 @@ export function parseProject(text) {
     if (raw.version > PROJECT_VERSION) throw new Error(`made by a newer version (v${raw.version})`);
     const data = migrateSoundSplines(migrateTempo(raw));
     const base = createProject(data.name || 'Untitled');
-    const objects = migrateOverlays((data.objects || []).filter((o) => o && OBJECT_TYPES[o.type])).map(migrateSun).map(migrateWindowSize).map((o) => ({
+    const objects = migrateOverlays((data.objects || []).filter((o) => o && OBJECT_TYPES[o.type])).map(migrateSun).map(migrateWindowSize).map(migrateGlyphSpin).map((o) => ({
         ...o,
         params: { ...defaultParams(o.type), ...(o.params || {}) },
         links: o.links || {},

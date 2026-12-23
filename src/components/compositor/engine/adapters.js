@@ -44,6 +44,12 @@ import ParticleFlow from './particleFlow';
 import ShapeAdapter from './shapeObject';
 import ImportedModel from './modelObject';
 import ManifoldAdapter from './manifoldAdapter';
+import StudioAdapter from './studioAdapter';
+import BulbObject from '../../bulbs/engine/BulbObject';
+import TreeObject from '../../fractalizer/engine/TreeObject';
+import LightAdapter from './lightObject';
+import { FogAdapter } from './fog';
+import GlyphAdapter from './glyphObject';
 import { isTemplate, fillTemplate, formatValue } from '../model/expr';
 
 // A spline point label's {{world.x}} / {{world.y:3}}: the point's coordinate in its scene's frame.
@@ -696,6 +702,12 @@ export function makeAdapter(obj, parent, ctx) {
         case 'spline':
         case 'soundSpline': return new CurveAdapter(obj, parent);
         case 'manifold': return new ManifoldAdapter(obj, parent);
+        case 'bulb': return new StudioAdapter(obj, parent, (host) => new BulbObject(host.shared));
+        case 'fractalTree': return new StudioAdapter(obj, parent, (host) => new TreeObject(host));
+        case 'light': return new LightAdapter(obj, parent);
+        case 'fog': return new FogAdapter(obj, parent);
+        case 'glyph':
+        case 'glyphSwarm': return new GlyphAdapter(obj, parent, ctx);
         default: return null;
     }
 }

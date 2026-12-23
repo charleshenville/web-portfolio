@@ -37,7 +37,7 @@ ASSETS = HERE / "assets"
 PUBLIC = HERE.parent.parent / "public" / "mv"
 PY = HERE.parent / "venv" / "bin" / "python"
 sys.path.insert(0, str(HERE.parent / "utils"))
-from runlog import attach, run_main  # noqa: E402  (the take monitor; backend/utils)
+from runlog import attach, run_main  # noqa: E402  (run records for the Pipeline page; backend/utils)
 GLB_TO_PLY = HERE.parent / "glb_to_ply" / "glb_to_ply.py"
 
 STAGES = ["frames", "cloud", "solve", "refine", "export", "verify", "publish", "roto"]
@@ -321,7 +321,7 @@ def main():
     if "roto" in todo:
         stage_roto(name, args.repropagate, args.roto_model)
 
-    print(f"\ndone: /vfx/scan-compositor -> {label}")
+    print(f"\ndone: /vfx/compositor -> {label}")
 
 
 if __name__ == "__main__":

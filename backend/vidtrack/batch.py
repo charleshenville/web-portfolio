@@ -11,8 +11,8 @@ A jobs file is a JSON list, one entry per take:
 
 A scan take (the default) runs pipeline.py, a depth take (`"kind": "depth"`)
 depth_take.py; `args` go to it as they are and `only` (optional) limits the
-stages. The take monitor (backend/utils/take_monitor.py) shows the whole
-queue while the batch runs: each take's record is made queued here and
+stages. The compositor's Pipeline page (/vfx/compositor/pipeline) shows the
+whole queue while the batch runs: each take's record is made queued here and
 handed to its run (TAKE_RUN_ID), which fills it in. work/_batch/status.json
 remembers which takes finished, so a stopped batch resumes where it was;
 --retry reruns the failed ones, --redo NAME reruns one regardless.
@@ -33,7 +33,7 @@ HERE = Path(__file__).parent
 BATCH = HERE / "work" / "_batch"
 PY = HERE.parent / "venv" / "bin" / "python"
 sys.path.insert(0, str(HERE.parent / "utils"))
-from runlog import ensure_monitor, new_id, write_record  # noqa: E402
+from runlog import PAGE_URL, new_id, write_record  # noqa: E402
 
 TOOLS = {"scan": "pipeline.py", "depth": "depth_take.py"}
 STAGES = {
@@ -88,7 +88,7 @@ def main():
         print("[batch] nothing to do (every take finished; --redo NAME or --retry to rerun)")
         return
 
-    # The queue, as the monitor shows it: a record per take, owned by this
+    # The queue, as the Pipeline page shows it: a record per take, owned by this
     # process, which each take's run takes over when it starts.
     ids = {}
     for pos, j in enumerate(todo):
@@ -104,9 +104,7 @@ def main():
         })
         status[j["name"]] = {"state": "queued"}
     save_status(status)
-    url = ensure_monitor()
-    if url:
-        print(f"[monitor] {url}", flush=True)
+    print(f"[pipeline] {PAGE_URL}", flush=True)
 
     failed = []
     for j in todo:
@@ -114,7 +112,7 @@ def main():
         print(f"[batch] {name} ...", flush=True)
         status[name] = {"state": "running", "started": time.time()}
         save_status(status)
-        env = {**os.environ, "PYTHONUNBUFFERED": "1", "TAKE_RUN_ID": ids[name]}
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "TAKE_RUN_ID": ids[name], "TAKE_RUN_QUIET": "1"}
         try:
             rc = subprocess.run(command(j), cwd=HERE, env=env).returncode
         except KeyboardInterrupt:

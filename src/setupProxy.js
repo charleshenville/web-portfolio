@@ -18,7 +18,9 @@
 // starts that server the first time it is asked for, so `npm start` is all
 // the Roto panel needs. Like the library endpoint it answers only this
 // machine, and none of it exists in the build. So do the sample breakdowns'
-// routes (their audio kept and served, matches found).
+// routes (their audio kept and served, matches found), and the Pipeline
+// page's (/__compositor/pipeline/*: backend/utils/pipeline_server.py, the
+// take runs, uploads and the queue, started the same way).
 
 const fs = require('fs');
 const http = require('http');
@@ -463,16 +465,105 @@ async function matchRoute(req, res) {
 
 process.on('exit', () => { matchJobs.forEach((j) => j.proc?.kill()); });
 
+// ---- Pipeline ------------------------------------------------------------------------
+//
+// The compositor's Pipeline page (ui/Pipeline.js) talks to backend/utils/
+// pipeline_server.py: the take runs, uploads, the queue. Forwarded as a
+// stream, so a video upload is never held in memory here. The server is
+// started the first time it is asked for, in its own session: the takes it
+// runs outlive the dev server, and it stops itself once nothing is going.
+// `?peek` asks without starting it (the editor's bar, checking for runs).
+
+const PIPELINE_ROUTE = '/__compositor/pipeline';
+const PIPELINE_PORT = Number(process.env.PIPELINE_PORT) || 8790;
+const PIPELINE_SERVER = path.join(BACKEND, 'utils', 'pipeline_server.py');
+const PIPELINE_LOG = path.join(BACKEND, 'vidtrack', 'work', '_runs', 'pipeline_server.log');
+
+let pipelineStarting = null;
+
+const pipelineUp = () => new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port: PIPELINE_PORT, path: '/health', timeout: 1000 }, (r) => {
+        let body = '';
+        r.on('data', (c) => { body += c; });
+        r.on('end', () => resolve(r.statusCode === 200 && body.includes('pipeline-server')));
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+});
+
+function startPipeline() {
+    if (pipelineStarting) return pipelineStarting;
+    pipelineStarting = (async () => {
+        if (await pipelineUp()) return true;
+        if (!fs.existsSync(ROTO_PY)) throw new Error(`no Python at ${ROTO_PY}`);
+        fs.mkdirSync(path.dirname(PIPELINE_LOG), { recursive: true });
+        const log = fs.openSync(PIPELINE_LOG, 'a');
+        const proc = spawn(ROTO_PY, [PIPELINE_SERVER, '--port', String(PIPELINE_PORT)], {
+            cwd: path.dirname(PIPELINE_SERVER),
+            stdio: ['ignore', log, log],
+            env: { ...process.env, PYTHONUNBUFFERED: '1' },
+            detached: true,
+        });
+        proc.unref();
+        let exited = false;
+        proc.on('exit', () => { exited = true; });
+        for (let i = 0; i < 60; i++) {
+            // eslint-disable-next-line no-await-in-loop
+            await new Promise((r) => setTimeout(r, 150));
+            // eslint-disable-next-line no-await-in-loop
+            if (await pipelineUp()) return true;
+            if (exited) break;
+        }
+        throw new Error(`the pipeline server did not start; see ${path.relative(process.cwd(), PIPELINE_LOG)}`);
+    })();
+    pipelineStarting.then(() => { pipelineStarting = null; }, () => { pipelineStarting = null; });
+    return pipelineStarting;
+}
+
+async function pipelineProxy(req, res) {
+    if (!isLocal(req)) { res.status(403).end(); return; }
+    const peek = req.query && 'peek' in req.query;
+    if (!(await pipelineUp())) {
+        if (peek) { res.status(503).json({ error: 'not running' }); return; }
+        try {
+            await startPipeline();
+        } catch (e) {
+            res.status(502).json({ error: e.message });
+            return;
+        }
+    }
+    const headers = {};
+    ['content-type', 'content-length', 'range'].forEach((h) => { if (req.headers[h] != null) headers[h] = req.headers[h]; });
+    const up = http.request({
+        host: '127.0.0.1', port: PIPELINE_PORT, method: req.method, path: req.url, headers,
+    }, (r) => {
+        res.status(r.statusCode);
+        ['content-type', 'content-length', 'content-range', 'accept-ranges'].forEach((h) => {
+            if (r.headers[h] != null) res.set(h, r.headers[h]);
+        });
+        res.set('Cache-Control', 'no-store');
+        r.pipe(res);
+    });
+    up.on('error', (e) => { if (!res.headersSent) res.status(502).json({ error: e.message }); else res.end(); });
+    req.on('aborted', () => up.destroy());
+    req.pipe(up);
+}
+
 module.exports = function compositorDevServer(app) {
     app.use(DISK_ROUTE, diskRoute);
     app.use(AUDIO_ROUTE, audioRoute);
     app.use(MATCH_ROUTE, matchRoute);
+    app.use(PIPELINE_ROUTE, pipelineProxy);
     app.use(LOOKS_ROUTE, looksRoute);
     app.use(MESH_EDITS_ROUTE, meshEditsRoute);
     app.use(ROTO_ROUTE, rotoProxy);
     app.use(PROJECTS_ROUTE, projectsRoute);
     app.use('/__quadtree/presets', presetsRoute(path.join(__dirname, '..', 'quadtree-presets'), 'quadtree-preset'));
     app.use('/__manifolds/presets', presetsRoute(path.join(__dirname, '..', 'manifolds-presets'), 'manifolds-preset'));
+    app.use('/__bulbs/presets', presetsRoute(path.join(__dirname, '..', 'bulbs-presets'), 'bulbs-preset'));
+    app.use('/__fractalizer/presets', presetsRoute(path.join(__dirname, '..', 'fractalizer-presets'), 'fractalizer-preset'));
+    // The compositor's glyph library: sets of bitmap glyphs (model/glyphLibrary.js).
+    app.use('/__compositor/glyphs', presetsRoute(path.join(__dirname, '..', 'glyph-library'), 'glyph-set'));
 
     app.get(ROUTE, (req, res) => {
         if (!isLocal(req)) { res.status(403).end(); return; }

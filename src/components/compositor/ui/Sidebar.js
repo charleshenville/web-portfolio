@@ -9,9 +9,9 @@ import {
     ChevronDown, ChevronRight, Spline, PersonStanding, Square, Monitor, AlertTriangle, Clapperboard,
     Circle, Layers, ArrowUp, ArrowDown, Shapes, Frame, Type, LayoutGrid, ArrowDownWideNarrow, ScanSearch,
     SquareFunction, Waypoints, Variable, CircleDot, Orbit, Cuboid, Ghost, Cat,
-    SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain, Tornado, PenLine, GripVertical, Folder, FolderOpen,
+    SprayCan, Sunrise, Aperture, Rainbow, Wind, Mountain, Tornado, Atom, TreePine, PenLine, GripVertical, Folder, FolderOpen,
     Image as ImageIcon,
-    AudioLines,
+    AudioLines, Lightbulb, CloudFog, Grid3x3, Boxes,
 } from 'lucide-react';
 import { Film, Music } from './icons';
 import {
@@ -43,6 +43,8 @@ const ICONS = {
     scanMesh: Box,
     scanWire: Frame,
     sun: Sun,
+    light: Lightbulb,
+    fog: CloudFog,
     camera: Camera,
     cloud: Circle,
     curve: Spline,
@@ -50,6 +52,10 @@ const ICONS = {
     spline: Waypoints,
     soundSpline: Orbit,
     manifold: Tornado,
+    bulb: Atom,
+    fractalTree: TreePine,
+    glyph: Grid3x3,
+    glyphSwarm: Boxes,
     lines: PenLine,
     splinePoint: CircleDot,
     stage: Box,
@@ -435,6 +441,8 @@ function Outliner() {
         }),
         { id: 'camera', label: 'Camera' },
         { id: 'camera:solve', label: 'Solve camera', take: true },
+        // Only in a scene whose Sun was deleted.
+        { id: 'sun', label: 'Sun', sunless: true },
     ], []);
 
     return (
@@ -520,7 +528,7 @@ function Outliner() {
                                     <Trash2 size={12} />
                                 </button>
                             )}
-                            <AddButton label={`Add to ${sc.name}`} items={sc.take ? addItems : addItems.filter((it) => !it.take)} onPick={(type) => (type === 'model' ? comp.pickModel(sc.id) : comp.addObject(type, sc.id))} />
+                            <AddButton label={`Add to ${sc.name}`} items={addItems.filter((it) => (sc.take || !it.take) && (!it.sunless || !objs.some((o) => o.type === 'sun')))} onPick={(type) => (type === 'model' ? comp.pickModel(sc.id) : comp.addObject(type, sc.id))} />
                         </div>
                         {!isClosed && (() => {
                             // Children (a spline's labels) under their parent.

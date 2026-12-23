@@ -35,6 +35,7 @@ import {
     WindowCompositor, LAYER, cornersFacing, MESH_CUT, cutByWindows, setPointPunch, POINT_PUNCH,
 } from '../../../lib/scanAssets/windows';
 import { MeshEditor } from './meshEditor';
+import SceneFitTool, { fitGround } from './sceneFitTool';
 import { MatteSet, HoldoutPass, mattesFor } from '../../../lib/scanAssets/roto';
 import { DEFAULT_SCREEN } from '../../../lib/scanAssets/library';
 import { makeFrame, resolveObject, resolveTrack } from '../model/resolve';
@@ -58,6 +59,7 @@ import { stackOf, TRACKS, isEffect } from '../model/stack';
 import { drawnSpan, knotU } from './curveObject';
 import { VideoPool } from './media';
 import { GLASS_SHARED } from './glass';
+import { FogPass } from './fog';
 import Backdrop from './backdrop';
 import {
     baseFrame, basePicture, frameProjection, frameQuad, matteCropOf, frameMaterial, placeLayer, unframe, blendsOver,
@@ -267,7 +269,11 @@ const OVERLAY_ONLY = 1 << LAYER.OVERLAY;
 // already multiply every map. Nothing else in the site has more than one
 // shadowed directional light, which is what the patch keys on.
 export const MAX_SHADOW_MAPS = 4;
+// The scene's Lights (placeLights): a pool this big, once any scene has one.
+const MAX_POINT_LIGHTS = 4;
 const SHADOW_LAYER0 = 24; // object layers 24.. mark which map a caster draws into
+// Object layer 23 marks what casts shadows now (its object visible and set to cast): what the Lights' shadow cameras see.
+const LIGHT_CAST_BIT = 1 << 23;
 
 /**
  * Where an object's shadow comes from, in the world: the box around just
@@ -767,6 +773,9 @@ export default class Engine {
         // Mesh edit mode's tools and overlay (engine/meshEditor.js).
         this.meshEditor = new MeshEditor(this);
         this.meshEditor.mount(this.stage);
+        // Geometry fitted to a depth take's real scene (engine/sceneFitTool.js).
+        this.sceneFit = new SceneFitTool(this);
+        this.sceneFit.mount(this.stage);
 
         this.onPointerDown = (e) => this.pick(e);
         // The viewport is never a source of text selection or native drags
@@ -830,6 +839,7 @@ export default class Engine {
         document.removeEventListener('visibilitychange', this.dropKeys);
         this.renderer?.domElement.removeEventListener('pointerdown', this.onPointerDown);
         this.meshEditor?.dispose();
+        this.sceneFit?.dispose();
         this.scenes.forEach((s) => this.dropScene(s));
         this.scenes.clear();
         this.pool?.dispose();
@@ -880,6 +890,8 @@ export default class Engine {
         this.soloLayer?.quad.material.dispose();
         this.trackRT?.dispose();
         this.glassBgRT?.dispose();
+        this.fogRT?.dispose();
+        this.fogPass?.dispose();
         this.bgWorld?.dispose();
         this.bgWorlds?.forEach((b) => { if (b !== this.bgWorld) b.dispose(); });
         this.unwarp?.targets.forEach((rt) => rt.dispose());
@@ -1134,7 +1146,7 @@ export default class Engine {
             });
             objs.forEach((o) => {
                 if (s.adapters.has(o.id)) return;
-                const a = makeAdapter(o, s.root, { library: () => this.library(), changed: () => { this.dirty = true; this.emit('change'); } });
+                const a = makeAdapter(o, s.root, { library: () => this.library(), changed: () => { this.dirty = true; this.emit('change'); }, rig: () => s.rig });
                 if (a) s.adapters.set(o.id, a);
             });
         });
@@ -1322,7 +1334,7 @@ export default class Engine {
         }
         any = any || this.objectLines.length > 0;
         // 2D objects are laid in the stack, which needs the frame in a target (so do blended video layers).
-        any = any || this.flatNow.size > 0 || !!this.tracksBlend || !!this.glassWanted || !!this.baseCrop?.masked;
+        any = any || this.flatNow.size > 0 || !!this.tracksBlend || !!this.glassWanted || !!this.fogWanted || !!this.baseCrop?.masked;
         // The stack as it runs now, bottom first (what draws nothing now left out).
         const glowOf = new Map(this.glowPasses.map((g) => [g.id, g]));
         const passOf = new Map(this.postPasses.map((x) => [x.id, x]));
@@ -1551,8 +1563,8 @@ export default class Engine {
 
     pick(e) {
         if (e.button !== 0 || this.gizmo.dragging || this.gizmo.axis || !this.activeCamera) return;
-        // Editing a mesh, a click is the mesh editor's.
-        if (this.meshEditor?.active) return;
+        // Editing a mesh, a click is the mesh editor's; picking scene geometry, the picker's.
+        if (this.meshEditor?.active || this.sceneFit?.active) return;
         const s = this.scenes.get(this.activeSceneId);
         if (!s) return;
         const box = this.renderer.domElement.getBoundingClientRect();
@@ -2021,6 +2033,23 @@ export default class Engine {
         return cornersFacing(cam, S.root, dist, dist * span * 0.35);
     }
 
+    /**
+     * A turn (Rot X/Y/Z, degrees) that faces something in the scene square
+     * on to the camera in view: its front (+Z) toward it, its up the
+     * camera's up. For an object added in front of the camera (a Glyph).
+     */
+    facingRotation(sceneId) {
+        const S = this.scenes.get(sceneId);
+        const cam = this.activeCamera;
+        if (!S || !cam) return null;
+        S.root.updateMatrixWorld(true);
+        cam.updateMatrixWorld();
+        const q = S.root.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(cam.getWorldQuaternion(new THREE.Quaternion()));
+        const e = new THREE.Euler().setFromQuaternion(q, 'XYZ');
+        const d = (v) => Math.round(THREE.MathUtils.radToDeg(v) * 10) / 10;
+        return { rotX: d(e.x), rotY: d(e.y), rotZ: d(e.z) };
+    }
+
     /** Point the free camera at what the active scene holds. */
     frameActive() {
         const s = this.scenes.get(this.activeSceneId);
@@ -2264,6 +2293,8 @@ export default class Engine {
             return o ? resolved.get(o.id) : null;
         };
         const takeP = ofType('take');
+        // What a depth take's own surface catches (placeSun, placeEmission).
+        this.depthCatch = { shadows: takeP?.depthShadows !== false, glow: takeP?.depthGlow !== false };
         const footageP = ofType('footage');
         const sunP = ofType('sun');
 
@@ -2468,6 +2499,8 @@ export default class Engine {
             // The scan's mesh as drawn, and its textures (one per part), for text and images laid onto it.
             scanSurface: rig?.mesh ? { mesh: rig.mesh, maps: (rig.texturedList || []).map((m) => m?.map || null) } : null,
             exporting, playing: !!opts.playing, envReady: !!rig?.envMesh, ss: this.ss * zoom,
+            // The scene's light (for objects that shade by hand: a Bulb), and the output's width (for sizes in output pixels).
+            sun: this.sun, ambient: this.ambient, outW: this.project?.output?.width || 1440,
             // A window shows at its drawn size while one of its corners is dragged.
             holdWindow: this.dragging && this.cornerTargetNow?.kind === 'window' ? S?.adapters.get(this.cornerTargetNow.obj.id) : null,
         };
@@ -2505,8 +2538,16 @@ export default class Engine {
             const p = resolved.get(id);
             if (a.text && p?.space === 'frame' && a.object.visible && !this.hiddenIds.has(id)) this.flatNow.set(id, { a, p });
         });
-        this.placeSun(S, sunP);
-        this.placeEmission(S, rig, ofType);
+        // Whether the real scene is there to catch shadows and glow: the
+        // footage (or a depth take's Depth map) shown, or the scan's mesh
+        // drawn. Hidden, its invisible catchers would lay shadows and glow
+        // over whatever is behind (a backdrop, a model standing in for the
+        // place). A stage has no real scene: its stand-ins always catch.
+        const realSurface = !rig || showFootage || matteOnly || !!rig.mesh?.visible
+            || (!!rig.isDepth && this.programView && ofType('depthMap')?.visible === true);
+        this.placeLights(S);
+        this.placeSun(S, sunP, realSurface);
+        this.placeEmission(S, rig, ofType, realSurface);
         if (!sub) {
             this.syncHelpers(objects, resolved, S, takeTime);
             this.syncCorners(this.cornerTarget(objects, S), cam);
@@ -2520,6 +2561,9 @@ export default class Engine {
         let hiddenCount = Object.values(takeMatte).filter((m) => m === 'hidden').length;
         // Glass is drawn in a pass of its own (drawGlass), which wants the frame in a target.
         this.glassWanted = false;
+        // Fog is laid over the 3D once it is drawn (drawFog), which wants the frame in a target.
+        this.fogWanted = false;
+        S?.adapters.forEach((a) => { if (a.isFog && a.fogNow()) this.fogWanted = true; });
         if (S) {
             S.adapters.forEach((a, id) => {
                 // Windows keep the camera layers their passes draw them on.
@@ -2547,15 +2591,20 @@ export default class Engine {
                 // At the footage's depth (a spline's points as their spline is): drawn in drawAtDepth.
                 const depthBit = atDepthOn && (a.parentId ? resolved.get(a.parentId) || p : p)?.depthLayer === 'depth' ? 1 << LAYER.AT_DEPTH : 0;
                 // And the shadow map it casts into (a spline's points cast into their spline's).
-                const mask = (1 << (back ? LAYER.BEHIND : LAYER.FRONT)) | matteBit | depthBit
+                // (A spline's points cast as their spline says.)
+                const castsNow = a.object.visible && !!(a.model?.op?.castShadow ?? (a.parentId && S.adapters.get(a.parentId)?.model?.op?.castShadow));
+                const lightBit = castsNow ? LIGHT_CAST_BIT : 0;
+                const mask = (1 << (back ? LAYER.BEHIND : LAYER.FRONT)) | matteBit | depthBit | lightBit
                     | (this.casterBits.get(id) || this.casterBits.get(a.parentId) || 0);
                 const walk = (o) => {
                     // A child object's nodes are its own to set.
                     if (o !== a.object && o.userData.objectId && o.userData.objectId !== id) return;
                     if (o.userData.handle) o.layers.set(LAYER.OVERLAY);
                     else if (o.userData.glass) {
-                        // Glass: on its own layer, held off the mattes as its Mattes says (drawGlass).
+                        // Glass: on its own layer, held off the mattes as its Mattes says (drawGlass);
+                        // and, if it casts, in its shadow map's layer too (the sun's shadow cameras see only that).
                         o.layers.set(LAYER.GLASS);
+                        if (o.castShadow) o.layers.mask |= (this.casterBits.get(id) || this.casterBits.get(a.parentId) || 0) | lightBit;
                         o.userData.glassMatte = matte;
                         if (a.object.visible) this.glassWanted = true;
                     } else if (o.layers.mask !== mask && o.layers.mask !== (1 << LAYER.WIN_CUT) && o.layers.mask !== (1 << LAYER.WIN_FX)) o.layers.mask = mask;
@@ -2821,16 +2870,25 @@ export default class Engine {
         frameQuad(quad, sx, sy, this.baseCrop);
     }
 
-    placeSun(S, p) {
-        const sun = p || { azimuth: 45, elevation: 47, intensity: 1.1, color: '#ffffff', ambient: 0.55, shadows: false, shadowOpacity: 0.4, shadowSoftness: 0.5 };
+    /**
+     * The scene's sun (`p`, its resolved parameters; null when the scene has
+     * none). Hidden, it gives no light and casts nothing, its Sky fill kept;
+     * deleted, there is only a dim fill. `real` is whether the real scene is
+     * there to catch shadows (see renderAt): the footage shown, or the scan.
+     */
+    placeSun(S, p, real = true) {
+        const none = !p;
+        const off = none || p.visible === false;
+        const sun = p || { azimuth: 45, elevation: 47, intensity: 1.1, color: '#ffffff', ambient: 0.25, shadows: false, shadowOpacity: 0.4, shadowSoftness: 0.5 };
         const az = sun.azimuth * D2R;
         const el = sun.elevation * D2R;
         const dir = new THREE.Vector3(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az));
         if (S) dir.applyQuaternion(S.root.getWorldQuaternion(new THREE.Quaternion())).normalize();
         this.sun.color.set(sun.color);
-        this.sun.intensity = sun.intensity;
+        this.sun.intensity = off ? 0 : sun.intensity;
         this.ambient.intensity = sun.ambient;
         this.fill.intensity = sun.ambient * 0.64;
+        this.sunHelper.visible = !off;
         // Each thing that casts, and where it is.
         const casters = [];
         S?.adapters.forEach((a, id) => {
@@ -2844,15 +2902,21 @@ export default class Engine {
         });
         const box = new THREE.Box3();
         casters.forEach((c) => box.union(c.box));
-        const casting = !!sun.shadows && casters.length > 0;
+        const casting = !off && !!sun.shadows && casters.length > 0;
+        // The catchers take the sun's shadows and the Lights' (placeLights), as dark as the darkest asks.
+        const lit = this.lightCast;
+        const catching = (casting || !!lit) && real;
+        const darkness = Math.max(casting ? sun.shadowOpacity : 0, lit ? lit.opacity : 0);
         if (S?.rig?.catcher) {
-            // A depth take's catcher is its depth as a mesh, made for the frame when something casts.
-            if (casting) S.rig.ensureSurface?.();
-            S.rig.catcher.visible = casting;
-            S.rig.catcher.material.opacity = sun.shadowOpacity;
+            // A depth take's catcher is its depth as a mesh, made for the frame
+            // when something casts (unless its Take leaves catching to fitted geometry).
+            const own = catching && !(S.rig.isDepth && this.depthCatch?.shadows === false);
+            if (own) S.rig.ensureSurface?.();
+            S.rig.catcher.visible = own;
+            S.rig.catcher.material.opacity = darkness;
         }
         // Stand-in shapes catch shadows where they replace the scan.
-        S?.adapters.forEach((a) => a.setShadowCatch?.(casting, sun.shadowOpacity));
+        S?.adapters.forEach((a) => a.setShadowCatch?.(catching, darkness));
         const center = box.isEmpty() ? (S?.rig?.sphere ? S.root.localToWorld(S.rig.sphere.center.clone()) : new THREE.Vector3()) : box.getCenter(new THREE.Vector3());
         this.sunHelper.position.copy(center).addScaledVector(dir, 0.8);
         this.sunHelper.setDirection(dir.clone().negate());
@@ -2962,12 +3026,181 @@ export default class Engine {
     }
 
     /**
+     * The scene's Lights (engine/lightObject.js) as the engine's pool of
+     * point lights: made the first time a scene has one and kept from then
+     * on, a fixed number, so lit materials are compiled for them once (as
+     * the emitters' lights are). Those casting shadows see what casts in the
+     * sun (marked on LIGHT_CAST_BIT as layers are assigned): in front of the
+     * footage, behind it, and glass. Sets `lightCast` (whether any
+     * casts, how dark) for the catchers (placeSun) and `pointLightsNow`
+     * (for the fog).
+     */
+    placeLights(S) {
+        const unit = S ? S.root.getWorldScale(new THREE.Vector3()).x : 1;
+        const want = [];
+        S?.adapters.forEach((a) => {
+            if (!a.isLight) return;
+            const l = a.lightNow(unit);
+            if (l && l.intensity > 0) want.push(l);
+        });
+        this.pointLightsNow = want;
+        this.lightCast = null;
+        if (!want.length && !this.pointPool) return;
+        if (!this.pointPool) {
+            this.pointPool = Array.from({ length: MAX_POINT_LIGHTS }, () => {
+                const l = new THREE.PointLight(0xffffff, 0, 0, 2);
+                l.castShadow = false;
+                l.layers.enableAll();
+                l.shadow.camera.layers.mask = LIGHT_CAST_BIT;
+                // Three sets a point light's shadow camera's far plane to its Range
+                // (distance) each time it draws its shadows; past it everything reads
+                // as in shadow (a depth take's sky went dark in patches). Kept ours.
+                const update = l.shadow.updateMatrices.bind(l.shadow);
+                l.shadow.updateMatrices = (light, face) => {
+                    const d = light.distance;
+                    light.distance = 0;
+                    update(light, face);
+                    light.distance = d;
+                };
+                this.scene.add(l);
+                return l;
+            });
+        }
+        let darkness = -1;
+        this.pointPool.forEach((l, i) => {
+            const w = want[i];
+            if (!w) {
+                l.intensity = 0;
+                l.castShadow = false;
+                return;
+            }
+            l.position.copy(w.at);
+            l.updateMatrixWorld();
+            l.color.copy(w.color);
+            l.intensity = w.intensity;
+            l.distance = w.distance;
+            l.decay = w.decay;
+            l.castShadow = w.shadows;
+            if (!w.shadows) return;
+            const sh = l.shadow;
+            const size = Math.min(this.maxShadowSize || 2048, w.size);
+            if (sh.mapSize.x !== size) {
+                sh.mapSize.set(size, size);
+                sh.map?.dispose();
+                sh.map = null;
+            }
+            sh.bias = w.bias;
+            sh.normalBias = 0.01 * unit;
+            sh.radius = w.softness;
+            const c = sh.camera;
+            const near = Math.max(0.005, 0.02 * unit);
+            // Well past anything in the scene, whatever its Range: what lies past the far
+            // plane reads as in shadow, so a depth take's far surfaces (sky) went dark.
+            const far = 2000 * unit;
+            if (c.near !== near || c.far !== far) {
+                c.near = near;
+                c.far = far;
+                c.updateProjectionMatrix();
+            }
+            darkness = Math.max(darkness, w.shadowOpacity);
+        });
+        if (darkness >= 0) this.lightCast = { opacity: darkness };
+    }
+
+    /**
+     * The scene's fogs (engine/fog.js) over `target`, the 3D drawn into it:
+     * the scene's depth first (depth only, each thing grown and cut as it is
+     * drawn: the 3D in front of the footage, glass and what is at depth; and
+     * the real scene's, where the footage is to be fogged at its depth),
+     * then the fog laid over by how much of it each pixel's view passes
+     * through, the scene's point lights (Lights and emitters) glowing in it.
+     */
+    drawFog(S, cam, target, footage, t) {
+        const fogs = [];
+        S.adapters.forEach((a) => {
+            if (!a.isFog) return;
+            const f = a.fogNow();
+            if (f) fogs.push(f);
+        });
+        if (!fogs.length) return;
+        const r = this.renderer;
+        const w = target.width;
+        const h = target.height;
+        if (!this.fogRT || this.fogRT.width !== w || this.fogRT.height !== h) {
+            this.fogRT?.dispose();
+            this.fogRT = new THREE.WebGLRenderTarget(w, h, { depthBuffer: true });
+            this.fogRT.depthTexture = new THREE.DepthTexture(w, h);
+        }
+        if (!this.depthOnly) this.depthOnly = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+        const prevTarget = r.getRenderTarget();
+        const prevClear = r.getClearColor(new THREE.Color());
+        const prevAlpha = r.getClearAlpha();
+        const prevAuto = r.autoClear;
+        const prevMask = cam.layers.mask;
+        r.autoClear = false;
+        r.setRenderTarget(this.fogRT);
+        r.setClearColor(0x000000, 0);
+        r.clear(true, true, false);
+        // The footage at its depth (the scan's depth-only copy, a depth take's surface), if a fog fogs it.
+        const occ = footage && fogs.some((f) => f.p.fogFootage !== false) ? this.realSceneOccluder(S) : null;
+        const occWas = occ ? occ.visible : false;
+        if (occ) occ.visible = true;
+        const skip = [];
+        const swapped = [];
+        const pointDepth = [];
+        this.scene.traverseVisible((o) => {
+            if (o.isLight) return;
+            if (o.userData.handle || o.userData.frame2D || o.isLine || o.isSprite) { skip.push(o); return; }
+            if (o.isPoints) {
+                // Their own material (their size), writing depth only.
+                const mats = (Array.isArray(o.material) ? o.material : [o.material]).filter((m) => m && m.depthWrite);
+                if (!mats.length) skip.push(o);
+                mats.forEach((m) => { if (m.colorWrite && !pointDepth.includes(m)) { m.colorWrite = false; pointDepth.push(m); } });
+                return;
+            }
+            if (o.isMesh) {
+                // Catchers and what draws without depth (glows, see-through fills) are not where anything is.
+                const m = Array.isArray(o.material) ? o.material[0] : o.material;
+                if (m && (m.isShadowMaterial || (m.transparent && !m.depthWrite && !o.userData.glass))) skip.push(o);
+                else swapped.push([o, o.material]);
+            }
+        });
+        skip.forEach((o) => { o.visible = false; });
+        swapped.forEach(([o]) => { o.material = o.userData.passMaterials?.depth || withCut(this.depthOnly, o); });
+        cam.layers.mask = (1 << LAYER.FRONT) | (1 << LAYER.GLASS) | (1 << LAYER.AT_DEPTH);
+        r.render(this.scene, cam);
+        pointDepth.forEach((m) => { m.colorWrite = true; });
+        swapped.forEach(([o, m]) => { o.material = m; });
+        skip.forEach((o) => { o.visible = true; });
+        if (occ) occ.visible = occWas;
+        cam.layers.mask = prevMask;
+
+        // The lights in it: the Lights, and the emitters' (a tree's glow).
+        const unit = S.root.getWorldScale(new THREE.Vector3()).x;
+        const lights = [...(this.pointLightsNow || [])];
+        (this.emission?.lights || []).forEach((l) => {
+            if (l.intensity > 0) {
+                lights.push({
+                    at: l.position, color: l.color, intensity: l.intensity, distance: l.distance, decay: l.decay, fogGlow: 1, unit,
+                });
+            }
+        });
+        lights.sort((a, b) => b.intensity * (b.fogGlow ?? 1) - a.intensity * (a.fogGlow ?? 1));
+        if (!this.fogPass) this.fogPass = new FogPass();
+        r.setRenderTarget(target);
+        this.fogPass.render(r, cam, this.fogRT.depthTexture, footage, fogs, lights, t);
+        r.setRenderTarget(prevTarget);
+        r.setClearColor(prevClear, prevAlpha);
+        r.autoClear = prevAuto;
+    }
+
+    /**
      * Emissive point clouds (engine/emission.js): the scan's points and the
      * scene's point clouds that emit become this frame's light sources, and
      * the glow catchers (on the scan mesh's surface and stand-in shapes) show
      * their light where those surfaces aren't drawn lit.
      */
-    placeEmission(S, rig, ofType) {
+    placeEmission(S, rig, ofType, real = true) {
         if (!this.emission) this.emission = new Emission(this.scene);
         const sources = [];
         if (S) {
@@ -3007,7 +3240,8 @@ export default class Engine {
                 });
             });
         }
-        const glow = this.emission.update(sources);
+        // (Caught on the real scene's surfaces only while it is there: see placeSun.)
+        const glow = this.emission.update(sources) && real;
         // The scan's surface glows where the mesh isn't drawn lit (hidden, or
         // scan-textured or flat): a lit mesh takes the real lights instead.
         if (rig?.mesh) {
@@ -3021,7 +3255,27 @@ export default class Engine {
             const lit = rig.mesh.visible && M?.shading === 'shaded' && rig.glowCatcher.geometry === rig.mesh.geometry;
             rig.glowCatcher.visible = glow && !this.meshEditor.active && !lit;
         }
+        // A depth take's surface glows as a scan's does (unless its Take says not).
+        if (rig?.isDepth && rig.glowCatcher) {
+            const own = glow && this.depthCatch?.glow !== false && !!rig.codes;
+            if (own) rig.ensureSurface();
+            rig.glowCatcher.visible = own;
+        }
         S?.adapters.forEach((a) => a.setGlowCatch?.(glow));
+    }
+
+    // ---- Scene geometry (engine/sceneFitTool.js) ----------------------------------
+
+    /** Pick geometry out of depth take `sceneId`'s scene: see SceneFitTool.start. */
+    startSceneFit(opts) { this.sceneFit.start(opts); }
+
+    stopSceneFit() { this.sceneFit.stop(); }
+
+    /** The ground of depth take `sceneId`, fitted across the take: { params, name, note }. */
+    async fitGround(sceneId) {
+        const rig = this.scenes.get(sceneId)?.rig;
+        if (!rig?.sampleTake) throw new Error('not a depth take');
+        return fitGround(rig);
     }
 
     /** A camera and a frustum drawn for it, in one colour, on the overlay. */
@@ -3363,7 +3617,7 @@ export default class Engine {
             else if (o.isMesh) swapped.push([o, o.material]);
         });
         skip.forEach((o) => { o.visible = false; });
-        swapped.forEach(([o]) => { o.material = withCut(this.depthOnly, o); });
+        swapped.forEach(([o]) => { o.material = o.userData.passMaterials?.depth || withCut(this.depthOnly, o); });
         cam.layers.set(LAYER.FRONT);
         r.render(this.scene, cam);
         pointDepth.forEach((m) => { m.colorWrite = true; });
@@ -4314,6 +4568,8 @@ export default class Engine {
 
         // Glass, over the 3D as it is now drawn, reading it through itself.
         if (out && drawScene) this.drawGlass(cam, out);
+        // Fog, over the 3D (glass too) and the footage, by how much of it each pixel's view passes through.
+        if (out && drawScene && this.fogWanted) this.drawFog(S, cam, out, footage, frame.t);
 
         // Windows on the finished frame (footage, windows, and the meshes,
         // props, points and text in front): the cuts of those that work on

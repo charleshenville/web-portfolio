@@ -36,6 +36,16 @@ export const VFX_TOOLS = [
         label: 'Manifolds',
         blurb: 'Confluences of swept splines in chrome, glass or flat colour, outlined by edge detection.',
     },
+    {
+        slug: 'bulbs',
+        label: 'Bulbs',
+        blurb: 'Ray-marched fractal blobs (noise, metaballs, Mandelbulbs, Julias) in metal, liquid glass or light.',
+    },
+    {
+        slug: 'fractalizer',
+        label: 'Fractalizer',
+        blurb: 'Trees grown from a node as tubes, lines, glass or glowing voxels, tipped with solids, numbers and tracked boxes.',
+    },
 ];
 
 export const NAV = [

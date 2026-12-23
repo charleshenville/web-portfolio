@@ -18,12 +18,21 @@
 //   Reflection  Fresnel: more of the surroundings (the frame where the
 //               mirrored view lands) at grazing angles, and the sun's glint
 //
+// Its own colours (OWN_INST: each instance's, OWN_VTX: each vertex's) can
+// tint it too, as much as Its own colours says, as a Fractal tree's glass
+// takes its colour scheme; and it can Glow in them (GLOW_INST / GLOW_VTX: an
+// amount each, so it can glow more toward a curve's end). Light from what
+// emits (engine/emission.js) lands on it as on lit surfaces: through it,
+// tinted, more where it is frosted (frost scatters it), so a glass thing
+// beside a glowing one, or glowing itself, is lit as a lit one would be.
+//
 // A patch has no real thickness: its drawing's outline is its shape, its
 // edges bevelled (the drawing's alpha as a height, its slope tilting the
 // surface), so letters bend the light at their rims like moulded glass. Its
 // extrusion's slices are drawn with the same, far to near.
 
 import * as THREE from 'three';
+import { EMIT_ALL, MAX_EMIT_LIGHTS } from './emission';
 
 export const GLASS_LAYER = 13;
 
@@ -44,8 +53,33 @@ varying vec3 vViewPos;
 varying vec3 vViewNormal;
 varying vec2 vUv;
 varying float vSide;
+varying vec3 vOwn;
+varying float vGlowAmt;
+varying vec3 vWorld;
+#ifdef GLOW_INST
+attribute float instanceGlow;
+#endif
+#ifdef GLOW_VTX
+attribute float aGlow;
+#endif
 void main() {
     vUv = uv;
+    vOwn = vec3(1.0);
+#if defined(OWN_INST) && defined(USE_INSTANCING_COLOR)
+    vOwn = instanceColor.rgb;
+#endif
+#if defined(OWN_VTX) && defined(USE_COLOR_ALPHA)
+    vOwn = color.rgb;
+#elif defined(OWN_VTX) && defined(USE_COLOR)
+    vOwn = color;
+#endif
+    vGlowAmt = 1.0;
+#ifdef GLOW_INST
+    vGlowAmt = instanceGlow;
+#endif
+#ifdef GLOW_VTX
+    vGlowAmt = aGlow;
+#endif
     vec3 p = position;
     vec3 n = normal;
 #ifdef USE_INSTANCING
@@ -57,6 +91,7 @@ void main() {
 #else
     vSide = 1.0;
 #endif
+    vWorld = (modelMatrix * vec4(p, 1.0)).xyz;
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     vViewPos = mv.xyz;
     vViewNormal = normalize(normalMatrix * n);
@@ -87,10 +122,21 @@ uniform sampler2D tMap;
 uniform vec2 bevelUv;
 uniform float ownColors;
 uniform float sideTint;
+uniform float glow;
+uniform float emitCatch;
+#define RECIPROCAL_PI 0.3183098861837907
+#define MAX_EMIT ${MAX_EMIT_LIGHTS}
+uniform int uEmitN;
+uniform vec3 uEmitPos[MAX_EMIT];
+uniform vec3 uEmitCol[MAX_EMIT];
+uniform vec2 uEmitRD[MAX_EMIT];
 varying vec3 vViewPos;
 varying vec3 vViewNormal;
 varying vec2 vUv;
 varying float vSide;
+varying vec3 vOwn;
+varying float vGlowAmt;
+varying vec3 vWorld;
 
 vec2 screenOf(vec3 p) {
     vec4 c = projectionMatrix * vec4(p, 1.0);
@@ -169,8 +215,38 @@ void main() {
     // Coloured by what it is made of (its sides, where it is deepest, more).
     vec3 tc = mix(vec3(1.0), tint, tintAmt);
     if (hasMap > 0.5) tc *= mix(vec3(1.0), drawn.rgb / max(drawn.a, 1e-3), ownColors);
+    else tc *= mix(vec3(1.0), clamp(vOwn, 0.0, 1.0), ownColors);
     tc = pow(max(tc, vec3(0.0)), vec3(1.0 + (1.0 - vSide) * sideTint));
     col *= tc;
+
+    // Light from what emits, landing on it (as the glow catcher's formula, either
+    // side facing), through it and tinted; frosted glass scatters more of it to the eye.
+    if (emitCatch > 0.0 && uEmitN > 0) {
+        vec3 Nw = normalize((vec4(N, 0.0) * viewMatrix).xyz);
+        vec3 Lc = vec3(0.0);
+        for (int i = 0; i < MAX_EMIT; i++) {
+            if (i >= uEmitN) break;
+            vec3 d = uEmitPos[i] - vWorld;
+            float r = max(length(d), 1e-5);
+            float base = uEmitRD[i].x > 0.0 ? clamp(1.0 - r / uEmitRD[i].x, 0.0, 1.0) : 1.0;
+            float fall = base > 0.0 ? pow(base, max(uEmitRD[i].y, 0.0)) : 0.0;
+            Lc += uEmitCol[i] * (0.35 + 0.65 * abs(dot(Nw, d / r))) * fall;
+        }
+        // As a lit (Lambert) surface of its tint takes it (light / π), scattered more as it frosts.
+        if (Lc.r >= 0.0 && Lc.g >= 0.0 && Lc.b >= 0.0 && Lc.r < 1e4 && Lc.g < 1e4 && Lc.b < 1e4) {
+            col += Lc * tc * (0.3 + 0.7 * frost) * RECIPROCAL_PI * emitCatch;
+        }
+    }
+    // Light of its own: in its own colours where it has them (as a lit one glows,
+    // and a Fractal tree's glass in its scheme's), else in its tint.
+    if (glow > 0.0) {
+#if defined(OWN_INST) || defined(OWN_VTX)
+        vec3 gc = vOwn;
+#else
+        vec3 gc = mix(vec3(1.0), tint, max(tintAmt, 0.5));
+#endif
+        col += gc * glow * vGlowAmt;
+    }
 
     // Fresnel: the surroundings mirrored in it, more at grazing angles.
     float c = clamp(dot(-V, N), 0.0, 1.0);
@@ -215,6 +291,9 @@ export function glassMaterial(patch = false) {
             bevelUv: { value: new THREE.Vector2(0, 0) },
             ownColors: { value: 0 },
             sideTint: { value: patch ? 1.5 : 0 },
+            glow: { value: 0 },
+            emitCatch: { value: 1 },
+            ...EMIT_ALL,
         },
         vertexShader: VERT,
         fragmentShader: FRAG,
@@ -233,7 +312,7 @@ const linear = (out, hex) => out.setStyle(hex || '#ffffff', THREE.NoColorSpace).
  * Set glass material `m` from params `p` (GLASS_DEFAULTS' keys and opacity).
  * A patch's: `map` its drawing, `aspect` its width to its height.
  */
-export function setGlass(m, p, { map = null, aspect = 1 } = {}) {
+export function setGlass(m, p, { map = null, aspect = 1, glow = 0 } = {}) {
     const u = m.uniforms;
     u.ior.value = num(p.glassIor, 1.5, 1, 3);
     u.thick.value = num(p.glassThickness, 0.15, 0, 10);
@@ -245,6 +324,9 @@ export function setGlass(m, p, { map = null, aspect = 1 } = {}) {
     u.shine.value = num(p.glassShine, 1, 0, 4);
     u.opacity.value = num(p.opacity, 1, 0, 1);
     u.holdMode.value = 0;
+    u.glow.value = Math.max(0, num(glow, 0));
+    // Tinted by its own colours (a curve's along it, a voxel's): as much as asked (none unless asked).
+    u.ownColors.value = num(p.glassColors, 0, 0, 1);
     if (u.hasMap.value > 0.5) {
         u.tMap.value = map;
         const b = num(p.glassBevel, 0.03, 0, 0.5);
